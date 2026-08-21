@@ -4920,5 +4920,39 @@ func TestSFTPStorageConfig(t *testing.T) {
 			So(err, ShouldNotBeNil)
 			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is not supported with the sftp storage driver")
 		})
+
+		Convey("rejects redirectBlobURL on a subpath", func() {
+			content := fmt.Sprintf(`{
+				"storage": {
+					"rootDirectory": "%s",
+					"dedupe": false,
+					"subPaths": {
+						"/a": {
+							"rootDirectory": "%s",
+							"dedupe": false,
+							"redirectBlobURL": true,
+							"storageDriver": {
+								"name": "sftp",
+								"host": "example.com",
+								"username": "u",
+								"password": "p",
+								"insecurehostkey": true,
+								"rootdirectory": "/remote/zot-a"
+							}
+						}
+					}
+				},
+				"http": {"address": "127.0.0.1", "port": "8080"},
+				"log": {"level": "debug"}
+			}`, t.TempDir(), t.TempDir())
+
+			tmpfile := MakeTempFileWithContent(t, "zot-sftp-subpath-redirect.json", content)
+
+			os.Args = []string{"cli_test", "verify", tmpfile}
+
+			err := cli.NewServerRootCmd().Execute()
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is not supported with the sftp storage driver")
+		})
 	})
 }
