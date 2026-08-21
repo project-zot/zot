@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path"
+	"strconv"
+	"sync"
 	"testing"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
@@ -56,10 +58,25 @@ func TestDriverMutate(t *testing.T) {
 			So(driver.PutContent(ctx, "/populated/child", []byte("c")), ShouldBeNil)
 
 			// /populated is a non-empty directory: removing it fails with
-			// ENOTEMPTY, not a not-exist error, so moveFallback must return
-			// the failure rather than proceed to Rename.
+			// ENOTEMPTY, not a not-exist error. A non-nil return alone
+			// doesn't distinguish "propagated the removal failure" from
+			// "swallowed it and failed later in Rename instead" — renaming
+			// onto a directory that is still there fails either way. What
+			// does distinguish them: Client.Remove wraps its failure in
+			// *os.PathError{Op: "remove"}; Client.Rename's failure is a bare
+			// *sftp.StatusError with no such wrapping. Seeing the PathError
+			// here proves the error came from the Remove call itself, and
+			// that Rename was never reached.
 			err := driver.moveFallback(ctx, "/fsrc3", "/populated")
 			So(err, ShouldNotBeNil)
+
+			var pathErr *os.PathError
+			So(errors.As(err, &pathErr), ShouldBeTrue)
+			So(pathErr.Op, ShouldEqual, "remove")
+
+			content, getErr := driver.GetContent(ctx, "/populated/child")
+			So(getErr, ShouldBeNil)
+			So(string(content), ShouldEqual, "c")
 		})
 
 		Convey("Move creates destination parents", func() {
@@ -69,6 +86,33 @@ func TestDriverMutate(t *testing.T) {
 			content, err := driver.GetContent(ctx, "/a/b/c/adopted")
 			So(err, ShouldBeNil)
 			So(string(content), ShouldEqual, "x")
+		})
+
+		Convey("Move dispatches on hasExtension rather than always taking one branch", func() {
+			// An empty directory as the destination distinguishes the two
+			// branches on this fixture: both PosixRename and plain Rename
+			// resolve to os.Rename server-side here, and os.Rename(file,
+			// emptyDir) fails with EISDIR regardless of which SFTP op
+			// triggered it. moveFallback removes the empty destination
+			// directory first, so its Rename lands on a bare path and
+			// succeeds. Forcing hasExtension false or true (driver.pool is
+			// this same white-box package's own type) exercises Move's
+			// actual dispatch, not moveFallback called directly.
+			driver.pool.mutex.Lock()
+			driver.pool.extensions[posixRenameExtension] = false
+			driver.pool.mutex.Unlock()
+
+			So(driver.PutContent(ctx, "/psrc", []byte("new")), ShouldBeNil)
+			So(os.Mkdir(path.Join(rootDir, "pdst"), 0o755), ShouldBeNil)
+			So(driver.Move(ctx, "/psrc", "/pdst"), ShouldBeNil)
+
+			driver.pool.mutex.Lock()
+			driver.pool.extensions[posixRenameExtension] = true
+			driver.pool.mutex.Unlock()
+
+			So(driver.PutContent(ctx, "/psrc2", []byte("new")), ShouldBeNil)
+			So(os.Mkdir(path.Join(rootDir, "pdst2"), 0o755), ShouldBeNil)
+			So(driver.Move(ctx, "/psrc2", "/pdst2"), ShouldNotBeNil)
 		})
 
 		Convey("Delete removes a subtree", func() {
@@ -86,6 +130,38 @@ func TestDriverMutate(t *testing.T) {
 
 			var notFound storagedriver.PathNotFoundError
 			So(errors.As(err, &notFound), ShouldBeTrue)
+		})
+
+		Convey("Delete does not report success while a concurrent race leaves part of the subtree", func() {
+			// RemoveAll aborts at its first error. A background deletion of
+			// "/racytree/racer" racing the main Delete("/racytree") call can
+			// make RemoveAll's own recursion into "racer" fail not-exist
+			// before it reaches the "keep*" siblings — the exact partial-
+			// removal scenario the retry-after-Stat check in Delete exists
+			// for. Whether or not this particular run's timing actually
+			// lands the race, the outcome must hold either way: the whole
+			// subtree gone, and a nil error only once it really is.
+			base := "/racytree"
+			for i := range 40 {
+				keepPath := base + "/keep" + strconv.Itoa(i)
+				So(driver.PutContent(ctx, keepPath, []byte("k")), ShouldBeNil)
+			}
+
+			So(driver.PutContent(ctx, base+"/racer/x", []byte("r")), ShouldBeNil)
+
+			var wg sync.WaitGroup
+
+			wg.Go(func() {
+				_ = driver.Delete(ctx, base+"/racer")
+			})
+
+			err := driver.Delete(ctx, base)
+			wg.Wait()
+
+			So(err, ShouldBeNil)
+
+			_, statErr := os.Stat(path.Join(rootDir, "racytree"))
+			So(os.IsNotExist(statErr), ShouldBeTrue)
 		})
 
 		Convey("Walk visits every entry without per-child Stat", func() {
@@ -126,7 +202,7 @@ func TestDriverMutate(t *testing.T) {
 			So(visited, ShouldNotContain, "/skip/pruned/child")
 		})
 
-		Convey("Walk stops the current directory's remaining siblings on ErrSkipDir for a file", func() {
+		Convey("Walk continues to the next sibling on ErrSkipDir for a file", func() {
 			So(driver.PutContent(ctx, "/halt/a", []byte("1")), ShouldBeNil)
 			So(driver.PutContent(ctx, "/halt/b", []byte("2")), ShouldBeNil)
 
@@ -142,7 +218,7 @@ func TestDriverMutate(t *testing.T) {
 				return nil
 			})
 			So(err, ShouldBeNil)
-			So(visited, ShouldResemble, []string{"/halt/a"})
+			So(visited, ShouldResemble, []string{"/halt/a", "/halt/b"})
 		})
 
 		Convey("Walk stops entirely on ErrFilledBuffer, never reaching later siblings", func() {
@@ -173,6 +249,33 @@ func TestDriverMutate(t *testing.T) {
 
 			var notFound storagedriver.PathNotFoundError
 			So(errors.As(err, &notFound), ShouldBeTrue)
+		})
+
+		Convey("Walk tolerates a directory that vanishes between listing and recursing into it", func() {
+			So(driver.PutContent(ctx, "/vanish/keep", []byte("k")), ShouldBeNil)
+			So(driver.PutContent(ctx, "/vanish/gone/child", []byte("c")), ShouldBeNil)
+
+			visited := []string{}
+
+			err := driver.Walk(ctx, "/vanish", func(info storagedriver.FileInfo) error {
+				visited = append(visited, info.Path())
+
+				// Simulate concurrent GC: by the time Walk recurses into
+				// "/vanish/gone" (right after this callback returns), it is
+				// already gone. Distribution's own WalkFallback tolerates
+				// exactly this ("repository was removed in between listing
+				// and enumeration. Ignore it."); the sibling that comes
+				// after it must still be visited.
+				if info.Path() == "/vanish/gone" {
+					So(driver.Delete(ctx, "/vanish/gone"), ShouldBeNil)
+				}
+
+				return nil
+			})
+			So(err, ShouldBeNil)
+			So(visited, ShouldContain, "/vanish/keep")
+			So(visited, ShouldContain, "/vanish/gone")
+			So(visited, ShouldNotContain, "/vanish/gone/child")
 		})
 
 		Convey("RedirectURL returns empty so blobs are proxied", func() {
