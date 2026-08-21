@@ -268,8 +268,9 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 const posixRenameExtension = "posix-rename@openssh.com"
 
 // moveFallback emulates replace-on-rename for servers lacking
-// posix-rename@openssh.com. It is not atomic: a crash between the delete and
-// the rename leaves the destination absent.
+// posix-rename@openssh.com. It is not atomic: the destination is absent if
+// anything interrupts the gap between the delete and the rename — a crash,
+// but equally a Rename that itself fails after the Remove already succeeded.
 func (d *Driver) moveFallback(ctx context.Context, sourcePath, destPath string) error {
 	return d.pool.withClient(ctx, func(client *gosftp.Client) error {
 		// Only a missing destination is acceptable here. Any other failure —
@@ -321,11 +322,17 @@ func (d *Driver) Delete(ctx context.Context, subPath string) error {
 		}
 
 		// Concurrent garbage collection may remove entries between the listing
-		// and the delete inside RemoveAll; a vanished entry is tolerated,
-		// since the Stat above already proved subPath existed at call time.
+		// and the delete inside RemoveAll. RemoveAll aborts at its first
+		// error, so a vanished grandchild can leave the rest of the subtree —
+		// including subPath itself — undeleted; only tolerate the error once
+		// a Stat confirms subPath itself is really gone, retrying otherwise.
 		if removeErr := client.RemoveAll(d.fullPath(subPath)); removeErr != nil &&
 			!errors.Is(removeErr, fs.ErrNotExist) {
 			return removeErr
+		} else if removeErr != nil {
+			if _, statErr := client.Stat(d.fullPath(subPath)); statErr == nil {
+				return client.RemoveAll(d.fullPath(subPath))
+			}
 		}
 
 		return nil
@@ -338,7 +345,10 @@ func (d *Driver) Delete(ctx context.Context, subPath string) error {
 // It lists directories with ReadDir, which returns a full os.FileInfo per
 // entry in one round trip, rather than storagedriver.WalkFallback's
 // approach of a Stat per child — over SFTP that is one network round trip
-// per file in the entire registry.
+// per file in the entire registry. WalkOptions are accepted for interface
+// compliance but otherwise discarded: WithStartAfterHint has no effect here,
+// so a paginated-catalog caller relying on it will walk from the beginning
+// every time.
 func (d *Driver) Walk(
 	ctx context.Context, subPath string, walkFn storagedriver.WalkFn, _ ...func(*storagedriver.WalkOptions),
 ) error {
@@ -381,20 +391,25 @@ func (d *Driver) walk(ctx context.Context, subPath string, walkFn storagedriver.
 		walkErr := walkFn(info)
 		if walkErr != nil {
 			if errors.Is(walkErr, storagedriver.ErrSkipDir) {
-				// A directory is simply not entered; a file has no children
-				// to skip, so this instead stops the rest of its siblings.
-				if info.IsDir() {
-					continue
-				}
-
-				return nil
+				// A directory is simply not entered; a file has no children,
+				// so skipping it is a no-op either way — both continue to the
+				// next sibling, matching distribution's own WalkFallback and
+				// its S3/GCS/Azure driver peers.
+				continue
 			}
 
 			return walkErr
 		}
 
 		if info.IsDir() {
-			if err := d.walk(ctx, childPath, walkFn); err != nil {
+			// A directory this ReadDir just listed can vanish before its own
+			// ReadDir runs — concurrent GC racing this walk, exactly as
+			// distribution's WalkFallback tolerates ("repository was removed
+			// in between listing and enumeration. Ignore it."). Any other
+			// error still aborts the walk.
+			var notFound storagedriver.PathNotFoundError
+
+			if err := d.walk(ctx, childPath, walkFn); err != nil && !errors.As(err, &notFound) {
 				return err
 			}
 		}
