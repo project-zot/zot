@@ -191,3 +191,69 @@ func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
 
 	return children, nil
 }
+
+func (d *Driver) PutContent(ctx context.Context, subPath string, content []byte) error {
+	writer, err := d.Writer(ctx, subPath, false)
+	if err != nil {
+		return err
+	}
+
+	if _, err := writer.Write(content); err != nil {
+		_ = writer.Cancel(ctx)
+
+		return mapError(subPath, err)
+	}
+
+	if err := writer.Commit(ctx); err != nil {
+		_ = writer.Cancel(ctx)
+
+		return err
+	}
+
+	return writer.Close()
+}
+
+func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (storagedriver.FileWriter, error) {
+	fullPath := d.fullPath(subPath)
+
+	pooled, err := d.pool.acquire(ctx)
+	if err != nil {
+		return nil, mapError(subPath, err)
+	}
+
+	// SFTP creates no intermediate directories, unlike the object stores the
+	// other remote drivers target.
+	if err := pooled.sftpClient.MkdirAll(path.Dir(fullPath)); err != nil {
+		d.pool.release(pooled, err)
+
+		return nil, mapError(subPath, err)
+	}
+
+	flags := os.O_WRONLY | os.O_CREATE
+	if !isAppend {
+		flags |= os.O_TRUNC
+	}
+
+	file, err := pooled.sftpClient.OpenFile(fullPath, flags)
+	if err != nil {
+		d.pool.release(pooled, err)
+
+		return nil, mapError(subPath, err)
+	}
+
+	var offset int64
+
+	if isAppend {
+		end, err := file.Seek(0, io.SeekEnd)
+		if err != nil {
+			_ = file.Close()
+			d.pool.release(pooled, err)
+
+			return nil, mapError(subPath, err)
+		}
+
+		offset = end
+	}
+
+	return newFileWriter(file, d.pool, pooled, fullPath, offset), nil
+}
