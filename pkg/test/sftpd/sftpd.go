@@ -3,6 +3,7 @@
 package sftpd
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -35,9 +36,13 @@ type Server struct {
 	Username string
 	Password string
 
-	listener net.Listener
-	waitGrp  sync.WaitGroup
-	closeOne sync.Once
+	listener  net.Listener
+	waitGrp   sync.WaitGroup
+	closeOnce sync.Once
+
+	connsMu sync.Mutex
+	conns   map[*ssh.ServerConn]struct{}
+	stopped bool
 }
 
 // Start launches an SFTP server on a random loopback port and registers
@@ -58,7 +63,7 @@ func Start(tb testing.TB, opts Options) *Server {
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 			if conn.User() == testUsername && string(password) == testPassword {
-				return nil, nil //nolint:nilnil // no permissions to attach, matches ssh.PasswordCallback contract
+				return &ssh.Permissions{}, nil
 			}
 
 			return nil, errInvalidCredentials
@@ -66,7 +71,7 @@ func Start(tb testing.TB, opts Options) *Server {
 	}
 	config.AddHostKey(signer)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0") //nolint: noctx
+	listener, err := new(net.ListenConfig).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		tb.Fatalf("listen: %v", err)
 	}
@@ -76,6 +81,7 @@ func Start(tb testing.TB, opts Options) *Server {
 		Username: testUsername,
 		Password: testPassword,
 		listener: listener,
+		conns:    make(map[*ssh.ServerConn]struct{}),
 	}
 
 	server.waitGrp.Add(1)
@@ -112,7 +118,15 @@ func (server *Server) handleConn(conn net.Conn, config *ssh.ServerConfig, opts O
 
 	defer sshConn.Close()
 
-	go ssh.DiscardRequests(requests)
+	if !server.trackConn(sshConn) {
+		return
+	}
+
+	defer server.untrackConn(sshConn)
+
+	server.waitGrp.Go(func() {
+		ssh.DiscardRequests(requests)
+	})
 
 	for newChannel := range channels {
 		if newChannel.ChannelType() != "session" {
@@ -126,13 +140,38 @@ func (server *Server) handleConn(conn net.Conn, config *ssh.ServerConfig, opts O
 			return
 		}
 
-		go serveSubsystem(channel, chanRequests, opts)
+		server.waitGrp.Go(func() {
+			serveSubsystem(channel, chanRequests, opts)
+		})
 	}
+}
+
+// trackConn registers sshConn so Stop can close it. It returns false if the
+// server has already been stopped, in which case the caller should abandon
+// the connection instead of serving it.
+func (server *Server) trackConn(sshConn *ssh.ServerConn) bool {
+	server.connsMu.Lock()
+	defer server.connsMu.Unlock()
+
+	if server.stopped {
+		return false
+	}
+
+	server.conns[sshConn] = struct{}{}
+
+	return true
+}
+
+func (server *Server) untrackConn(sshConn *ssh.ServerConn) {
+	server.connsMu.Lock()
+	defer server.connsMu.Unlock()
+
+	delete(server.conns, sshConn)
 }
 
 func serveSubsystem(channel ssh.Channel, requests <-chan *ssh.Request, opts Options) {
 	for request := range requests {
-		if request.Type != "subsystem" || string(request.Payload[4:]) != "sftp" {
+		if request.Type != "subsystem" || len(request.Payload) < 4 || string(request.Payload[4:]) != "sftp" {
 			_ = request.Reply(false, nil)
 
 			continue
@@ -162,8 +201,17 @@ func serveSubsystem(channel ssh.Channel, requests <-chan *ssh.Request, opts Opti
 
 // Stop shuts the server down and waits for its goroutines to exit.
 func (server *Server) Stop() {
-	server.closeOne.Do(func() {
+	server.closeOnce.Do(func() {
 		_ = server.listener.Close()
+
+		server.connsMu.Lock()
+		server.stopped = true
+
+		for sshConn := range server.conns {
+			_ = sshConn.Close()
+		}
+
+		server.connsMu.Unlock()
 	})
 
 	server.waitGrp.Wait()
