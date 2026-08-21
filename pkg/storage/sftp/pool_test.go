@@ -1,6 +1,7 @@
 package sftp //nolint:testpackage // white-box tests for unexported newPool and splitHostPort
 
 import (
+	"context"
 	"os"
 	"path"
 	"testing"
@@ -39,9 +40,11 @@ func TestPoolReusesAndRecovers(t *testing.T) {
 
 		defer pool.Close()
 
+		ctx := context.Background()
+
 		Convey("serves sequential operations", func() {
 			for range 5 {
-				err := pool.withClient(func(client *gosftp.Client) error {
+				err := pool.withClient(ctx, func(client *gosftp.Client) error {
 					_, serr := client.Stat(path.Join(rootDir, "a.txt"))
 
 					return serr
@@ -54,13 +57,17 @@ func TestPoolReusesAndRecovers(t *testing.T) {
 			So(pool.hasExtension("posix-rename@openssh.com"), ShouldBeTrue)
 		})
 
+		Convey("reports false for an extension it never probed for", func() {
+			So(pool.hasExtension("not-a-real-extension@example.com"), ShouldBeFalse)
+		})
+
 		// server.Stop() closes the listener permanently, so this asserts the
 		// failure path, not reconnect-recovery. Genuine reconnect coverage
 		// needs a server that comes back and is deferred to the real-host run.
 		Convey("surfaces an error once the server is gone", func() {
 			server.Stop()
 
-			err := pool.withClient(func(client *gosftp.Client) error {
+			err := pool.withClient(ctx, func(client *gosftp.Client) error {
 				_, serr := client.Stat(path.Join(rootDir, "a.txt"))
 
 				return serr
@@ -88,15 +95,17 @@ func TestPoolCapsConcurrentConnections(t *testing.T) {
 
 		defer pool.Close()
 
-		first, err := pool.acquire()
+		ctx := context.Background()
+
+		first, err := pool.acquire(ctx)
 		So(err, ShouldBeNil)
 
-		second, err := pool.acquire()
+		second, err := pool.acquire(ctx)
 		So(err, ShouldBeNil)
 
 		Convey("a third acquire is bounded by IOTimeout and fails, not hangs", func() {
 			start := time.Now()
-			third, thirdErr := pool.acquire()
+			third, thirdErr := pool.acquire(ctx)
 			elapsed := time.Since(start)
 
 			So(third, ShouldBeNil)
@@ -110,11 +119,132 @@ func TestPoolCapsConcurrentConnections(t *testing.T) {
 		Convey("acquire succeeds again once a held connection is released", func() {
 			pool.release(first, nil)
 
-			third, err := pool.acquire()
+			third, err := pool.acquire(ctx)
 			So(err, ShouldBeNil)
 
 			pool.release(third, nil)
 			pool.release(second, nil)
 		})
+	})
+}
+
+// TestCloseDoesNotLeakDirectAcquire proves that a connection acquired
+// directly (the pattern a streaming Reader/Writer uses, holding a
+// connection across many calls instead of one withClient round trip) is
+// never leaked when its release races Close. Before this fix, Close drained
+// idle once and returned without ever checking it again, so a release that
+// ran after the drain silently re-parked the connection in idle — a
+// connection and its keepalive goroutine that nothing would ever close.
+func TestCloseDoesNotLeakDirectAcquire(t *testing.T) {
+	Convey("release after Close does not leak the connection or its keepalive goroutine", t, func() {
+		rootDir := t.TempDir()
+		server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
+
+		pool, err := newPool(testConfig(server))
+		So(err, ShouldBeNil)
+
+		ctx := context.Background()
+
+		pooled, err := pool.acquire(ctx)
+		So(err, ShouldBeNil)
+
+		err = pool.Close()
+		So(err, ShouldBeNil)
+
+		// Simulates a streaming handle that acquired its connection before
+		// Close ran and only releases it once the stream finishes.
+		pool.release(pooled, nil)
+
+		So(len(pool.idle), ShouldEqual, 0)
+
+		select {
+		case _, stillOpen := <-pooled.stopKeep:
+			So(stillOpen, ShouldBeFalse)
+		case <-time.After(2 * time.Second):
+			t.Fatal("keepalive was never stopped: stopKeep was not closed")
+		}
+	})
+}
+
+// TestReleaseIsIdempotent proves that releasing the same checkout twice is a
+// safe no-op rather than corrupting the pool. Before this fix, a second
+// release for a healthy connection would push it into idle a second time
+// (letting two callers hand out the same *conn concurrently) and send a
+// second token into slots — which blocks forever once slots is already
+// full, since a channel's capacity bounds tokens in the channel, not tokens
+// in circulation.
+func TestReleaseIsIdempotent(t *testing.T) {
+	Convey("releasing the same connection twice does not corrupt the pool", t, func() {
+		rootDir := t.TempDir()
+		server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
+
+		cfg := testConfig(server)
+		cfg.MaxThreads = 1
+
+		pool, err := newPool(cfg)
+		So(err, ShouldBeNil)
+
+		defer pool.Close()
+
+		ctx := context.Background()
+
+		pooled, err := pool.acquire(ctx)
+		So(err, ShouldBeNil)
+
+		pool.release(pooled, nil)
+
+		done := make(chan struct{})
+
+		go func() {
+			pool.release(pooled, nil)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second release hung, likely blocked sending into a full slots channel")
+		}
+
+		So(len(pool.idle), ShouldEqual, 1)
+		So(uint64(len(pool.slots)), ShouldEqual, cfg.MaxThreads)
+	})
+}
+
+// TestFailedAcquireReleasesSlot proves the one line of leak-prevention in
+// acquire has no gap: a checkoutConn failure (here, every dial failing
+// because the server is gone) must still return the slot it took. If it
+// didn't, repeating this MaxThreads+1 times would exhaust slots and the
+// final acquire would block for the whole IOTimeout instead of failing
+// immediately once its own dial attempts are cut short.
+func TestFailedAcquireReleasesSlot(t *testing.T) {
+	Convey("a failed acquire returns its slot", t, func() {
+		rootDir := t.TempDir()
+		server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
+
+		cfg := testConfig(server)
+		cfg.MaxThreads = 2
+		cfg.IOTimeout = 200 * time.Millisecond
+
+		pool, err := newPool(cfg)
+		So(err, ShouldBeNil)
+
+		defer pool.Close()
+
+		<-pool.idle // discard the eager probe so every acquire below must dial
+
+		server.Stop()
+
+		ctx := context.Background()
+
+		for range cfg.MaxThreads + 1 {
+			start := time.Now()
+			_, err := pool.acquire(ctx)
+			elapsed := time.Since(start)
+
+			So(err, ShouldNotBeNil)
+			So(uint64(len(pool.slots)), ShouldEqual, cfg.MaxThreads)
+			So(elapsed < 3*cfg.IOTimeout, ShouldBeTrue)
+		}
 	})
 }
