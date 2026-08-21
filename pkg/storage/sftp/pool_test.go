@@ -2,6 +2,7 @@ package sftp //nolint:testpackage // white-box tests for unexported newPool and 
 
 import (
 	"context"
+	"net"
 	"os"
 	"path"
 	"testing"
@@ -273,5 +274,44 @@ func TestCheckoutConnEvictsDeadIdleConn(t *testing.T) {
 		// assertion deep-reflects into *conn, racing against the live
 		// connection's own keepalive goroutine touching the same fields.
 		So(fresh != deadConn, ShouldBeTrue)
+	})
+}
+
+// TestNewPoolBoundsProbeDialByIOTimeout proves the eager probe dial in
+// newPool cannot hang zot's startup forever against a host that accepts
+// the TCP connection and then never speaks SSH. This has been the subject
+// of three claims in a row about the same timeout, the first two wrong on
+// inspection alone, so this one is evidence rather than another claim.
+func TestNewPoolBoundsProbeDialByIOTimeout(t *testing.T) {
+	Convey("a silent-after-accept host fails newPool within IOTimeout instead of hanging", t, func() {
+		listener, err := new(net.ListenConfig).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		So(err, ShouldBeNil)
+
+		defer listener.Close()
+
+		cfg := Config{
+			InsecureHostKey: true,
+			Username:        "user",
+			Password:        "pass",
+			IOTimeout:       200 * time.Millisecond,
+		}
+		cfg.Host, cfg.Port = splitHostPort(listener.Addr().String())
+
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+
+			time.Sleep(3 * cfg.IOTimeout) // outlive the client's own deadline
+		}()
+
+		start := time.Now()
+		_, err = newPool(cfg)
+		elapsed := time.Since(start)
+
+		So(err, ShouldNotBeNil)
+		So(elapsed < 3*cfg.IOTimeout, ShouldBeTrue)
 	})
 }
