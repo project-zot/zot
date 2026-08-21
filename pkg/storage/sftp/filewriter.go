@@ -20,6 +20,7 @@ type fileWriter struct {
 	buffered  *bufio.Writer
 	path      string
 	subPath   string
+	isAppend  bool
 	size      int64
 	closed    bool
 	committed bool
@@ -27,7 +28,7 @@ type fileWriter struct {
 }
 
 func newFileWriter(
-	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, size int64,
+	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, isAppend bool, size int64,
 ) *fileWriter {
 	return &fileWriter{
 		file:     file,
@@ -36,6 +37,7 @@ func newFileWriter(
 		buffered: bufio.NewWriter(file),
 		path:     remotePath,
 		subPath:  subPath,
+		isAppend: isAppend,
 		size:     size,
 	}
 }
@@ -134,6 +136,16 @@ func (fw *fileWriter) flushAndSync() error {
 // pool slot. pool.release is idempotent (guarded by conn.released's CAS), so
 // this cannot double-release if a caller does go on to call Close or Cancel
 // anyway.
+//
+// A non-append failure also removes the destination: it was either freshly
+// created or truncated by this Writer, so a partial write left behind would
+// sit at its final path looking like complete content. An append failure
+// must NOT remove anything: it holds prior chunks of a resumable upload
+// (zot's chunked blob upload calls Writer(isAppend=true) once per PATCH),
+// and by the time Commit has released the connection, fw.pooled belongs to
+// whoever checks it out next — touching it afterwards would be a
+// use-after-release. The eventual cleanup for an abandoned append upload is
+// ImageStore.DeleteBlobUpload's explicit Cancel, not this path.
 func (fw *fileWriter) Commit(_ context.Context) error {
 	switch {
 	case fw.closed:
@@ -146,6 +158,10 @@ func (fw *fileWriter) Commit(_ context.Context) error {
 
 	if err := fw.flushAndSync(); err != nil {
 		_ = fw.file.Close()
+
+		if !fw.isAppend {
+			_ = fw.pooled.sftpClient.Remove(fw.path)
+		}
 
 		fw.closed = true
 
