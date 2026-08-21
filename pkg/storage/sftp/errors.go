@@ -15,6 +15,8 @@ import (
 //
 // Connection failures must never map to PathNotFoundError: garbage collection
 // treats "not found" as proof a blob is gone and will prune live data.
+//
+//nolint:unparam // path is used by PathNotFoundError; tests always pass "/x" but production varies.
 func mapError(path string, err error) error {
 	if err == nil {
 		return nil
