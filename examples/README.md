@@ -1355,6 +1355,50 @@ Example (Workload Identity, secret-less):
     }
 ```
 
+### SFTP
+
+zot supports storing blobs on a remote host over SFTP. For a full example see [sftp config](config-sftp.json).
+
+Two root directories are involved, and they must not be confused:
+
+- `storage.rootDirectory` is a **local** path on the machine running zot. It only ever holds the local BoltDB dedupe-cache database and the metadata database — no image content is written there.
+- `storage.storageDriver.rootdirectory` is the **remote** path on the SFTP host. This is where zot lays out the actual OCI content — blobs, manifests, `index.json`.
+
+Pointing `rootDirectory` at anything other than a small local path defeats the purpose of the driver: it fills the local disk you were trying to avoid filling, while the remote path holds the registry's real content.
+
+```
+    "storage": {
+        "rootDirectory": "/var/lib/zot",  # local: dedupe cache + metadata DB only
+        "dedupe": true,
+        "gc": true,
+        "gcDelay": "2h",
+        "gcInterval": "24h",
+        "storageDriver": {
+            "name": "sftp",
+            "host": "files.example.com",
+            "port": 22,
+            "username": "zot",
+            "privatekey": "/etc/zot/id_ed25519",
+            "knownhosts": "/etc/zot/known_hosts",
+            "rootdirectory": "/home/zot/zot-blobs",  # remote: actual OCI layout lives here
+            "maxthreads": 8,
+            "iotimeout": "60s"
+        }
+    }
+```
+
+The driver authenticates with a private key (`privatekey`, and optionally `privatekeypassphrase`) or a password (`password`); the remote host's identity is verified against `knownhosts` unless `insecurehostkey` is set, which is not recommended in production. `maxthreads` bounds the number of concurrent SFTP sessions opened against the host, and `iotimeout` bounds how long a single read/write/stat call may block.
+
+`gcDelay` and `gcInterval` are set well above zot's local-storage defaults deliberately: every garbage-collection pass walks the remote store over the network, so frequent collection is far more expensive here than on local disk.
+
+### Remote storage driver constraints
+
+The following constraints apply identically to all of zot's remote storage drivers — `s3`, `gcs`, `azure`, and `sftp` — because they come from zot's remote-storage architecture, not from any one driver:
+
+- CVE scanning cannot be enabled together with a remote storage driver; zot fails config validation at startup if both are set (`pkg/cli/server/root.go:628-633`, and per-subpath at `:637`).
+- `extensions.sync.downloadDir` is required when sync is enabled alongside a remote storage driver; config validation fails otherwise (`pkg/cli/server/root.go:686-691`, and per-subpath at `:734-739`).
+- `redirectBlobURL` is unsupported with the sftp driver, since SFTP has no signed-URL equivalent for zot to redirect clients to. This driver's `RedirectURL` always returns an empty string, and zot rejects the combination at config-validation time (`pkg/cli/server/root.go:675-682`, and per-subpath at `:722-730`).
+
 ### S3 permissions scopes
 
 The following AWS policy is required by zot for push and pull. Make sure to replace S3_BUCKET_NAME with the name of your bucket.
