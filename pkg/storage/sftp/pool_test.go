@@ -248,3 +248,30 @@ func TestFailedAcquireReleasesSlot(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckoutConnEvictsDeadIdleConn proves checkoutConn never hands out an
+// idle connection keepalive has marked dead: it must discard it and dial a
+// replacement instead.
+func TestCheckoutConnEvictsDeadIdleConn(t *testing.T) {
+	Convey("checkoutConn discards an idle connection marked dead", t, func() {
+		rootDir := t.TempDir()
+		server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
+
+		pool, err := newPool(testConfig(server))
+		So(err, ShouldBeNil)
+
+		defer pool.Close()
+
+		deadConn := <-pool.idle
+		deadConn.dead.Store(true)
+		pool.idle <- deadConn
+
+		fresh, err := pool.checkoutConn(context.Background())
+		So(err, ShouldBeNil)
+
+		// A plain pointer-identity comparison, not ShouldNotEqual: that
+		// assertion deep-reflects into *conn, racing against the live
+		// connection's own keepalive goroutine touching the same fields.
+		So(fresh != deadConn, ShouldBeTrue)
+	})
+}
