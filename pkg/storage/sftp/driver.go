@@ -255,5 +255,5 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 		offset = end
 	}
 
-	return newFileWriter(file, d.pool, pooled, fullPath, offset), nil
+	return newFileWriter(file, d.pool, pooled, fullPath, subPath, offset), nil
 }

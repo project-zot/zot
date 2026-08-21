@@ -157,8 +157,8 @@ func (p *pool) recordExtensions(probeConn *conn) {
 	p.extensions = map[string]bool{}
 
 	for _, name := range []string{"posix-rename@openssh.com", "fsync@openssh.com", "hardlink@openssh.com"} {
-		_, ok := probeConn.sftpClient.HasExtension(name)
-		p.extensions[name] = ok
+		value, ok := probeConn.sftpClient.HasExtension(name)
+		p.extensions[name] = ok && value == "1"
 	}
 }
 
