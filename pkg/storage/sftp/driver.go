@@ -3,6 +3,7 @@ package sftp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -222,9 +223,27 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 		return nil, mapError(subPath, err)
 	}
 
-	// SFTP creates no intermediate directories, unlike the object stores the
-	// other remote drivers target.
-	if err := pooled.sftpClient.MkdirAll(path.Dir(fullPath)); err != nil {
+	if isAppend {
+		// An append Writer must fail when the path does not exist: every
+		// imagestore caller of Writer(isAppend=true) turns PathNotFoundError
+		// into ErrUploadNotFound, and O_CREATE alone would instead resurrect
+		// an unknown or already-finished upload as a zero-length file — a 204
+		// or a digest-mismatch 400 where the registry owes a 404. zot's local
+		// driver stats for the same reason (pkg/storage/local/driver.go).
+		// Stating rather than dropping O_CREATE keeps the outcome independent
+		// of whether a given server answers a create-less open on a missing
+		// file with NO_SUCH_FILE or with a generic FAILURE.
+		if _, err := pooled.sftpClient.Stat(fullPath); err != nil {
+			d.pool.release(pooled, err)
+
+			return nil, mapError(subPath, err)
+		}
+	} else if err := pooled.sftpClient.MkdirAll(path.Dir(fullPath)); err != nil {
+		// SFTP creates no intermediate directories, unlike the object stores
+		// the other remote drivers target. Only the non-append case needs
+		// this: an appendable file's parent already exists, and creating it
+		// here would litter the remote with empty directories on every
+		// unknown-upload request.
 		d.pool.release(pooled, err)
 
 		return nil, mapError(subPath, err)
@@ -336,6 +355,12 @@ func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
 // under this call.
 const deleteAttempts = 3
 
+// errDeleteIncomplete replaces the last attempt's fs.ErrNotExist once a Stat
+// has proved subPath is still there. Returning that raw error would map to
+// PathNotFoundError, telling garbage collection the subtree is gone while it
+// still exists — the one translation errors.go exists to prevent.
+var errDeleteIncomplete = errors.New("sftp: delete left part of the subtree behind")
+
 func (d *Driver) Delete(ctx context.Context, subPath string) error {
 	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
 		if _, statErr := client.Stat(d.fullPath(subPath)); statErr != nil {
@@ -369,7 +394,8 @@ func (d *Driver) Delete(ctx context.Context, subPath string) error {
 			}
 		}
 
-		return removeErr
+		//nolint:errorlint // deliberately not %w: wrapping fs.ErrNotExist here would map back to PathNotFoundError
+		return fmt.Errorf("%w after %d attempts: %v", errDeleteIncomplete, deleteAttempts, removeErr)
 	})
 
 	return mapError(subPath, err)

@@ -32,6 +32,12 @@ type fileWriter struct {
 // fast path, so a future edit cannot silently drop it.
 var _ io.ReaderFrom = (*fileWriter)(nil)
 
+// writeBufferSize matches pkg/sftp's default maxPacket. bufio's own 4 KiB
+// default would turn a client trickling data — short reads from an HTTP body,
+// each landing as a sub-packet Write — into eight SFTP write packets and eight
+// round trips where one would do.
+const writeBufferSize = 32 * 1024
+
 func newFileWriter(
 	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, isAppend bool, size int64,
 ) *fileWriter {
@@ -39,7 +45,7 @@ func newFileWriter(
 		file:     file,
 		pool:     connPool,
 		pooled:   pooled,
-		buffered: bufio.NewWriter(file),
+		buffered: bufio.NewWriterSize(file, writeBufferSize),
 		path:     remotePath,
 		subPath:  subPath,
 		isAppend: isAppend,
@@ -146,6 +152,8 @@ func (fw *fileWriter) Cancel(_ context.Context) error {
 	return nil
 }
 
+const fsyncExtension = "fsync@openssh.com"
+
 // flushAndSync flushes buffered data and, when the server supports it,
 // fsyncs the remote file. fsync@openssh.com is optional: a server without it
 // still persists the write, so hasExtension being false is not itself a
@@ -155,7 +163,7 @@ func (fw *fileWriter) flushAndSync() error {
 		return err
 	}
 
-	if fw.pool.hasExtension("fsync@openssh.com") {
+	if fw.pool.hasExtension(fsyncExtension) {
 		return fw.file.Sync()
 	}
 

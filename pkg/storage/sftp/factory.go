@@ -17,8 +17,9 @@ import (
 const minThreads = uint64(1)
 
 var (
-	errHostRequired     = errors.New("sftp: host is required")
-	errUsernameRequired = errors.New("sftp: username is required")
+	errHostRequired         = errors.New("sftp: host is required")
+	errUsernameRequired     = errors.New("sftp: username is required")
+	errIOTimeoutNotPositive = errors.New("sftp: iotimeout must be positive")
 )
 
 func init() { //nolint:gochecknoinits // driver self-registration, matching upstream drivers
@@ -121,6 +122,13 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
 			return cfg, "", fmt.Errorf("sftp: invalid iotimeout: %w", err)
+		}
+
+		// A non-positive value would make context.WithTimeout in pool.acquire
+		// expire before it is even consulted, so every operation — the startup
+		// probe dial included — would fail with an unexplained timeout.
+		if parsed <= 0 {
+			return cfg, "", fmt.Errorf("%w: %s", errIOTimeoutNotPositive, raw)
 		}
 
 		cfg.IOTimeout = parsed
