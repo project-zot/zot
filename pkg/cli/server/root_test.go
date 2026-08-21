@@ -4861,3 +4861,64 @@ func TestAPIKeyMaxLifetimeConfig(t *testing.T) {
 		})
 	})
 }
+
+func TestSFTPStorageConfig(t *testing.T) {
+	oldArgs := os.Args
+
+	defer func() { os.Args = oldArgs }()
+
+	Convey("sftp storage driver config", t, func() {
+		Convey("is accepted by validation", func() {
+			content := fmt.Sprintf(`{
+				"storage": {
+					"rootDirectory": "%s",
+					"dedupe": false,
+					"storageDriver": {
+						"name": "sftp",
+						"host": "example.com",
+						"username": "u",
+						"password": "p",
+						"insecurehostkey": true,
+						"rootdirectory": "/remote/zot"
+					}
+				},
+				"http": {"address": "127.0.0.1", "port": "8080"},
+				"log": {"level": "debug"}
+			}`, t.TempDir())
+
+			tmpfile := MakeTempFileWithContent(t, "zot-sftp.json", content)
+
+			os.Args = []string{"cli_test", "verify", tmpfile}
+
+			So(cli.NewServerRootCmd().Execute(), ShouldBeNil)
+		})
+
+		Convey("rejects redirectBlobURL", func() {
+			content := fmt.Sprintf(`{
+				"storage": {
+					"rootDirectory": "%s",
+					"dedupe": false,
+					"redirectBlobURL": true,
+					"storageDriver": {
+						"name": "sftp",
+						"host": "example.com",
+						"username": "u",
+						"password": "p",
+						"insecurehostkey": true,
+						"rootdirectory": "/remote/zot"
+					}
+				},
+				"http": {"address": "127.0.0.1", "port": "8080"},
+				"log": {"level": "debug"}
+			}`, t.TempDir())
+
+			tmpfile := MakeTempFileWithContent(t, "zot-sftp-redirect.json", content)
+
+			os.Args = []string{"cli_test", "verify", tmpfile}
+
+			err := cli.NewServerRootCmd().Execute()
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is not supported with the sftp storage driver")
+		})
+	})
+}
