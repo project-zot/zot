@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io/fs"
 
 	gosftp "github.com/pkg/sftp"
 
@@ -18,19 +19,23 @@ type fileWriter struct {
 	pooled    *conn
 	buffered  *bufio.Writer
 	path      string
+	subPath   string
 	size      int64
 	closed    bool
 	committed bool
 	cancelled bool
 }
 
-func newFileWriter(file *gosftp.File, connPool *pool, pooled *conn, remotePath string, size int64) *fileWriter {
+func newFileWriter(
+	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, size int64,
+) *fileWriter {
 	return &fileWriter{
 		file:     file,
 		pool:     connPool,
 		pooled:   pooled,
 		buffered: bufio.NewWriter(file),
 		path:     remotePath,
+		subPath:  subPath,
 		size:     size,
 	}
 }
@@ -75,13 +80,16 @@ func (fw *fileWriter) Close() error {
 
 	fw.pool.release(fw.pooled, err)
 
-	return err
+	return mapError(fw.subPath, err)
 }
 
 // Cancel discards the partial upload: it closes the file, removes it from
 // the remote host, and releases the pooled connection exactly once. A file
 // that never made it to the remote (e.g. because Write never flushed) is not
-// an error — ErrSSHFxNoSuchFile is swallowed.
+// an error: pkg/sftp's Client.Remove normalises a missing-file status into
+// fs.ErrNotExist (see normaliseError in client.go), never into the fxerr
+// sentinel gosftp.ErrSSHFxNoSuchFile — that sentinel has no Is/Unwrap, so it
+// never matches here and must not be used as the tolerance check.
 func (fw *fileWriter) Cancel(_ context.Context) error {
 	if fw.closed {
 		return zerr.ErrFileAlreadyClosed
@@ -96,13 +104,36 @@ func (fw *fileWriter) Cancel(_ context.Context) error {
 
 	fw.pool.release(fw.pooled, err)
 
-	if err != nil && !errors.Is(err, gosftp.ErrSSHFxNoSuchFile) {
-		return mapError(fw.path, err)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return mapError(fw.subPath, err)
 	}
 
 	return nil
 }
 
+// flushAndSync flushes buffered data and, when the server supports it,
+// fsyncs the remote file. fsync@openssh.com is optional: a server without it
+// still persists the write, so hasExtension being false is not itself a
+// failure.
+func (fw *fileWriter) flushAndSync() error {
+	if err := fw.buffered.Flush(); err != nil {
+		return err
+	}
+
+	if fw.pool.hasExtension("fsync@openssh.com") {
+		return fw.file.Sync()
+	}
+
+	return nil
+}
+
+// Commit finalises the upload. On failure it closes the file and releases
+// the pooled connection before returning: callers such as
+// ImageStore.FinishBlobUpload abandon the writer on a Commit error without
+// calling Close or Cancel, so Commit must not leave the writer holding its
+// pool slot. pool.release is idempotent (guarded by conn.released's CAS), so
+// this cannot double-release if a caller does go on to call Close or Cancel
+// anyway.
 func (fw *fileWriter) Commit(_ context.Context) error {
 	switch {
 	case fw.closed:
@@ -113,17 +144,14 @@ func (fw *fileWriter) Commit(_ context.Context) error {
 		return zerr.ErrFileAlreadyCancelled
 	}
 
-	if err := fw.buffered.Flush(); err != nil {
-		return mapError(fw.path, err)
-	}
+	if err := fw.flushAndSync(); err != nil {
+		_ = fw.file.Close()
 
-	// fsync@openssh.com is optional. A server without it still persists the
-	// write; treat an unsupported extension as success rather than failing an
-	// otherwise complete upload.
-	if fw.pool.hasExtension("fsync@openssh.com") {
-		if err := fw.file.Sync(); err != nil {
-			return mapError(fw.path, err)
-		}
+		fw.closed = true
+
+		fw.pool.release(fw.pooled, err)
+
+		return mapError(fw.subPath, err)
 	}
 
 	fw.committed = true
