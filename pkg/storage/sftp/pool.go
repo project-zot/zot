@@ -131,8 +131,13 @@ func newPool(cfg Config) (*pool, error) {
 	}
 
 	// Dial once eagerly so configuration errors surface at startup rather than
-	// on the first push.
-	probe, err := newPool.dial(context.Background())
+	// on the first push. Bounded by IOTimeout, same as every later dial
+	// through acquire: a host that accepts TCP and then stays silent must
+	// fail startup with a clear error instead of hanging zot forever.
+	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.IOTimeout)
+	defer cancel()
+
+	probe, err := newPool.dial(probeCtx)
 	if err != nil {
 		return nil, err
 	}
