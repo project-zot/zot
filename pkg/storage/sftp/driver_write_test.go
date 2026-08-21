@@ -120,6 +120,64 @@ func TestDriverWrite(t *testing.T) {
 			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
 		})
 
+		// Regression for a review finding: the previous round's fix set
+		// closed on a Commit failure, which made PutContent's own cleanup
+		// call (writer.Cancel) short-circuit on the closed guard and skip
+		// Remove — silently leaving a truncated blob at the destination
+		// path. Commit itself must now remove a non-append destination on
+		// failure. Flips the pool's cached fsync@openssh.com extension bit
+		// so Commit's flushAndSync attempts a real Sync call the actual
+		// server (and therefore the client's own extension cache) never
+		// advertised, producing a genuine failure through the exact path
+		// PutContent drives — no reaching into PutContent's internal writer
+		// required.
+		Convey("PutContent Commit failure releases the slot and removes the destination", func() {
+			driver.pool.mutex.Lock()
+			driver.pool.extensions["fsync@openssh.com"] = true
+			driver.pool.mutex.Unlock()
+
+			err := driver.PutContent(ctx, "/putcontent-commit-fails", []byte("data"))
+			So(err, ShouldNotBeNil)
+
+			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
+
+			_, statErr := os.Stat(path.Join(rootDir, "putcontent-commit-fails"))
+			So(os.IsNotExist(statErr), ShouldBeTrue)
+		})
+
+		// The opposite case: an append Commit failure must NOT remove
+		// anything, since zot's chunked blob upload calls
+		// Writer(isAppend=true) once per PATCH and a mid-upload Commit
+		// failure must leave prior chunks intact for a retry or an eventual
+		// DeleteBlobUpload. This is the assertion that stops someone
+		// "simplifying" Commit's failure branch into an unconditional
+		// Remove later.
+		Convey("Append Commit failure preserves previously written content", func() {
+			writer, err := driver.Writer(ctx, "/append-commit-fails", false)
+			So(err, ShouldBeNil)
+			_, err = writer.Write([]byte("first"))
+			So(err, ShouldBeNil)
+			So(writer.Commit(ctx), ShouldBeNil)
+			So(writer.Close(), ShouldBeNil)
+
+			appender, err := driver.Writer(ctx, "/append-commit-fails", true)
+			So(err, ShouldBeNil)
+
+			_, err = appender.Write([]byte("-second"))
+			So(err, ShouldBeNil)
+
+			driver.pool.mutex.Lock()
+			driver.pool.extensions["fsync@openssh.com"] = true
+			driver.pool.mutex.Unlock()
+
+			So(appender.Commit(ctx), ShouldNotBeNil)
+			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
+
+			content, err := driver.GetContent(ctx, "/append-commit-fails")
+			So(err, ShouldBeNil)
+			So(string(content), ShouldEqual, "first-second")
+		})
+
 		Convey("fileWriter idempotency", func() {
 			closer, err := driver.Writer(ctx, "/idempotent-close", false)
 			So(err, ShouldBeNil)
