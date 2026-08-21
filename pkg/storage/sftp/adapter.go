@@ -18,7 +18,7 @@ type Adapter struct {
 	store storagedriver.StorageDriver
 }
 
-// asserts Adapter implements zot's 15-method storage driver interface, so a
+// asserts Adapter implements zot's storage driver interface, so a
 // missing method fails here rather than during Task 8's wiring.
 var _ storageTypes.Driver = (*Adapter)(nil)
 
@@ -38,6 +38,20 @@ func (a *Adapter) Name() string {
 // The adapter holds a base.Regulator wrapper rather than *Driver, so it
 // cannot reach a MkdirAll directly even if one were wanted.
 func (a *Adapter) EnsureDir(path string) error {
+	return nil
+}
+
+// ListSubDirs returns no directories, matching the s3 adapter, so startup
+// namespace pruning skips sftp stores.
+// ponytail: empty namespace dirs stay on the remote; implement with a
+// non-recursive rmdir on *Driver if that matters.
+func (a *Adapter) ListSubDirs(string) ([]string, error) {
+	return nil, nil
+}
+
+// RemoveEmptyDir is a no-op: the wrapped driver's Delete is recursive, so it
+// cannot safely remove only an empty directory.
+func (a *Adapter) RemoveEmptyDir(string) error {
 	return nil
 }
 
