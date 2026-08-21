@@ -1,12 +1,8 @@
-// This file is package sftp_test, unlike its five sibling _test.go files in
-// this package: it only needs the exported factory.Create entry point, and
-// the sibling files' package sftp declarations already keep the sftp
-// package (and its init() registration) linked into this test binary.
-package sftp_test
+package sftp //nolint:testpackage // white-box tests for unexported factory error sentinels
 
 import (
 	"context"
-	"net"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -20,12 +16,7 @@ func TestFactory(t *testing.T) {
 	Convey("factory", t, func() {
 		rootDir := t.TempDir()
 		server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
-
-		host, portStr, err := net.SplitHostPort(server.Addr)
-		So(err, ShouldBeNil)
-
-		port, err := strconv.Atoi(portStr)
-		So(err, ShouldBeNil)
+		host, port := splitHostPort(server.Addr)
 
 		params := map[string]any{
 			"host":            host,
@@ -47,7 +38,7 @@ func TestFactory(t *testing.T) {
 			broken := map[string]any{"username": "x", "password": "y", "insecurehostkey": true}
 
 			_, err := factory.Create(context.Background(), "sftp", broken)
-			So(err, ShouldNotBeNil)
+			So(errors.Is(err, errHostRequired), ShouldBeTrue)
 		})
 
 		Convey("requires knownhosts unless insecure", func() {
@@ -58,7 +49,7 @@ func TestFactory(t *testing.T) {
 			}
 
 			_, err := factory.Create(context.Background(), "sftp", strict)
-			So(err, ShouldNotBeNil)
+			So(errors.Is(err, errKnownHostsRequired), ShouldBeTrue)
 		})
 
 		Convey("rejects a config with no username", func() {
@@ -69,7 +60,7 @@ func TestFactory(t *testing.T) {
 			}
 
 			_, err := factory.Create(context.Background(), "sftp", broken)
-			So(err, ShouldNotBeNil)
+			So(errors.Is(err, errUsernameRequired), ShouldBeTrue)
 		})
 
 		Convey("rejects a config with no auth method", func() {
@@ -80,7 +71,7 @@ func TestFactory(t *testing.T) {
 			}
 
 			_, err := factory.Create(context.Background(), "sftp", broken)
-			So(err, ShouldNotBeNil)
+			So(errors.Is(err, errNoAuthMethod), ShouldBeTrue)
 		})
 
 		Convey("rejects an unparseable port", func() {
@@ -91,9 +82,16 @@ func TestFactory(t *testing.T) {
 			}
 
 			_, err := factory.Create(context.Background(), "sftp", broken)
-			So(err, ShouldNotBeNil)
+			So(errors.Is(err, strconv.ErrSyntax), ShouldBeTrue)
 		})
 
+		// No sentinel exists for this path: time.ParseDuration returns a plain
+		// error, not a typed/wrapped value errors.Is can match. ShouldNotBeNil
+		// still discriminates, though — see task-7-report.md's fix-round-2
+		// notes for the proof: the dial only succeeds within IOTimeout's
+		// default of 60s because host/port/username/password are otherwise
+		// valid here, so removing this check turns this case into a false
+		// pass (nil error) rather than merely a different error.
 		Convey("rejects an unparseable iotimeout", func() {
 			broken := map[string]any{
 				"host": host, "port": port,
