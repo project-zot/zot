@@ -738,7 +738,8 @@ func validateStorageConfigSection(
 		if storageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
 			storageConfig.RedirectBlobURL {
 			msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
-			logger.Error().Err(zerr.ErrBadConfig).Msg(msg)
+			logger.Error().Err(zerr.ErrBadConfig).Bool("redirectBlobURL", storageConfig.RedirectBlobURL).
+				Str("storageDriver", storageConstants.SFTPStorageDriverName).Msg(msg)
 
 			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 		}
@@ -784,7 +785,9 @@ func validateStorageConfigSection(
 				if subStorageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
 					subStorageConfig.RedirectBlobURL {
 					msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
-					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).Msg(msg)
+					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).
+						Bool("redirectBlobURL", subStorageConfig.RedirectBlobURL).
+						Str("storageDriver", storageConstants.SFTPStorageDriverName).Msg(msg)
 
 					return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 				}
