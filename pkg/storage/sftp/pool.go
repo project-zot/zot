@@ -307,7 +307,14 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	// pkg/sftp gives no way to tell them apart. Classifying this as permanent
 	// is a deliberate trade-off: it favours fast, clear failure on the common
 	// misconfiguration case over retrying the rarer transient one.
-	sftpClient, err := gosftp.NewClient(sshClient)
+	//
+	// UseFstat: File.WriteTo (used by readCloser's io.Copy fast path) picks its
+	// concurrency by stat'ing the file, and the default stat-by-path fails once
+	// GC has unlinked the blob even though this handle, already open, survives
+	// the unlink. Fstat operates on the handle instead, so a pull racing GC's
+	// removal does not turn into a spurious PathNotFoundError on a read that
+	// would otherwise have succeeded.
+	sftpClient, err := gosftp.NewClient(sshClient, gosftp.UseFstat(true))
 	if err != nil {
 		_ = sshClient.Close()
 
