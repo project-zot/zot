@@ -1,3 +1,7 @@
+// This file is package sftp_test, unlike its five sibling _test.go files in
+// this package: it only needs the exported factory.Create entry point, and
+// the sibling files' package sftp declarations already keep the sftp
+// package (and its init() registration) linked into this test binary.
 package sftp_test
 
 import (
@@ -54,6 +58,51 @@ func TestFactory(t *testing.T) {
 			}
 
 			_, err := factory.Create(context.Background(), "sftp", strict)
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("rejects a config with no username", func() {
+			broken := map[string]any{
+				"host": host, "port": port,
+				"password": server.Password, "insecurehostkey": true,
+				"rootdirectory": rootDir,
+			}
+
+			_, err := factory.Create(context.Background(), "sftp", broken)
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("rejects a config with no auth method", func() {
+			broken := map[string]any{
+				"host": host, "port": port,
+				"username": server.Username, "insecurehostkey": true,
+				"rootdirectory": rootDir,
+			}
+
+			_, err := factory.Create(context.Background(), "sftp", broken)
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("rejects an unparseable port", func() {
+			broken := map[string]any{
+				"host": host, "port": "not-a-port",
+				"username": server.Username, "password": server.Password,
+				"insecurehostkey": true, "rootdirectory": rootDir,
+			}
+
+			_, err := factory.Create(context.Background(), "sftp", broken)
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("rejects an unparseable iotimeout", func() {
+			broken := map[string]any{
+				"host": host, "port": port,
+				"username": server.Username, "password": server.Password,
+				"insecurehostkey": true, "rootdirectory": rootDir,
+				"iotimeout": "not-a-duration",
+			}
+
+			_, err := factory.Create(context.Background(), "sftp", broken)
 			So(err, ShouldNotBeNil)
 		})
 	})
