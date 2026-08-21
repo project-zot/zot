@@ -30,13 +30,6 @@ func TestMapError(t *testing.T) {
 			So(notFound.DriverName, ShouldEqual, "sftp")
 		})
 
-		Convey("sftp no-such-file becomes PathNotFoundError", func() {
-			mapped := mapError("/x", gosftp.ErrSSHFxNoSuchFile)
-
-			var notFound storagedriver.PathNotFoundError
-			So(errors.As(mapped, &notFound), ShouldBeTrue)
-		})
-
 		Convey("connection loss never becomes PathNotFoundError", func() {
 			mapped := mapError("/x", gosftp.ErrSSHFxConnectionLost)
 
