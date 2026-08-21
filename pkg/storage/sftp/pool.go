@@ -250,10 +250,21 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 		return nil, fmt.Errorf("sftp: dial %s: %w", addr, err)
 	}
 
+	// The handshake and subsystem negotiation below share this TCP
+	// connection and have no context-aware API of their own — golang.org/
+	// x/crypto/ssh never reads ClientConfig.Timeout past the initial dial,
+	// and neither it nor github.com/pkg/sftp ever calls SetDeadline
+	// themselves. Without a deadline on the raw conn, a host that accepts
+	// TCP and then stalls would block this goroutine, and the slot it
+	// holds, forever. Cleared once the subsystem is up so normal transfers
+	// aren't bound by it.
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = netConn.SetDeadline(deadline)
+	}
+
 	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, addr, clientConfig)
 	if err != nil {
-		_ = netConn.Close()
-
+		// ssh.NewClientConn already closes netConn on failure.
 		return nil, &permanentDialError{fmt.Errorf("sftp: handshake %s: %w", addr, err)}
 	}
 
@@ -263,8 +274,10 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	if err != nil {
 		_ = sshClient.Close()
 
-		return nil, fmt.Errorf("sftp: start subsystem: %w", err)
+		return nil, &permanentDialError{fmt.Errorf("sftp: start subsystem: %w", err)}
 	}
+
+	_ = netConn.SetDeadline(time.Time{})
 
 	newConn := &conn{
 		sshClient:  sshClient,
@@ -460,18 +473,28 @@ func (p *pool) release(pooled *conn, opErr error) {
 		return
 	}
 
+	// Decide pooled's fate under the lock — that's what keeps this
+	// race-free against Close — but close it, if that's the verdict, after
+	// unlocking. conn.close blocks on a network round trip (it waits for
+	// the SFTP client's receive goroutine to exit, which waits for the
+	// remote to close its side), and holding p.mutex through that would
+	// stall every concurrent acquire, release, and hasExtension behind one
+	// slow or black-holed connection.
 	p.mutex.Lock()
-	defer p.mutex.Unlock()
 
-	if p.closed {
-		pooled.close()
+	doClose := p.closed
 
-		return
+	if !doClose {
+		select {
+		case p.idle <- pooled:
+		default:
+			doClose = true
+		}
 	}
 
-	select {
-	case p.idle <- pooled:
-	default:
+	p.mutex.Unlock()
+
+	if doClose {
 		pooled.close()
 	}
 }
@@ -495,29 +518,51 @@ func (p *pool) withClient(ctx context.Context, operation func(*gosftp.Client) er
 	return opErr
 }
 
-// Close marks the pool closed and closes every idle connection, all under
-// the same lock release uses to decide a connection's fate. That shared
-// critical section is what makes this race-free against a connection
-// acquired directly (outside withClient) and released later: if release
-// runs first, the connection lands in idle before this drain sees it; if
-// Close runs first, release observes closed and closes the connection
-// itself instead of parking it somewhere nothing will ever drain again.
+// Close marks the pool closed under the same lock release uses to decide a
+// connection's fate. That shared critical section is what makes this
+// race-free against a connection acquired directly (outside withClient)
+// and released later: if release runs first, the connection lands in idle
+// before this drain sees it; if Close runs first, release observes closed
+// and closes the connection itself instead of parking it somewhere nothing
+// will ever drain again.
+//
+// Close returning does not guarantee every socket is gone, though: an
+// acquire that already passed its closed-check can still be dialing when
+// Close finishes, and checkoutConn does not consult p.closed. That
+// connection is not leaked — its eventual release observes closed and
+// closes it — but it can briefly outlive this call.
 func (p *pool) Close() error {
 	p.mutex.Lock()
-	defer p.mutex.Unlock()
 
 	if p.closed {
+		p.mutex.Unlock()
+
 		return nil
 	}
 
 	p.closed = true
 
+	var toClose []*conn
+
+drain:
 	for {
 		select {
 		case pooled := <-p.idle:
-			pooled.close()
+			toClose = append(toClose, pooled)
 		default:
-			return nil
+			break drain
 		}
 	}
+
+	p.mutex.Unlock()
+
+	// Closed outside the lock for the same reason release() does: conn.close
+	// blocks on a network round trip, and holding p.mutex through up to
+	// MaxThreads of them serially would stall every concurrent acquire,
+	// release, and hasExtension behind this call.
+	for _, pooled := range toClose {
+		pooled.close()
+	}
+
+	return nil
 }
