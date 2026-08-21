@@ -2,6 +2,7 @@ package sftp //nolint:testpackage // white-box tests for unexported newPool and 
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path"
@@ -10,6 +11,8 @@ import (
 
 	gosftp "github.com/pkg/sftp"
 	. "github.com/smartystreets/goconvey/convey"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"zotregistry.dev/zot/v2/pkg/test/sftpd"
 )
@@ -313,5 +316,41 @@ func TestNewPoolBoundsProbeDialByIOTimeout(t *testing.T) {
 
 		So(err, ShouldNotBeNil)
 		So(elapsed < 3*cfg.IOTimeout, ShouldBeTrue)
+	})
+}
+
+// TestHintKeyTypeMismatch covers the three outcomes hintKeyTypeMismatch must
+// distinguish: a real key-type mismatch (Want non-empty) gets the config
+// hint, an entirely unrecorded host (Want empty) is left as-is since the
+// hint would not explain it, and success passes through untouched.
+func TestHintKeyTypeMismatch(t *testing.T) {
+	Convey("hintKeyTypeMismatch", t, func() {
+		Convey("adds a hint when known_hosts recorded a different key type", func() {
+			mismatch := &knownhosts.KeyError{Want: []knownhosts.KnownKey{{}}}
+			wrapped := hintKeyTypeMismatch(func(string, net.Addr, ssh.PublicKey) error {
+				return mismatch
+			})
+
+			err := wrapped("host", nil, nil)
+			So(errors.Is(err, mismatch), ShouldBeTrue)
+			So(err.Error(), ShouldContainSubstring, "known_hosts")
+		})
+
+		Convey("leaves an unrecorded-host error alone", func() {
+			unknown := &knownhosts.KeyError{}
+			wrapped := hintKeyTypeMismatch(func(string, net.Addr, ssh.PublicKey) error {
+				return unknown
+			})
+
+			So(wrapped("host", nil, nil), ShouldEqual, unknown)
+		})
+
+		Convey("passes success through untouched", func() {
+			wrapped := hintKeyTypeMismatch(func(string, net.Addr, ssh.PublicKey) error {
+				return nil
+			})
+
+			So(wrapped("host", nil, nil), ShouldBeNil)
+		})
 	})
 }

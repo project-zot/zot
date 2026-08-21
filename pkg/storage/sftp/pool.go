@@ -222,7 +222,32 @@ func (p *pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 		return nil, fmt.Errorf("load known_hosts: %w", err)
 	}
 
-	return callback, nil
+	return hintKeyTypeMismatch(callback), nil
+}
+
+// hintKeyTypeMismatch wraps a knownhosts callback so a key-mismatch failure
+// carries a hint toward its most common cause here: known_hosts recording a
+// different key type for this host than the one the server offered during
+// this handshake — a config problem, not the MITM attack the bare error
+// reads like. knownhosts.KeyError.Want is empty when the host has no
+// known_hosts entry at all and non-empty when it does but none matched the
+// offered key, so that field distinguishes "unrecorded host" from "recorded,
+// wrong type" and the hint is only added for the latter. This intentionally
+// does not attempt to pin ssh.ClientConfig.HostKeyAlgorithms, which would
+// prevent the mismatch outright but needs real parsing of the recorded key
+// types and is out of scope here.
+func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		err := callback(hostname, remote, key)
+
+		var keyErr *knownhosts.KeyError
+		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 {
+			return fmt.Errorf("%w (the host may have offered a key type not recorded "+
+				"in known_hosts for it; add that key type rather than setting insecurehostkey)", err)
+		}
+
+		return err
+	}
 }
 
 // dial establishes one SSH+SFTP connection. Failures before any network
@@ -275,6 +300,13 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 
 	sshClient := ssh.NewClient(sshConn, chans, reqs)
 
+	// A missing sftp subsystem on the server (real misconfiguration, worth
+	// failing startup over) and the server rejecting this session because it
+	// is already at its concurrent-session cap (plausibly transient) both
+	// surface here as the same opaque failure from starting the subsystem;
+	// pkg/sftp gives no way to tell them apart. Classifying this as permanent
+	// is a deliberate trade-off: it favours fast, clear failure on the common
+	// misconfiguration case over retrying the rarer transient one.
 	sftpClient, err := gosftp.NewClient(sshClient)
 	if err != nil {
 		_ = sshClient.Close()
@@ -296,8 +328,8 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 }
 
 // keepalive defeats idle-connection timeouts on shared hosts. Once a
-// keepalive request fails, it marks the connection dead and exits: the
-// transport is presumed gone, and only checkoutConn/release ever look at
+// keepalive request fails or hangs, it marks the connection dead and exits:
+// the transport is presumed gone, and only checkoutConn/release ever look at
 // dead again.
 func (c *conn) keepalive() {
 	ticker := time.NewTicker(keepaliveInterval)
@@ -308,19 +340,63 @@ func (c *conn) keepalive() {
 		case <-c.stopKeep:
 			return
 		case <-ticker.C:
-			if _, _, err := c.sshClient.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-				c.dead.Store(true)
-
+			if !c.sendKeepalive() {
 				return
 			}
 		}
 	}
 }
 
+// keepaliveTimeout bounds how long one keepalive request may block. A closed
+// connection fails SendRequest promptly, but a hung one — packets
+// black-holed, no RST, the characteristic shared-host failure — blocks
+// SendRequest forever with no error. Shorter than keepaliveInterval so a hang
+// is caught before the next scheduled request would pile up behind it, while
+// long enough to tolerate a slow-but-alive link.
+const keepaliveTimeout = 10 * time.Second
+
+// sendKeepalive issues one keepalive request and reports whether the
+// connection is still alive. SendRequest runs in its own goroutine so a hang
+// can be timed out rather than blocking this loop forever; on timeout it
+// closes sshClient directly, which unblocks every in-flight operation on this
+// connection with an error instead of leaving them wedged on a dead socket.
+// The result channel is buffered so that goroutine can always deliver its
+// outcome and exit, even after this call has already timed out and returned.
+func (c *conn) sendKeepalive() bool {
+	result := make(chan error, 1)
+
+	go func() {
+		_, _, err := c.sshClient.SendRequest("keepalive@openssh.com", true, nil)
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		if err != nil {
+			c.dead.Store(true)
+
+			return false
+		}
+
+		return true
+	case <-time.After(keepaliveTimeout):
+		c.dead.Store(true)
+		_ = c.sshClient.Close()
+
+		return false
+	}
+}
+
+// close tears down the transport. sshClient is closed first: sftp.Client.Close
+// waits for its receive goroutine to exit, which is blocked reading the SSH
+// channel, and only closing the SSH connection first delivers that goroutine
+// an immediate read error instead of a network round trip. Safe because every
+// file handle is explicitly closed before release, and SFTP writes are
+// per-packet acknowledged.
 func (c *conn) close() {
 	close(c.stopKeep)
-	_ = c.sftpClient.Close()
 	_ = c.sshClient.Close()
+	_ = c.sftpClient.Close()
 }
 
 // isConnectionError reports whether the error means the connection is unusable
@@ -480,11 +556,10 @@ func (p *pool) release(pooled *conn, opErr error) {
 
 	// Decide pooled's fate under the lock — that's what keeps this
 	// race-free against Close — but close it, if that's the verdict, after
-	// unlocking. conn.close blocks on a network round trip (it waits for
-	// the SFTP client's receive goroutine to exit, which waits for the
-	// remote to close its side), and holding p.mutex through that would
-	// stall every concurrent acquire, release, and hasExtension behind one
-	// slow or black-holed connection.
+	// unlocking. conn.close still does socket teardown and waits for the
+	// SFTP client's receive goroutine to exit; holding p.mutex through that
+	// would stall every concurrent acquire, release, and hasExtension behind
+	// one connection's teardown for no reason.
 	p.mutex.Lock()
 
 	doClose := p.closed
@@ -531,6 +606,12 @@ func (p *pool) withClient(ctx context.Context, operation func(*gosftp.Client) er
 // and closes the connection itself instead of parking it somewhere nothing
 // will ever drain again.
 //
+// Close is currently unreachable in production: neither distribution's
+// StorageDriver interface nor zot's storageTypes.Driver interface exposes a
+// Close method, and nothing in zot's storage wiring calls it. It exists for
+// tests and a future caller; do not over-weight this path as evidence of how
+// the driver actually gets torn down today.
+//
 // Close returning does not guarantee every socket is gone, though: an
 // acquire that already passed its closed-check can still be dialing when
 // Close finishes, and checkoutConn does not consult p.closed. That
@@ -561,10 +642,9 @@ drain:
 
 	p.mutex.Unlock()
 
-	// Closed outside the lock for the same reason release() does: conn.close
-	// blocks on a network round trip, and holding p.mutex through up to
-	// MaxThreads of them serially would stall every concurrent acquire,
-	// release, and hasExtension behind this call.
+	// Closed outside the lock for the same reason release() does: holding
+	// p.mutex through up to MaxThreads teardowns serially would stall every
+	// concurrent acquire, release, and hasExtension behind this call.
 	for _, pooled := range toClose {
 		pooled.close()
 	}
