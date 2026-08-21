@@ -1016,7 +1016,9 @@ func IsSensitiveKey(key string) bool {
 		// URL query parameters of signed or token-carrying URLs: Azure SAS "sig",
 		// S3/GCS presigned URLs, OAuth2 tokens passed in the query.
 		"sig", "signature", "xamzsignature", "xamzcredential", "xamzsecuritytoken",
-		"xgoogsignature", "xgoogcredential", "accesstoken", "refreshtoken", "idtoken":
+		"xgoogsignature", "xgoogcredential", "accesstoken", "refreshtoken", "idtoken",
+		// sftp private key passphrase.
+		"passphrase", "privatekeypassphrase":
 		return true
 	default:
 		return false
