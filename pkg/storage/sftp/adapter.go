@@ -34,9 +34,6 @@ func (a *Adapter) Name() string {
 // there is no path that needs a directory materialized ahead of its first
 // write. Creating empty directories eagerly would also leave repo directories
 // that fail ValidateRepo behind on the remote host.
-//
-// The adapter holds a base.Regulator wrapper rather than *Driver, so it
-// cannot reach a MkdirAll directly even if one were wanted.
 func (a *Adapter) EnsureDir(path string) error {
 	return nil
 }
