@@ -1,0 +1,29 @@
+{
+  "distSpecVersion": "1.1.1",
+  "storage": {
+    "rootDirectory": "/var/lib/zot",
+    "dedupe": true,
+    "remoteCache": false,
+    "gc": true,
+    "gcDelay": "2h",
+    "gcInterval": "24h",
+    "storageDriver": {
+      "name": "sftp",
+      "host": "files.example.com",
+      "port": 22,
+      "username": "zot",
+      "privatekey": "/etc/zot/id_ed25519",
+      "knownhosts": "/etc/zot/known_hosts",
+      "rootdirectory": "/home/zot/zot-blobs",
+      "maxthreads": 8,
+      "iotimeout": "60s"
+    }
+  },
+  "http": {
+    "address": "127.0.0.1",
+    "port": "8080"
+  },
+  "log": {
+    "level": "debug"
+  }
+}
