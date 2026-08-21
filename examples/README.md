@@ -1387,7 +1387,7 @@ Pointing `rootDirectory` at anything other than a small local path defeats the p
     }
 ```
 
-The driver authenticates with a private key (`privatekey`, and optionally `privatekeypassphrase`) or a password (`password`); the remote host's identity is verified against `knownhosts` unless `insecurehostkey` is set, which is not recommended in production. `maxthreads` bounds the number of concurrent SFTP sessions opened against the host, and `iotimeout` bounds how long a single read/write/stat call may block.
+The driver authenticates with a private key (`privatekey`, and optionally `privatekeypassphrase`) or a password (`password`); the remote host's identity is verified against `knownhosts` unless `insecurehostkey` is set (this disables MITM protection and is not recommended in production — zot logs a warning on startup when it is enabled). `maxthreads` is the maximum number of concurrent SFTP sessions the driver will open against the host — a streaming blob pull occupies one for its entire duration, so this should be set to the host's session cap, since that is the number an operator actually has to reason about. `iotimeout` bounds how long a caller waits to obtain a connection, including dialling a new one when the pool is exhausted; it does not bound an in-progress transfer.
 
 `gcDelay` and `gcInterval` are set well above zot's local-storage defaults deliberately: every garbage-collection pass walks the remote store over the network, so frequent collection is far more expensive here than on local disk.
 

@@ -34,13 +34,7 @@ func (f *sftpDriverFactory) Create(_ context.Context, parameters map[string]any,
 		return nil, err
 	}
 
-	driver, err := newDriver(cfg, rootDirectory)
-	if err != nil {
-		return nil, err
-	}
-
-	// Bound concurrent operations so a shared host's session cap is respected.
-	return base.NewRegulator(driver, cfg.MaxThreads), nil
+	return newDriver(cfg, rootDirectory)
 }
 
 func stringParam(parameters map[string]any, key string) string {
@@ -50,6 +44,14 @@ func stringParam(parameters map[string]any, key string) string {
 	}
 
 	return fmt.Sprintf("%v", value)
+}
+
+// InsecureHostKeyConfigured reports whether the sftp storage driver's raw
+// config parameters disable host-key verification, so the code wiring up the
+// driver — which holds a logger this package does not import — can warn
+// operators that man-in-the-middle protection is off.
+func InsecureHostKeyConfigured(parameters map[string]any) bool {
+	return boolParam(parameters, "insecurehostkey")
 }
 
 func boolParam(parameters map[string]any, key string) bool {
@@ -105,10 +107,9 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 		cfg.Port = parsed
 	}
 
-	// GetLimitFromParameter also supplies defaultMaxThreads when maxthreads is
-	// absent: unlike Port and IOTimeout, this value must be resolved here
-	// rather than left to newPool's own defaulting, because it is also the
-	// limit passed to the regulator below.
+	// base.GetLimitFromParameter validates the configured value and supplies
+	// defaultMaxThreads when maxthreads is absent, matching how distribution's
+	// own filesystem driver parses the same parameter.
 	maxThreads, err := base.GetLimitFromParameter(parameters["maxthreads"], minThreads, defaultMaxThreads)
 	if err != nil {
 		return cfg, "", fmt.Errorf("sftp: maxthreads config error: %w", err)

@@ -107,6 +107,11 @@ func New(config *config.Config, linter common.Lint, metrics monitoring.MetricSer
 				config.Storage.Dedupe, config.Storage.Commit, log, metrics, linter, store, cacheDriver,
 				config.HTTP.Compat, recorder)
 		case constants.SFTPStorageDriverName:
+			if sftp.InsecureHostKeyConfigured(config.Storage.StorageDriver) {
+				log.Warn().Str("storageDriver", storeName).
+					Msg("insecurehostkey is set: sftp host-key verification is disabled")
+			}
+
 			defaultStore = sftp.NewImageStore(rootDir, config.Storage.RootDirectory,
 				config.Storage.Dedupe, config.Storage.Commit, log, metrics, linter, store, cacheDriver,
 				config.HTTP.Compat, recorder)
@@ -249,6 +254,11 @@ func getSubStore(cfg *config.Config, subPaths map[string]config.StorageConfig,
 					storageConfig.Dedupe, storageConfig.Commit, log, metrics, linter, store, cacheDriver, cfg.HTTP.Compat, recorder,
 				)
 			case constants.SFTPStorageDriverName:
+				if sftp.InsecureHostKeyConfigured(storageConfig.StorageDriver) {
+					log.Warn().Str("storageDriver", storeName).Str("route", route).
+						Msg("insecurehostkey is set: sftp host-key verification is disabled")
+				}
+
 				subImageStore[route] = sftp.NewImageStore(rootDir, storageConfig.RootDirectory,
 					storageConfig.Dedupe, storageConfig.Commit, log, metrics, linter, store, cacheDriver, cfg.HTTP.Compat, recorder,
 				)
