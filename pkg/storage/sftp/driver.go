@@ -332,6 +332,8 @@ func (d *Driver) Delete(ctx context.Context, subPath string) error {
 		} else if removeErr != nil {
 			if _, statErr := client.Stat(d.fullPath(subPath)); statErr == nil {
 				return client.RemoveAll(d.fullPath(subPath))
+			} else if !errors.Is(statErr, fs.ErrNotExist) {
+				return statErr
 			}
 		}
 
