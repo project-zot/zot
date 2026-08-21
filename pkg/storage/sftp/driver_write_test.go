@@ -1,7 +1,9 @@
 package sftp //nolint:testpackage // white-box test: needs the unexported newTestDriver helper and driver.pool
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path"
 	"testing"
@@ -261,5 +263,55 @@ func TestDriverWrite(t *testing.T) {
 
 			So(uint64(len(driver.pool.slots)), ShouldEqual, maxThreads)
 		})
+	})
+}
+
+// TestIOCopyRoundTrip exercises fileWriter.ReadFrom and readCloser.WriteTo,
+// the two production paths zot's imagestore actually drives via io.Copy in
+// both directions (godigest.FromReader and blob upload/scrub). Every other
+// test in this package uses Write or io.ReadAll, neither of which reaches
+// either method, so this is the only behavioural coverage of them. The
+// payload is larger than pkg/sftp's 32KiB maxPacket so Reader's io.Copy
+// takes File.WriteTo's size-dependent branch instead of its single-packet
+// shortcut, which is what made the UseFstat(true) client option load-bearing:
+// WriteTo sizes itself by stat'ing the file, and stat-by-path (the pre-fix
+// default) fails once the file is unlinked even though this already-open
+// handle survives the unlink.
+func TestIOCopyRoundTrip(t *testing.T) {
+	Convey("io.Copy round trip exceeds a single 32KiB packet in both directions", t, func() {
+		driver, _ := newTestDriver(t)
+		ctx := context.Background()
+
+		const payloadSize = 3*32*1024 + 17 // > maxPacket, not aligned to a packet boundary
+
+		payload := make([]byte, payloadSize)
+		for i := range payload {
+			payload[i] = byte(i % 251)
+		}
+
+		writer, err := driver.Writer(ctx, "/copied", false)
+		So(err, ShouldBeNil)
+
+		// io.LimitReader strips *bytes.Reader's own WriteTo so io.Copy falls
+		// through to writer's ReadFrom instead of bypassing it.
+		written, err := io.Copy(writer, io.LimitReader(bytes.NewReader(payload), int64(len(payload))))
+		So(err, ShouldBeNil)
+		So(written, ShouldEqual, int64(len(payload)))
+		So(writer.Size(), ShouldEqual, int64(len(payload)))
+
+		So(writer.Commit(ctx), ShouldBeNil)
+		So(writer.Close(), ShouldBeNil)
+
+		reader, err := driver.Reader(ctx, "/copied", 0)
+		So(err, ShouldBeNil)
+
+		var out bytes.Buffer
+
+		copied, err := io.Copy(&out, reader)
+		So(err, ShouldBeNil)
+		So(copied, ShouldEqual, int64(len(payload)))
+		So(reader.Close(), ShouldBeNil)
+
+		So(out.Bytes(), ShouldResemble, payload)
 	})
 }

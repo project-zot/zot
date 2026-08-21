@@ -66,8 +66,15 @@ func (fw *fileWriter) Write(buf []byte) (int, error) {
 // ReadFrom delegates to the buffered writer's own ReadFrom so io.Copy's
 // io.ReaderFrom fast path reaches it: when the buffer is empty — the normal
 // case for a fresh Writer — bufio.Writer.ReadFrom hands reader straight to
-// the underlying *gosftp.File, whose ReadFrom pipelines writes instead of
-// sending one packet per Write call.
+// the underlying *gosftp.File's own ReadFrom. That is the correct shape to
+// carry pipelining if it is ever turned on, but it is not a throughput win
+// today: this client never sets gosftp.UseConcurrentWrites, so File.ReadFrom
+// takes its sequential branch, chunking through writeChunkAt one maxPacket
+// write and round trip at a time — the same shape Write already had.
+// Enabling UseConcurrentWrites would change that, but it is a deliberate,
+// separately-tested future change: pkg/sftp's own docs warn concurrent
+// writes can reorder and leave gaps on error, unlike concurrent reads,
+// which cannot corrupt anything and are already on by default.
 func (fw *fileWriter) ReadFrom(reader io.Reader) (int64, error) {
 	switch {
 	case fw.closed:
