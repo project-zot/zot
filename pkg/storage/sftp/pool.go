@@ -85,7 +85,14 @@ type conn struct {
 }
 
 type pool struct {
-	cfg        Config
+	cfg Config
+
+	// clientConfig is built once in newPool. Rebuilding it per dial would
+	// re-read and re-parse the private key and known_hosts on every one of
+	// dialWithBackoff's attempts, and would let a key file removed after
+	// startup break reconnects that the running config had already validated.
+	clientConfig *ssh.ClientConfig
+
 	idle       chan *conn
 	slots      chan struct{}
 	mutex      sync.Mutex
@@ -130,6 +137,23 @@ func newPool(cfg Config) (*pool, error) {
 		newPool.slots <- struct{}{}
 	}
 
+	methods, err := newPool.authMethods()
+	if err != nil {
+		return nil, err
+	}
+
+	callback, err := newPool.hostKeyCallback()
+	if err != nil {
+		return nil, err
+	}
+
+	newPool.clientConfig = &ssh.ClientConfig{
+		User:            cfg.Username,
+		Auth:            methods,
+		HostKeyCallback: callback,
+		Timeout:         dialTimeout,
+	}
+
 	// Dial once eagerly so configuration errors surface at startup rather than
 	// on the first push. Bounded by IOTimeout, same as every later dial
 	// through acquire: a host that accepts TCP and then stays silent must
@@ -156,7 +180,7 @@ func (p *pool) recordExtensions(probeConn *conn) {
 
 	p.extensions = map[string]bool{}
 
-	for _, name := range []string{"posix-rename@openssh.com", "fsync@openssh.com", "hardlink@openssh.com"} {
+	for _, name := range []string{posixRenameExtension, fsyncExtension} {
 		value, ok := probeConn.sftpClient.HasExtension(name)
 		p.extensions[name] = ok && value == "1"
 	}
@@ -250,29 +274,13 @@ func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
 	}
 }
 
-// dial establishes one SSH+SFTP connection. Failures before any network
-// activity (bad local config) and failures during the SSH handshake
+// dial establishes one SSH+SFTP connection. Failures during the SSH handshake
 // (rejected auth, host key mismatch, protocol mismatch) are wrapped in
-// permanentDialError: retrying them with the same Config cannot succeed.
-// Only the TCP connect step is treated as possibly transient.
+// permanentDialError: retrying them with the same Config cannot succeed. Only
+// the TCP connect step is treated as possibly transient. Bad local config
+// cannot reach here at all — newPool builds p.clientConfig up front and fails
+// startup instead.
 func (p *pool) dial(ctx context.Context) (*conn, error) {
-	methods, err := p.authMethods()
-	if err != nil {
-		return nil, &permanentDialError{err}
-	}
-
-	callback, err := p.hostKeyCallback()
-	if err != nil {
-		return nil, &permanentDialError{err}
-	}
-
-	clientConfig := &ssh.ClientConfig{
-		User:            p.cfg.Username,
-		Auth:            methods,
-		HostKeyCallback: callback,
-		Timeout:         dialTimeout,
-	}
-
 	addr := net.JoinHostPort(p.cfg.Host, strconv.Itoa(p.cfg.Port))
 
 	netConn, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", addr)
@@ -292,7 +300,7 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 		_ = netConn.SetDeadline(deadline)
 	}
 
-	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, addr, clientConfig)
+	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, addr, p.clientConfig)
 	if err != nil {
 		// ssh.NewClientConn already closes netConn on failure.
 		return nil, &permanentDialError{fmt.Errorf("sftp: handshake %s: %w", addr, err)}

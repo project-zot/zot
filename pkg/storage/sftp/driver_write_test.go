@@ -3,11 +3,13 @@ package sftp //nolint:testpackage // white-box test: needs the unexported newTes
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
 	"testing"
 
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	. "github.com/smartystreets/goconvey/convey"
 
 	zerr "zotregistry.dev/zot/v2/errors"
@@ -67,6 +69,23 @@ func TestDriverWrite(t *testing.T) {
 			content, err := driver.GetContent(ctx, "/appended")
 			So(err, ShouldBeNil)
 			So(string(content), ShouldEqual, "first-second")
+		})
+
+		// Every imagestore caller of Writer(isAppend=true) turns
+		// PathNotFoundError into ErrUploadNotFound, so an append Writer that
+		// created the file instead would answer an unknown or already-finished
+		// upload UUID with a resurrected zero-length upload — a 204 or a
+		// digest-mismatch 400 where the registry owes a 404 — and leave a
+		// stray file and directory nothing ever cleans up.
+		Convey("Writer rejects appending to a path that does not exist", func() {
+			_, err := driver.Writer(ctx, "/no/such/upload", true)
+			So(err, ShouldNotBeNil)
+
+			var notFound storagedriver.PathNotFoundError
+			So(errors.As(err, &notFound), ShouldBeTrue)
+
+			_, err = os.Stat(path.Join(rootDir, "no"))
+			So(os.IsNotExist(err), ShouldBeTrue)
 		})
 
 		Convey("Cancel removes the partial file", func() {
