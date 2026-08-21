@@ -66,12 +66,48 @@ func TestDriverRead(t *testing.T) {
 			So(string(rest), ShouldEqual, "world")
 		})
 
+		Convey("Reader rejects a negative offset", func() {
+			_, err := driver.Reader(ctx, "/blob", -1)
+
+			var invalidOffset storagedriver.InvalidOffsetError
+			So(errors.As(err, &invalidOffset), ShouldBeTrue)
+		})
+
+		Convey("Reader releases its pool slot on success and on failure", func() {
+			for range 3 {
+				reader, err := driver.Reader(ctx, "/blob", 0)
+				So(err, ShouldBeNil)
+				_, err = io.ReadAll(reader)
+				So(err, ShouldBeNil)
+				So(reader.Close(), ShouldBeNil)
+			}
+
+			for range 3 {
+				_, err := driver.Reader(ctx, "/nope", 0)
+
+				var notFound storagedriver.PathNotFoundError
+				So(errors.As(err, &notFound), ShouldBeTrue)
+			}
+
+			reader, err := driver.Reader(ctx, "/blob", 0)
+			So(err, ShouldBeNil)
+			So(reader.Close(), ShouldBeNil)
+			So(reader.Close(), ShouldBeNil)
+		})
+
 		Convey("Stat reports size and dir flag", func() {
 			info, err := driver.Stat(ctx, "/blob")
 			So(err, ShouldBeNil)
 			So(info.Size(), ShouldEqual, 11)
 			So(info.IsDir(), ShouldBeFalse)
 			So(info.Path(), ShouldEqual, "/blob")
+		})
+
+		Convey("Stat on a directory reports zero size and the dir flag", func() {
+			info, err := driver.Stat(ctx, "/")
+			So(err, ShouldBeNil)
+			So(info.Size(), ShouldEqual, 0)
+			So(info.IsDir(), ShouldBeTrue)
 		})
 
 		Convey("List returns child paths", func() {

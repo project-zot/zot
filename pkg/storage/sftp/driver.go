@@ -25,7 +25,7 @@ func newDriver(cfg Config, rootDirectory string) (*Driver, error) {
 		return nil, err
 	}
 
-	return &Driver{pool: connPool, rootDirectory: rootDirectory}, nil
+	return &Driver{pool: connPool, rootDirectory: path.Clean(rootDirectory)}, nil
 }
 
 func (d *Driver) Name() string {
