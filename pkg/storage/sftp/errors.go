@@ -5,7 +5,6 @@ import (
 	"io/fs"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
-	gosftp "github.com/pkg/sftp"
 
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 )
@@ -29,7 +28,7 @@ func mapError(path string, err error) error {
 		}
 	}
 
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, gosftp.ErrSSHFxNoSuchFile) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return storagedriver.PathNotFoundError{
 			Path:       path,
 			DriverName: storageConstants.SFTPStorageDriverName,

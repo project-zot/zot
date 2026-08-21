@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"sort"
-	"strings"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	gosftp "github.com/pkg/sftp"
@@ -61,18 +60,26 @@ func (d *Driver) GetContent(ctx context.Context, subPath string) ([]byte, error)
 	return content, nil
 }
 
-// readCloser holds a pooled connection for the life of a stream. Close
-// releases the connection back to the pool exactly once, using the error
-// from the underlying close rather than anything observed from Read: an
-// ordinary end-of-stream io.EOF from Read must never reach release, which
-// treats io.EOF as proof the transport died.
+// readCloser holds a pooled connection for the life of a stream. It embeds
+// the concrete *gosftp.File rather than the io.ReadCloser interface so that
+// File's WriteTo — pkg/sftp's pipelined reader, issuing up to 64 concurrent
+// read packets instead of one packet per io.Copy buffer — is promoted and
+// reachable by io.Copy's io.WriterTo fast path. Close releases the
+// connection back to the pool exactly once, using the error from the
+// underlying close rather than anything observed from Read: an ordinary
+// end-of-stream io.EOF from Read must never reach release, which treats
+// io.EOF as proof the transport died.
 type readCloser struct {
-	io.ReadCloser
+	*gosftp.File
 
 	pool   *pool
 	pooled *conn
 	closed bool
 }
+
+// asserts the embed above actually promotes WriteTo, so io.Copy's fast path
+// keeps reaching it even if a future edit reintroduces an interface field.
+var _ io.WriterTo = (*readCloser)(nil)
 
 func (rc *readCloser) Close() error {
 	if rc.closed {
@@ -81,7 +88,7 @@ func (rc *readCloser) Close() error {
 
 	rc.closed = true
 
-	err := rc.ReadCloser.Close()
+	err := rc.File.Close()
 
 	rc.pool.release(rc.pooled, err)
 
@@ -118,7 +125,7 @@ func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.R
 		}
 	}
 
-	return &readCloser{ReadCloser: file, pool: d.pool, pooled: pooled}, nil
+	return &readCloser{File: file, pool: d.pool, pooled: pooled}, nil
 }
 
 // fileInfo adapts os.FileInfo to storagedriver.FileInfo, which additionally
@@ -159,21 +166,6 @@ func (d *Driver) Stat(ctx context.Context, subPath string) (storagedriver.FileIn
 	return fileInfo{FileInfo: info, path: subPath}, nil
 }
 
-// relativePath converts an absolute remote path back to the registry-relative
-// form the distribution contract expects.
-func (d *Driver) relativePath(absolute string) string {
-	trimmed := strings.TrimPrefix(absolute, d.rootDirectory)
-	if trimmed == "" {
-		return "/"
-	}
-
-	if !strings.HasPrefix(trimmed, "/") {
-		return "/" + trimmed
-	}
-
-	return trimmed
-}
-
 func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
 	var entries []os.FileInfo
 
@@ -191,9 +183,11 @@ func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
 		return nil, mapError(subPath, err)
 	}
 
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
 	children := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		children = append(children, d.relativePath(path.Join(d.fullPath(subPath), entry.Name())))
+		children = append(children, path.Join(subPath, entry.Name()))
 	}
 
 	return children, nil
@@ -286,12 +280,26 @@ func (d *Driver) moveFallback(ctx context.Context, sourcePath, destPath string) 
 	})
 }
 
+// isOpUnsupported reports whether err is the server rejecting a request with
+// SSH_FX_OP_UNSUPPORTED — the status a server that advertises
+// posix-rename@openssh.com but does not actually honour it would send back.
+// pkg/sftp's normaliseError (client.go) only rewrites a handful of status
+// codes into sentinels; anything else, including this one, comes back as a
+// raw *gosftp.StatusError.
+func isOpUnsupported(err error) bool {
+	var statusErr *gosftp.StatusError
+
+	return errors.As(err, &statusErr) && statusErr.FxCode() == gosftp.ErrSSHFxOpUnsupported
+}
+
 // Move relocates sourcePath to destPath, replacing destPath if it already
 // exists — zot moves a completed upload onto its final digest path, which
 // already exists whenever the same layer is pushed twice. Standard SFTP
 // rename fails when the destination exists, so this prefers the
-// posix-rename@openssh.com extension and falls back only when the server
-// lacks it.
+// posix-rename@openssh.com extension and falls back when the server lacks
+// it, or when it advertises the extension but rejects the packet anyway —
+// the one live residual risk of trusting that advertisement. Falling back
+// there trades a slightly less atomic move for a push that succeeds.
 func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
 	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
 		return client.MkdirAll(path.Dir(d.fullPath(destPath)))
@@ -300,11 +308,17 @@ func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
 		return mapError(destPath, err)
 	}
 
-	if d.pool.hasExtension(posixRenameExtension) {
+	useFallback := !d.pool.hasExtension(posixRenameExtension)
+
+	if !useFallback {
 		err = d.pool.withClient(ctx, func(client *gosftp.Client) error {
 			return client.PosixRename(d.fullPath(sourcePath), d.fullPath(destPath))
 		})
-	} else {
+
+		useFallback = isOpUnsupported(err)
+	}
+
+	if useFallback {
 		err = d.moveFallback(ctx, sourcePath, destPath)
 	}
 
@@ -315,29 +329,47 @@ func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
 	return nil
 }
 
+// deleteAttempts bounds Delete's retry against concurrent garbage collection
+// racing RemoveAll. Each attempt is a fresh RemoveAll over whatever is left
+// of the subtree, so this tolerates a few concurrent GC passes without
+// looping forever against something that keeps removing entries out from
+// under this call.
+const deleteAttempts = 3
+
 func (d *Driver) Delete(ctx context.Context, subPath string) error {
 	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
 		if _, statErr := client.Stat(d.fullPath(subPath)); statErr != nil {
 			return statErr
 		}
 
-		// Concurrent garbage collection may remove entries between the listing
-		// and the delete inside RemoveAll. RemoveAll aborts at its first
-		// error, so a vanished grandchild can leave the rest of the subtree —
-		// including subPath itself — undeleted; only tolerate the error once
-		// a Stat confirms subPath itself is really gone, retrying otherwise.
-		if removeErr := client.RemoveAll(d.fullPath(subPath)); removeErr != nil &&
-			!errors.Is(removeErr, fs.ErrNotExist) {
-			return removeErr
-		} else if removeErr != nil {
-			if _, statErr := client.Stat(d.fullPath(subPath)); statErr == nil {
-				return client.RemoveAll(d.fullPath(subPath))
-			} else if !errors.Is(statErr, fs.ErrNotExist) {
+		var removeErr error
+
+		for range deleteAttempts {
+			removeErr = client.RemoveAll(d.fullPath(subPath))
+			if removeErr == nil {
+				return nil
+			}
+
+			if !errors.Is(removeErr, fs.ErrNotExist) {
+				return removeErr
+			}
+
+			// Concurrent garbage collection may remove entries between the
+			// listing and the delete inside RemoveAll. RemoveAll aborts at its
+			// first error, so a vanished grandchild can leave the rest of the
+			// subtree — including subPath itself — undeleted; only tolerate
+			// the error once a Stat confirms subPath itself is really gone,
+			// retrying otherwise.
+			if _, statErr := client.Stat(d.fullPath(subPath)); statErr != nil {
+				if errors.Is(statErr, fs.ErrNotExist) {
+					return nil
+				}
+
 				return statErr
 			}
 		}
 
-		return nil
+		return removeErr
 	})
 
 	return mapError(subPath, err)

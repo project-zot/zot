@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 
 	gosftp "github.com/pkg/sftp"
@@ -26,6 +27,10 @@ type fileWriter struct {
 	committed bool
 	cancelled bool
 }
+
+// asserts fileWriter's ReadFrom is reachable through io.Copy's io.ReaderFrom
+// fast path, so a future edit cannot silently drop it.
+var _ io.ReaderFrom = (*fileWriter)(nil)
 
 func newFileWriter(
 	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, isAppend bool, size int64,
@@ -54,6 +59,27 @@ func (fw *fileWriter) Write(buf []byte) (int, error) {
 
 	written, err := fw.buffered.Write(buf)
 	fw.size += int64(written)
+
+	return written, err
+}
+
+// ReadFrom delegates to the buffered writer's own ReadFrom so io.Copy's
+// io.ReaderFrom fast path reaches it: when the buffer is empty — the normal
+// case for a fresh Writer — bufio.Writer.ReadFrom hands reader straight to
+// the underlying *gosftp.File, whose ReadFrom pipelines writes instead of
+// sending one packet per Write call.
+func (fw *fileWriter) ReadFrom(reader io.Reader) (int64, error) {
+	switch {
+	case fw.closed:
+		return 0, zerr.ErrFileAlreadyClosed
+	case fw.committed:
+		return 0, zerr.ErrFileAlreadyCommitted
+	case fw.cancelled:
+		return 0, zerr.ErrFileAlreadyCancelled
+	}
+
+	written, err := fw.buffered.ReadFrom(reader)
+	fw.size += written
 
 	return written, err
 }
