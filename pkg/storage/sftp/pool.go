@@ -29,6 +29,12 @@ var (
 	errNoAuthMethod       = errors.New("sftp: no authentication method configured")
 	errKnownHostsRequired = errors.New("sftp: knownhosts is required unless insecurehostkey is set")
 	errPoolClosed         = errors.New("sftp: pool is closed")
+
+	// errAcquireTimeout is a plain driver error, not a not-found signal: it
+	// means every connection slot was busy for the whole IOTimeout window,
+	// not that a remote path was missing. Callers must not map it through
+	// the not-found translation in errors.go.
+	errAcquireTimeout = errors.New("sftp: timed out waiting for an available connection")
 )
 
 // Config holds everything needed to reach the remote SFTP host.
@@ -56,6 +62,7 @@ type conn struct {
 type pool struct {
 	cfg        Config
 	idle       chan *conn
+	slots      chan struct{}
 	mutex      sync.Mutex
 	extensions map[string]bool
 	closed     bool
@@ -90,8 +97,13 @@ func newPool(cfg Config) (*pool, error) {
 	}
 
 	newPool := &pool{
-		cfg:  cfg,
-		idle: make(chan *conn, cfg.MaxThreads),
+		cfg:   cfg,
+		idle:  make(chan *conn, cfg.MaxThreads),
+		slots: make(chan struct{}, cfg.MaxThreads),
+	}
+
+	for range cfg.MaxThreads {
+		newPool.slots <- struct{}{}
 	}
 
 	// Dial once eagerly so configuration errors surface at startup rather than
@@ -263,7 +275,50 @@ func isConnectionError(err error) bool {
 	return errors.As(err, &netErr)
 }
 
+// acquire checks out a connection, blocking until a slot frees up or
+// Config.IOTimeout elapses. On success the caller must eventually pass the
+// returned connection to release exactly once — including callers outside
+// withClient, such as a later task's streaming Reader/Writer — or the slot
+// leaks and the pool permanently shrinks. On error, no slot is held; there
+// is nothing for the caller to clean up.
 func (p *pool) acquire() (*conn, error) {
+	if err := p.acquireSlot(); err != nil {
+		return nil, err
+	}
+
+	pooled, err := p.checkoutConn()
+	if err != nil {
+		p.releaseSlot()
+
+		return nil, err
+	}
+
+	return pooled, nil
+}
+
+// acquireSlot blocks until fewer than cfg.MaxThreads connections are checked
+// out, or returns errAcquireTimeout once cfg.IOTimeout elapses. This is the
+// hard cap on concurrent connections: shared hosts that run this driver cap
+// concurrent SFTP sessions, and exceeding that cap fails real operations.
+func (p *pool) acquireSlot() error {
+	timer := time.NewTimer(p.cfg.IOTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-p.slots:
+		return nil
+	case <-timer.C:
+		return errAcquireTimeout
+	}
+}
+
+func (p *pool) releaseSlot() {
+	p.slots <- struct{}{}
+}
+
+// checkoutConn reuses an idle connection if one is available, otherwise
+// dials a new one. The caller must already hold a slot.
+func (p *pool) checkoutConn() (*conn, error) {
 	select {
 	case pooled := <-p.idle:
 		return pooled, nil
@@ -302,7 +357,13 @@ func (p *pool) dialWithBackoff() (*conn, error) {
 	return nil, lastErr
 }
 
+// release returns pooled's slot to the pool, either by making the
+// connection available for reuse or by closing it if opErr shows it's no
+// longer usable. Must be called exactly once for every connection acquire
+// returns.
 func (p *pool) release(pooled *conn, opErr error) {
+	defer p.releaseSlot()
+
 	if isConnectionError(opErr) {
 		pooled.close()
 
@@ -348,7 +409,9 @@ func (p *pool) withClient(operation func(*gosftp.Client) error) error {
 // releasing their connections, then closes every idle connection. Waiting
 // before draining matters: without it, a release from an in-flight call could
 // land in p.idle after the drain loop exits, leaking that connection and its
-// keepalive goroutine forever.
+// keepalive goroutine forever. A call blocked in acquireSlot is already
+// counted in inFlight, so this wait is bounded by cfg.IOTimeout rather than
+// risking a permanent deadlock against the slot semaphore.
 func (p *pool) Close() error {
 	p.mutex.Lock()
 
