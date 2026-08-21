@@ -1393,11 +1393,11 @@ The driver authenticates with a private key (`privatekey`, and optionally `priva
 
 ### Remote storage driver constraints
 
-The following constraints apply identically to all of zot's remote storage drivers — `s3`, `gcs`, `azure`, and `sftp` — because they come from zot's remote-storage architecture, not from any one driver:
+The following constraints come from zot's remote-storage config validation, though not every one applies to every remote driver:
 
-- CVE scanning cannot be enabled together with a remote storage driver; zot fails config validation at startup if both are set (`pkg/cli/server/root.go:628-633`, and per-subpath at `:637`).
-- `extensions.sync.downloadDir` is required when sync is enabled alongside a remote storage driver; config validation fails otherwise (`pkg/cli/server/root.go:686-691`, and per-subpath at `:734-739`).
-- `redirectBlobURL` is unsupported with the sftp driver, since SFTP has no signed-URL equivalent for zot to redirect clients to. This driver's `RedirectURL` always returns an empty string, and zot rejects the combination at config-validation time (`pkg/cli/server/root.go:675-682`, and per-subpath at `:722-730`).
+- CVE scanning cannot be enabled together with any remote storage driver — `s3`, `gcs`, `azure`, and `sftp` alike; zot fails config validation at startup if both are set (`pkg/cli/server/root.go:628-633`, and per-subpath at `:637`).
+- `extensions.sync.downloadDir` is required when sync is enabled alongside any remote storage driver — again shared by `s3`, `gcs`, `azure`, and `sftp`; config validation fails otherwise (`pkg/cli/server/root.go:686-691`, and per-subpath at `:734-739`).
+- `redirectBlobURL` is supported by `s3`, `gcs`, and `azure`, each of which can return a signed URL, but not by `sftp`, since SFTP has no signed-URL equivalent. This driver's `RedirectURL` always returns an empty string, and zot rejects the combination at config-validation time (`pkg/cli/server/root.go:675-682`, and per-subpath at `:722-730`).
 
 ### S3 permissions scopes
 
