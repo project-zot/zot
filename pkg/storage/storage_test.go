@@ -2126,12 +2126,10 @@ func TestStorageSubpaths(t *testing.T) {
 	})
 }
 
-// TestSFTPStoreRootWiring guards against rootDir and cacheDir being passed to
-// sftp.NewImageStore in the wrong order at either call site in storage.go: a
-// swap still compiles and every other test stays green, but blobs would land
-// on the local cache disk instead of the remote host. RootDir() is "/" for a
-// correctly wired sftp store (see RootDir's non-S3 branch), so a swap
-// surfaces as RootDir() returning the local cache dir path instead.
+// TestSFTPStoreRootWiring catches rootDir and cacheDir being passed to
+// sftp.NewImageStore swapped, which still compiles and leaves every other test
+// green while blobs land on the local cache disk. RootDir() is "/" when the
+// store is wired correctly, and the cache dir path when it is not.
 func TestSFTPStoreRootWiring(t *testing.T) {
 	Convey("sftp image store root is the remote path, not the local cache dir", t, func() {
 		Convey("default store", func() {

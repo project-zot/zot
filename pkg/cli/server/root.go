@@ -733,8 +733,7 @@ func validateStorageConfigSection(
 			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 		}
 
-		// SFTP has no signed-URL equivalent, so redirect mode would silently
-		// fall back to proxying.
+		// sftp has no signed-URL equivalent, redirect mode would silently proxy
 		if storageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
 			storageConfig.RedirectBlobURL {
 			msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
@@ -780,8 +779,7 @@ func validateStorageConfigSection(
 					return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 				}
 
-				// SFTP has no signed-URL equivalent, so redirect mode would silently
-				// fall back to proxying.
+				// sftp has no signed-URL equivalent, redirect mode would silently proxy
 				if subStorageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
 					subStorageConfig.RedirectBlobURL {
 					msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
@@ -1024,18 +1022,13 @@ func validateAuthzPolicies(config *config.Config, logger zlog.Logger) error {
 	return nil
 }
 
-//nolint:gocyclo,cyclop,nestif
-// defaultsToRemoteCache reports whether a storage driver should default to a
-// remote (shared) dedupe cache when remoteCache is left unset. The object-store
-// drivers do. sftp does not: it has no remote cache of its own, so defaulting it
-// to true makes validateCacheConfig reject the simplest sftp config with a
-// demand for a "remote database" that does not apply. An operator who wants one
-// anyway (redis) can still set remoteCache explicitly.
+// the cloud drivers default remoteCache to true, sftp has no remote cache
 func defaultsToRemoteCache(storageDriver map[string]any) bool {
 	return storageDriver != nil &&
 		fmt.Sprintf("%v", storageDriver["name"]) != storageConstants.SFTPStorageDriverName
 }
 
+//nolint:gocyclo,cyclop,nestif
 func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logger zlog.Logger) {
 	defaultVal := true
 
