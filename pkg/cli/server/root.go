@@ -1025,6 +1025,17 @@ func validateAuthzPolicies(config *config.Config, logger zlog.Logger) error {
 }
 
 //nolint:gocyclo,cyclop,nestif
+// defaultsToRemoteCache reports whether a storage driver should default to a
+// remote (shared) dedupe cache when remoteCache is left unset. The object-store
+// drivers do. sftp does not: it has no remote cache of its own, so defaulting it
+// to true makes validateCacheConfig reject the simplest sftp config with a
+// demand for a "remote database" that does not apply. An operator who wants one
+// anyway (redis) can still set remoteCache explicitly.
+func defaultsToRemoteCache(storageDriver map[string]any) bool {
+	return storageDriver != nil &&
+		fmt.Sprintf("%v", storageDriver["name"]) != storageConstants.SFTPStorageDriverName
+}
+
 func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logger zlog.Logger) {
 	defaultVal := true
 
@@ -1230,7 +1241,8 @@ func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logge
 
 	// if dedupe is true but remoteCache bool not set in config file
 	// for cloud based storage, remoteCache defaults to true
-	if config.Storage.Dedupe && !viperInstance.IsSet("storage::remotecache") && config.Storage.StorageDriver != nil {
+	if config.Storage.Dedupe && !viperInstance.IsSet("storage::remotecache") &&
+		defaultsToRemoteCache(config.Storage.StorageDriver) {
 		config.Storage.RemoteCache = true
 	}
 
@@ -1267,7 +1279,8 @@ func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logge
 	for name, storageConfig := range config.Storage.SubPaths {
 		// if dedupe is true but remoteCache bool not set in config file
 		// for cloud based storage, remoteCache defaults to true
-		if storageConfig.Dedupe && !viperInstance.IsSet("storage::subpaths::"+name+"::remotecache") && storageConfig.StorageDriver != nil { //nolint:lll
+		if storageConfig.Dedupe && !viperInstance.IsSet("storage::subpaths::"+name+"::remotecache") &&
+			defaultsToRemoteCache(storageConfig.StorageDriver) {
 			storageConfig.RemoteCache = true
 		}
 

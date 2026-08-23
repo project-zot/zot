@@ -87,11 +87,10 @@ func TestFactory(t *testing.T) {
 
 		// No sentinel exists for this path: time.ParseDuration returns a plain
 		// error, not a typed/wrapped value errors.Is can match. ShouldNotBeNil
-		// still discriminates, though — see task-7-report.md's fix-round-2
-		// notes for the proof: the dial only succeeds within IOTimeout's
-		// default of 60s because host/port/username/password are otherwise
-		// valid here, so removing this check turns this case into a false
-		// pass (nil error) rather than merely a different error.
+		// still discriminates, though: host/port/username/password are
+		// otherwise valid here, so the dial would succeed within IOTimeout's
+		// 60s default and removing this check would turn the case into a
+		// false pass (nil error) rather than merely a different error.
 		Convey("rejects an unparseable iotimeout", func() {
 			broken := map[string]any{
 				"host": host, "port": port,
@@ -102,6 +101,18 @@ func TestFactory(t *testing.T) {
 
 			_, err := factory.Create(context.Background(), "sftp", broken)
 			So(err, ShouldNotBeNil)
+		})
+
+		Convey("rejects a maxthreads value large enough to be an allocation bomb", func() {
+			oversized := map[string]any{
+				"host": host, "port": port,
+				"username": server.Username, "password": server.Password,
+				"insecurehostkey": true, "rootdirectory": rootDir,
+				"maxthreads": 1000000000,
+			}
+
+			_, err := factory.Create(context.Background(), "sftp", oversized)
+			So(errors.Is(err, errMaxThreadsTooLarge), ShouldBeTrue)
 		})
 	})
 }

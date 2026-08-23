@@ -16,10 +16,17 @@ import (
 
 const minThreads = uint64(1)
 
+// maxThreadsLimit caps maxthreads: the value sizes two channels newPool
+// allocates eagerly, so an absurd config value becomes an absurd allocation at
+// process start. base.GetLimitFromParameter only enforces the minimum. The cap
+// is far above any sshd's MaxSessions, so it constrains nothing real.
+const maxThreadsLimit = uint64(256)
+
 var (
 	errHostRequired         = errors.New("sftp: host is required")
 	errUsernameRequired     = errors.New("sftp: username is required")
 	errIOTimeoutNotPositive = errors.New("sftp: iotimeout must be positive")
+	errMaxThreadsTooLarge   = errors.New("sftp: maxthreads is too large")
 )
 
 func init() { //nolint:gochecknoinits // driver self-registration, matching upstream drivers
@@ -114,6 +121,10 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 	maxThreads, err := base.GetLimitFromParameter(parameters["maxthreads"], minThreads, defaultMaxThreads)
 	if err != nil {
 		return cfg, "", fmt.Errorf("sftp: maxthreads config error: %w", err)
+	}
+
+	if maxThreads > maxThreadsLimit {
+		return cfg, "", fmt.Errorf("%w: %d exceeds %d", errMaxThreadsTooLarge, maxThreads, maxThreadsLimit)
 	}
 
 	cfg.MaxThreads = maxThreads

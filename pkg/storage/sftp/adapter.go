@@ -18,8 +18,8 @@ type Adapter struct {
 	store storagedriver.StorageDriver
 }
 
-// asserts Adapter implements zot's storage driver interface, so a
-// missing method fails here rather than during Task 8's wiring.
+// asserts Adapter implements zot's storage driver interface, so a missing
+// method fails to compile here rather than at the storage wiring call site.
 var _ storageTypes.Driver = (*Adapter)(nil)
 
 func New(storeDriver storagedriver.StorageDriver) *Adapter {

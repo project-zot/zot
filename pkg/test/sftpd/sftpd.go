@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
-	"io"
 	"net"
 	"sync"
 	"testing"
@@ -189,10 +188,10 @@ func serveSubsystem(channel ssh.Channel, requests <-chan *ssh.Request, opts Opti
 			return
 		}
 
-		if err := sftpServer.Serve(); err != nil && !errors.Is(err, io.EOF) {
-			return
-		}
-
+		// Serve returns io.EOF on a clean client disconnect and something else
+		// on a broken one; either way the server has to be closed, or its
+		// handles and the session channel behind them stay open.
+		_ = sftpServer.Serve()
 		_ = sftpServer.Close()
 
 		return
