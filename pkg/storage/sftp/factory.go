@@ -16,10 +16,8 @@ import (
 
 const minThreads = uint64(1)
 
-// maxThreadsLimit caps maxthreads: the value sizes two channels newPool
-// allocates eagerly, so an absurd config value becomes an absurd allocation at
-// process start. base.GetLimitFromParameter only enforces the minimum. The cap
-// is far above any sshd's MaxSessions, so it constrains nothing real.
+// maxThreadsLimit caps maxthreads, which sizes two channels newPool allocates
+// eagerly. Well above any sshd's MaxSessions, so it constrains nothing real.
 const maxThreadsLimit = uint64(256)
 
 var (
@@ -54,10 +52,8 @@ func stringParam(parameters map[string]any, key string) string {
 	return fmt.Sprintf("%v", value)
 }
 
-// InsecureHostKeyConfigured reports whether the sftp storage driver's raw
-// config parameters disable host-key verification, so the code wiring up the
-// driver — which holds a logger this package does not import — can warn
-// operators that man-in-the-middle protection is off.
+// InsecureHostKeyConfigured reports whether host-key verification is off, so
+// the wiring code, which holds a logger this package does not import, can warn.
 func InsecureHostKeyConfigured(parameters map[string]any) bool {
 	return boolParam(parameters, "insecurehostkey")
 }
@@ -115,9 +111,7 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 		cfg.Port = parsed
 	}
 
-	// base.GetLimitFromParameter validates the configured value and supplies
-	// defaultMaxThreads when maxthreads is absent, matching how distribution's
-	// own filesystem driver parses the same parameter.
+	// Parsed the way distribution's own filesystem driver parses it.
 	maxThreads, err := base.GetLimitFromParameter(parameters["maxthreads"], minThreads, defaultMaxThreads)
 	if err != nil {
 		return cfg, "", fmt.Errorf("sftp: maxthreads config error: %w", err)
@@ -135,9 +129,8 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 			return cfg, "", fmt.Errorf("sftp: invalid iotimeout: %w", err)
 		}
 
-		// A non-positive value would make context.WithTimeout in pool.acquire
-		// expire before it is even consulted, so every operation — the startup
-		// probe dial included — would fail with an unexplained timeout.
+		// A non-positive value makes pool.acquire's context expire before it is
+		// consulted, failing every operation with an unexplained timeout.
 		if parsed <= 0 {
 			return cfg, "", fmt.Errorf("%w: %s", errIOTimeoutNotPositive, raw)
 		}
