@@ -26,8 +26,7 @@ const (
 	dialTimeout        = 30 * time.Second
 	maxReconnectDelay  = 30 * time.Second
 	baseReconnectDelay = 250 * time.Millisecond
-	// dialAttempts bounds dialWithBackoff's retries of a transient dial failure.
-	dialAttempts = 5
+	dialAttempts       = 5
 )
 
 var (
@@ -35,11 +34,8 @@ var (
 	errKnownHostsRequired = errors.New("sftp: knownhosts is required unless insecurehostkey is set")
 	errPoolClosed         = errors.New("sftp: pool is closed")
 
-	// errAcquireTimeout is a plain driver error, not a not-found signal: it
-	// means every connection slot was busy for the whole IOTimeout window
-	// (or the caller's context was cancelled), not that a remote path was
-	// missing. Callers must not map it through the not-found translation in
-	// errors.go.
+	// errAcquireTimeout means every slot was busy, not that a path was missing.
+	// Callers must not map it through the not-found translation in errors.go.
 	errAcquireTimeout = errors.New("sftp: timed out waiting for an available connection")
 )
 
@@ -57,9 +53,8 @@ type Config struct {
 	IOTimeout            time.Duration
 }
 
-// permanentDialError marks a dial failure that will not be fixed by
-// retrying: bad local configuration, or the server rejecting the handshake
-// outright. dialWithBackoff stops retrying as soon as it sees one.
+// permanentDialError marks a dial failure retrying cannot fix, such as a
+// rejected handshake. dialWithBackoff gives up as soon as it sees one.
 type permanentDialError struct {
 	err error
 }
@@ -75,24 +70,19 @@ type conn struct {
 	sftpClient *gosftp.Client
 	stopKeep   chan struct{}
 
-	// dead is set by keepalive once it observes the transport is gone.
-	// checkoutConn and release consult it because a connection can die
-	// between operations, with nothing else around to notice.
+	// dead is set by keepalive once the transport is gone; a connection can
+	// die between operations with nothing else around to notice.
 	dead atomic.Bool
 
-	// released guards against release being called more than once for the
-	// same checkout. checkoutConn resets it to false whenever the
-	// connection is handed to a caller.
+	// released makes a second release for the same checkout a no-op.
 	released atomic.Bool
 }
 
 type pool struct {
 	cfg Config
 
-	// clientConfig is built once in newPool. Rebuilding it per dial would
-	// re-read and re-parse the private key and known_hosts on every one of
-	// dialWithBackoff's attempts, and would let a key file removed after
-	// startup break reconnects that the running config had already validated.
+	// Built once so dialWithBackoff does not re-read the private key and
+	// known_hosts on every attempt. A rotated host key needs a restart.
 	clientConfig *ssh.ClientConfig
 
 	idle       chan *conn
@@ -142,10 +132,8 @@ func newPool(cfg Config) (*pool, error) {
 		Timeout:         dialTimeout,
 	}
 
-	// Dial once eagerly so configuration errors surface at startup rather than
-	// on the first push. Bounded by IOTimeout, same as every later dial
-	// through acquire: a host that accepts TCP and then stays silent must
-	// fail startup with a clear error instead of hanging zot forever.
+	// Dial once eagerly so config errors surface at startup, not on the first
+	// push. Bounded by IOTimeout so a silent host cannot hang startup.
 	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.IOTimeout)
 	defer cancel()
 
@@ -174,10 +162,9 @@ func (p *pool) recordExtensions(probeConn *conn) {
 	}
 }
 
-// hasExtension reports whether the server advertised name among the fixed
-// probe list recordExtensions checks. Any other name — one never probed for
-// — always answers false; that is not authoritative evidence the server
-// lacks it.
+// hasExtension reports whether the server advertised name. A name outside
+// recordExtensions' probe list always answers false, which is not evidence
+// the server lacks it.
 func (p *pool) hasExtension(name string) bool {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -237,17 +224,10 @@ func (p *pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	return hintKeyTypeMismatch(callback), nil
 }
 
-// hintKeyTypeMismatch wraps a knownhosts callback so a key-mismatch failure
-// carries a hint toward its most common cause here: known_hosts recording a
-// different key type for this host than the one the server offered during
-// this handshake — a config problem, not the MITM attack the bare error
-// reads like. knownhosts.KeyError.Want is empty when the host has no
-// known_hosts entry at all and non-empty when it does but none matched the
-// offered key, so that field distinguishes "unrecorded host" from "recorded,
-// wrong type" and the hint is only added for the latter. This intentionally
-// does not attempt to pin ssh.ClientConfig.HostKeyAlgorithms, which would
-// prevent the mismatch outright but needs real parsing of the recorded key
-// types and is out of scope here.
+// hintKeyTypeMismatch points a key mismatch at its usual cause, known_hosts
+// holding a different key type than the server offered, rather than the MITM
+// attack the bare error reads like. KeyError.Want is non-empty only when the
+// host is recorded but no key matched, which is the case worth hinting.
 func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		err := callback(hostname, remote, key)
@@ -262,12 +242,9 @@ func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
 	}
 }
 
-// dial establishes one SSH+SFTP connection. Failures during the SSH handshake
-// (rejected auth, host key mismatch, protocol mismatch) are wrapped in
-// permanentDialError: retrying them with the same Config cannot succeed. Only
-// the TCP connect step is treated as possibly transient. Bad local config
-// cannot reach here at all — newPool builds p.clientConfig up front and fails
-// startup instead.
+// dial establishes one SSH+SFTP connection. Only the TCP connect step is
+// treated as transient; handshake failures cannot succeed on a retry with the
+// same Config, so they are wrapped in permanentDialError.
 func (p *pool) dial(ctx context.Context) (*conn, error) {
 	addr := net.JoinHostPort(p.cfg.Host, strconv.Itoa(p.cfg.Port))
 
@@ -276,14 +253,9 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 		return nil, fmt.Errorf("sftp: dial %s: %w", addr, err)
 	}
 
-	// The handshake and subsystem negotiation below share this TCP
-	// connection and have no context-aware API of their own — golang.org/
-	// x/crypto/ssh never reads ClientConfig.Timeout past the initial dial,
-	// and neither it nor github.com/pkg/sftp ever calls SetDeadline
-	// themselves. Without a deadline on the raw conn, a host that accepts
-	// TCP and then stalls would block this goroutine, and the slot it
-	// holds, forever. Cleared once the subsystem is up so normal transfers
-	// aren't bound by it.
+	// Neither x/crypto/ssh nor pkg/sftp sets a deadline of its own past the
+	// initial dial, so a host that accepts TCP and then stalls would block
+	// this goroutine forever. Cleared once the subsystem is up.
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = netConn.SetDeadline(deadline)
 	}
@@ -296,20 +268,12 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 
 	sshClient := ssh.NewClient(sshConn, chans, reqs)
 
-	// A missing sftp subsystem on the server (real misconfiguration, worth
-	// failing startup over) and the server rejecting this session because it
-	// is already at its concurrent-session cap (plausibly transient) both
-	// surface here as the same opaque failure from starting the subsystem;
-	// pkg/sftp gives no way to tell them apart. Classifying this as permanent
-	// is a deliberate trade-off: it favours fast, clear failure on the common
-	// misconfiguration case over retrying the rarer transient one.
+	// A missing subsystem and a session-cap rejection are indistinguishable
+	// here, so both count as permanent: fast failure on the common
+	// misconfiguration beats retrying the rare transient case.
 	//
-	// UseFstat: File.WriteTo (used by readCloser's io.Copy fast path) picks its
-	// concurrency by stat'ing the file, and the default stat-by-path fails once
-	// GC has unlinked the blob even though this handle, already open, survives
-	// the unlink. Fstat operates on the handle instead, so a pull racing GC's
-	// removal does not turn into a spurious PathNotFoundError on a read that
-	// would otherwise have succeeded.
+	// UseFstat because File.WriteTo picks its concurrency by stat'ing, and
+	// stat-by-path fails once GC unlinks a blob this handle still holds open.
 	sftpClient, err := gosftp.NewClient(sshClient, gosftp.UseFstat(true))
 	if err != nil {
 		_ = sshClient.Close()
@@ -330,10 +294,8 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	return newConn, nil
 }
 
-// keepalive defeats idle-connection timeouts on shared hosts. Once a
-// keepalive request fails or hangs, it marks the connection dead and exits:
-// the transport is presumed gone, and only checkoutConn/release ever look at
-// dead again.
+// keepalive defeats idle-connection timeouts on shared hosts. A failed or
+// hung request marks the connection dead and ends the loop.
 func (c *conn) keepalive() {
 	ticker := time.NewTicker(keepaliveInterval)
 	defer ticker.Stop()
@@ -350,26 +312,17 @@ func (c *conn) keepalive() {
 	}
 }
 
-// keepaliveTimeout bounds how long one keepalive request may block. A closed
-// connection fails SendRequest promptly, but a hung one — packets
-// black-holed, no RST, the characteristic shared-host failure — blocks
-// SendRequest forever with no error. Shorter than keepaliveInterval so a hang
-// is caught before the next scheduled request would pile up behind it.
-//
-// The floor is set by healthy bulk transfers, not by hangs. The reply queues
-// behind whatever blob data is already in flight, which x/crypto/ssh bounds at
-// channelWindowSize = 2 MiB, so the timeout must exceed 2 MiB / link
-// throughput or a slow-but-alive link is torn down mid-blob. 45s tolerates
-// ~47 KiB/s; a registry on a link slower than that is unusable anyway.
+// keepaliveTimeout catches a hung transport, which blocks SendRequest forever
+// with no error. The floor is set by healthy transfers, not hangs: the reply
+// queues behind up to channelWindowSize (2 MiB) of in-flight blob data, so 45s
+// tolerates ~47 KiB/s. Must stay under keepaliveInterval so probes cannot pile
+// up.
 const keepaliveTimeout = 45 * time.Second
 
-// sendKeepalive issues one keepalive request and reports whether the
-// connection is still alive. SendRequest runs in its own goroutine so a hang
-// can be timed out rather than blocking this loop forever; on timeout it
-// closes sshClient directly, which unblocks every in-flight operation on this
-// connection with an error instead of leaving them wedged on a dead socket.
-// The result channel is buffered so that goroutine can always deliver its
-// outcome and exit, even after this call has already timed out and returned.
+// sendKeepalive reports whether the connection is still alive. The request
+// runs in its own goroutine so a hang can be timed out; closing sshClient on
+// timeout unblocks every in-flight operation with an error. result is buffered
+// so that goroutine can always exit.
 func (c *conn) sendKeepalive() bool {
 	result := make(chan error, 1)
 
@@ -395,21 +348,17 @@ func (c *conn) sendKeepalive() bool {
 	}
 }
 
-// close tears down the transport. sshClient is closed first: sftp.Client.Close
-// waits for its receive goroutine to exit, which is blocked reading the SSH
-// channel, and only closing the SSH connection first delivers that goroutine
-// an immediate read error instead of a network round trip. Safe because every
-// file handle is explicitly closed before release, and SFTP writes are
-// per-packet acknowledged.
+// close tears down the transport, sshClient first: sftp.Client.Close waits on
+// a receive goroutine blocked reading the SSH channel, which only closing the
+// SSH connection unblocks immediately.
 func (c *conn) close() {
 	close(c.stopKeep)
 	_ = c.sshClient.Close()
 	_ = c.sftpClient.Close()
 }
 
-// isConnectionError reports whether the error means the connection is unusable
-// and must be evicted rather than returned to the pool. Never treat these as
-// "not found" — see errors.go.
+// isConnectionError reports whether the connection must be evicted rather than
+// returned to the pool. Never treat these as "not found", see errors.go.
 func isConnectionError(err error) bool {
 	if err == nil {
 		return false
@@ -425,12 +374,9 @@ func isConnectionError(err error) bool {
 }
 
 // acquire checks out a connection, blocking until a slot frees up, ctx is
-// cancelled, or Config.IOTimeout elapses — whichever comes first. On
-// success the caller must eventually pass the returned connection to
-// release exactly once — including callers outside withClient, such as a
-// later task's streaming Reader/Writer — or the slot leaks and the pool
-// permanently shrinks. On error, no slot is held; there is nothing for the
-// caller to clean up.
+// cancelled, or IOTimeout elapses. On success the caller must pass the
+// connection to release exactly once or the pool permanently shrinks. On
+// error no slot is held.
 func (p *pool) acquire(ctx context.Context) (*conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.IOTimeout)
 	defer cancel()
@@ -459,10 +405,8 @@ func (p *pool) acquire(ctx context.Context) (*conn, error) {
 	return pooled, nil
 }
 
-// acquireSlot blocks until fewer than cfg.MaxThreads connections are checked
-// out, or ctx is done. This is the hard cap on concurrent connections:
-// shared hosts that run this driver cap concurrent SFTP sessions, and
-// exceeding that cap fails real operations.
+// acquireSlot is the hard cap on concurrent connections. Shared hosts cap
+// concurrent SFTP sessions, and exceeding that cap fails real operations.
 func (p *pool) acquireSlot(ctx context.Context) error {
 	select {
 	case <-p.slots:
@@ -476,9 +420,8 @@ func (p *pool) releaseSlot() {
 	p.slots <- struct{}{}
 }
 
-// checkoutConn reuses a live idle connection if one is available, otherwise
-// dials a new one. It discards any idle connection keepalive has marked
-// dead rather than handing it out. The caller must already hold a slot.
+// checkoutConn reuses a live idle connection or dials a new one, discarding
+// any keepalive has marked dead. The caller must already hold a slot.
 func (p *pool) checkoutConn(ctx context.Context) (*conn, error) {
 	for {
 		select {
@@ -500,9 +443,7 @@ func (p *pool) checkoutConn(ctx context.Context) (*conn, error) {
 }
 
 // dialWithBackoff retries transient dial failures with jittered exponential
-// backoff, bounded by ctx throughout — including the sleeps between
-// attempts. It gives up immediately on a permanentDialError since retrying
-// local config or a rejected handshake cannot change the outcome.
+// backoff, bounded by ctx including the sleeps between attempts.
 func (p *pool) dialWithBackoff(ctx context.Context) (*conn, error) {
 	var lastErr error
 
@@ -542,13 +483,10 @@ func (p *pool) dialWithBackoff(ctx context.Context) (*conn, error) {
 	return nil, lastErr
 }
 
-// release returns pooled's slot to the pool, either by making the
-// connection available for reuse or by closing it if it is no longer
-// usable. Must be called exactly once for every connection acquire
-// returns — calling it again for the same checkout is a safe no-op, not a
-// double free. Streaming callers ending a normal read or write must pass
-// nil for opErr: forwarding io.EOF for a clean end-of-stream would be
-// misread as a dead connection.
+// release returns pooled's slot, parking the connection for reuse or closing
+// it if it is no longer usable. Streaming callers ending a normal read or
+// write must pass nil for opErr: a forwarded io.EOF would be misread as a
+// dead connection.
 func (p *pool) release(pooled *conn, opErr error) {
 	if !pooled.released.CompareAndSwap(false, true) {
 		return
@@ -562,12 +500,9 @@ func (p *pool) release(pooled *conn, opErr error) {
 		return
 	}
 
-	// Decide pooled's fate under the lock — that's what keeps this
-	// race-free against Close — but close it, if that's the verdict, after
-	// unlocking. conn.close still does socket teardown and waits for the
-	// SFTP client's receive goroutine to exit; holding p.mutex through that
-	// would stall every concurrent acquire, release, and hasExtension behind
-	// one connection's teardown for no reason.
+	// Decide pooled's fate under the lock, which is what keeps this race-free
+	// against Close, but close it after unlocking: teardown blocks on the
+	// receive goroutine and would stall every concurrent acquire.
 	p.mutex.Lock()
 
 	doClose := p.closed
@@ -587,10 +522,8 @@ func (p *pool) release(pooled *conn, opErr error) {
 	}
 }
 
-// withClient runs operation against a pooled client, evicting the
-// connection if the operation revealed it to be dead. release always runs,
-// even if operation panics, so a panicking driver method cannot leak a
-// slot.
+// withClient runs operation against a pooled client, evicting the connection
+// if it turns out to be dead. release runs even if operation panics.
 func (p *pool) withClient(ctx context.Context, operation func(*gosftp.Client) error) error {
 	pooled, err := p.acquire(ctx)
 	if err != nil {
@@ -606,25 +539,11 @@ func (p *pool) withClient(ctx context.Context, operation func(*gosftp.Client) er
 	return opErr
 }
 
-// Close marks the pool closed under the same lock release uses to decide a
-// connection's fate. That shared critical section is what makes this
-// race-free against a connection acquired directly (outside withClient)
-// and released later: if release runs first, the connection lands in idle
-// before this drain sees it; if Close runs first, release observes closed
-// and closes the connection itself instead of parking it somewhere nothing
-// will ever drain again.
-//
-// Close is currently unreachable in production: neither distribution's
-// StorageDriver interface nor zot's storageTypes.Driver interface exposes a
-// Close method, and nothing in zot's storage wiring calls it. It exists for
-// tests and a future caller; do not over-weight this path as evidence of how
-// the driver actually gets torn down today.
-//
-// Close returning does not guarantee every socket is gone, though: an
-// acquire that already passed its closed-check can still be dialing when
-// Close finishes, and checkoutConn does not consult p.closed. That
-// connection is not leaked — its eventual release observes closed and
-// closes it — but it can briefly outlive this call.
+// Close marks the pool closed under the same lock release uses, so a
+// connection released after this call gets closed rather than parked where
+// nothing will drain it. A dial already in flight can still outlive the call;
+// its release closes it. No interface zot implements exposes Close, so this
+// runs only in tests today.
 func (p *pool) Close() error {
 	p.mutex.Lock()
 
@@ -650,9 +569,8 @@ drain:
 
 	p.mutex.Unlock()
 
-	// Closed outside the lock for the same reason release() does: holding
-	// p.mutex through up to MaxThreads teardowns serially would stall every
-	// concurrent acquire, release, and hasExtension behind this call.
+	// Outside the lock for the same reason release does: serial teardowns
+	// would stall every concurrent acquire behind this call.
 	for _, pooled := range toClose {
 		pooled.close()
 	}
