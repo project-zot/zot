@@ -22,10 +22,12 @@ const (
 	defaultPort        = 22
 	defaultMaxThreads  = uint64(8)
 	defaultIOTimeout   = 60 * time.Second
-	keepaliveInterval  = 30 * time.Second
+	keepaliveInterval  = 60 * time.Second
 	dialTimeout        = 30 * time.Second
 	maxReconnectDelay  = 30 * time.Second
 	baseReconnectDelay = 250 * time.Millisecond
+	// dialAttempts bounds dialWithBackoff's retries of a transient dial failure.
+	dialAttempts = 5
 )
 
 var (
@@ -98,20 +100,6 @@ type pool struct {
 	mutex      sync.Mutex
 	extensions map[string]bool
 	closed     bool
-}
-
-func splitHostPort(addr string) (string, int) {
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr, defaultPort
-	}
-
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return host, defaultPort
-	}
-
-	return host, port
 }
 
 func newPool(cfg Config) (*pool, error) {
@@ -366,9 +354,14 @@ func (c *conn) keepalive() {
 // connection fails SendRequest promptly, but a hung one — packets
 // black-holed, no RST, the characteristic shared-host failure — blocks
 // SendRequest forever with no error. Shorter than keepaliveInterval so a hang
-// is caught before the next scheduled request would pile up behind it, while
-// long enough to tolerate a slow-but-alive link.
-const keepaliveTimeout = 10 * time.Second
+// is caught before the next scheduled request would pile up behind it.
+//
+// The floor is set by healthy bulk transfers, not by hangs. The reply queues
+// behind whatever blob data is already in flight, which x/crypto/ssh bounds at
+// channelWindowSize = 2 MiB, so the timeout must exceed 2 MiB / link
+// throughput or a slow-but-alive link is torn down mid-blob. 45s tolerates
+// ~47 KiB/s; a registry on a link slower than that is unusable anyway.
+const keepaliveTimeout = 45 * time.Second
 
 // sendKeepalive issues one keepalive request and reports whether the
 // connection is still alive. SendRequest runs in its own goroutine so a hang
@@ -515,7 +508,7 @@ func (p *pool) dialWithBackoff(ctx context.Context) (*conn, error) {
 
 	delay := baseReconnectDelay
 
-	for attempt := range 5 {
+	for attempt := range dialAttempts {
 		dialed, err := p.dial(ctx)
 		if err == nil {
 			return dialed, nil
@@ -528,7 +521,7 @@ func (p *pool) dialWithBackoff(ctx context.Context) (*conn, error) {
 			break
 		}
 
-		if attempt == 4 {
+		if attempt == dialAttempts-1 {
 			break
 		}
 

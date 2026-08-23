@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"strconv"
 	"testing"
 	"time"
 
@@ -16,6 +17,22 @@ import (
 
 	"zotregistry.dev/zot/v2/pkg/test/sftpd"
 )
+
+// splitHostPort splits a "host:port" listener address into the two fields
+// Config keeps separately, defaulting the port when the address has none.
+func splitHostPort(addr string) (string, int) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, defaultPort
+	}
+
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return host, defaultPort
+	}
+
+	return host, port
+}
 
 func testConfig(server *sftpd.Server) Config {
 	host, port := splitHostPort(server.Addr)

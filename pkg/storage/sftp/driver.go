@@ -286,17 +286,21 @@ const posixRenameExtension = "posix-rename@openssh.com"
 // but equally a Rename that itself fails after the Remove already succeeded.
 func (d *Driver) moveFallback(ctx context.Context, sourcePath, destPath string) error {
 	return d.pool.withClient(ctx, func(client *gosftp.Client) error {
-		// Only a missing destination is acceptable here. Any other failure —
-		// permissions above all — must surface rather than be masked by the
-		// rename that follows. pkg/sftp's client operations normalise a
-		// missing-file status into fs.ErrNotExist (see normaliseError in
-		// client.go), so that is the only check needed.
-		if err := client.Remove(d.fullPath(destPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-
-		return client.Rename(d.fullPath(sourcePath), d.fullPath(destPath))
+		return d.moveFallbackOn(client, sourcePath, destPath)
 	})
+}
+
+func (d *Driver) moveFallbackOn(client *gosftp.Client, sourcePath, destPath string) error {
+	// Only a missing destination is acceptable here. Any other failure —
+	// permissions above all — must surface rather than be masked by the
+	// rename that follows. pkg/sftp's client operations normalise a
+	// missing-file status into fs.ErrNotExist (see normaliseError in
+	// client.go), so that is the only check needed.
+	if err := client.Remove(d.fullPath(destPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	return client.Rename(d.fullPath(sourcePath), d.fullPath(destPath))
 }
 
 // isOpUnsupported reports whether err is the server rejecting a request with
@@ -319,33 +323,40 @@ func isOpUnsupported(err error) bool {
 // it, or when it advertises the extension but rejects the packet anyway —
 // the one live residual risk of trusting that advertisement. Falling back
 // there trades a slightly less atomic move for a push that succeeds.
+//
+// All three steps run on one pooled connection: taking a fresh checkout per
+// step would make the hottest write path in the driver wait on the pool up to
+// three times under load, and could abandon a just-created destination
+// directory when the next checkout times out. The operation returns raw
+// errors — mapError runs outside withClient, since a mapped error hides the
+// transport failure release() needs to see to evict a dead connection.
 func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
+	failedPath := sourcePath
+
 	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
-		return client.MkdirAll(path.Dir(d.fullPath(destPath)))
+		if mkdirErr := client.MkdirAll(path.Dir(d.fullPath(destPath))); mkdirErr != nil {
+			failedPath = destPath
+
+			return mkdirErr
+		}
+
+		useFallback := !d.pool.hasExtension(posixRenameExtension)
+
+		var renameErr error
+
+		if !useFallback {
+			renameErr = client.PosixRename(d.fullPath(sourcePath), d.fullPath(destPath))
+			useFallback = isOpUnsupported(renameErr)
+		}
+
+		if useFallback {
+			renameErr = d.moveFallbackOn(client, sourcePath, destPath)
+		}
+
+		return renameErr
 	})
-	if err != nil {
-		return mapError(destPath, err)
-	}
 
-	useFallback := !d.pool.hasExtension(posixRenameExtension)
-
-	if !useFallback {
-		err = d.pool.withClient(ctx, func(client *gosftp.Client) error {
-			return client.PosixRename(d.fullPath(sourcePath), d.fullPath(destPath))
-		})
-
-		useFallback = isOpUnsupported(err)
-	}
-
-	if useFallback {
-		err = d.moveFallback(ctx, sourcePath, destPath)
-	}
-
-	if err != nil {
-		return mapError(sourcePath, err)
-	}
-
-	return nil
+	return mapError(failedPath, err)
 }
 
 // deleteAttempts bounds Delete's retry against concurrent garbage collection
