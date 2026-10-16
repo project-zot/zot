@@ -10,6 +10,7 @@ import (
 	"reflect"
 
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	guuid "github.com/gofrs/uuid"
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -113,8 +114,8 @@ type blobLifecycle interface { //nolint:interfacebloat
 	// RemoveMigratedRepoBlob runs once per pre-existing repo copy during the one-time
 	// upgrade to the global blobstore, after PromoteCandidate has made the canonical copy:
 	// every repo copy that holds the content itself must go, so the content exists once.
-	// Local: no-op, repo copies are hardlinks of the canonical copy's inode. Remote: deletes
-	// repoBlobPath; one already gone is not an error.
+	// Local: a copy on its own inode, written while dedupe was off, is replaced by a hardlink of
+	// the canonical copy. Remote: deletes repoBlobPath; one already gone is not an error.
 	RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath string) error
 
 	// ShouldDeleteGlobalBlob reports whether the global blobstore copy of digest at
@@ -245,9 +246,54 @@ func (l *localHardlinkBlobLifecycle) PromoteCandidate(srcPath, dstPath string) e
 	return linkDistinct(l.storeDriver, srcPath, dstPath)
 }
 
-func (l *localHardlinkBlobLifecycle) RemoveMigratedRepoBlob(_, _ string) error {
-	// repo copies are hardlinks of the canonical copy's inode: nothing to remove
-	return nil
+/*
+RemoveMigratedRepoBlob makes the repo copy a hardlink of the blobstore copy. A copy deduped by an
+earlier release shares that inode already. One written while dedupe was off has its own, and
+must not keep it until the dedupe walk: the blobstore copy's hardlink count would leave it out,
+and deleting the candidate repo's copy would delete the payload while this copy still uses the
+digest. The new link is made under a temp name in the repo's upload dir and renamed over the
+copy, so that a crash leaves the copy with its content, never missing; a leftover temp is an
+expired upload to GC.
+*/
+func (l *localHardlinkBlobLifecycle) RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath string) error {
+	globalInfo, err := l.statFn(globalBlobPath)
+	if err != nil {
+		return err
+	}
+
+	repoInfo, err := l.statFn(repoBlobPath)
+	if err != nil {
+		// listed, then deleted: nothing to link
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return err
+	}
+
+	if os.SameFile(globalInfo, repoInfo) {
+		return nil
+	}
+
+	// repoBlobPath is <repo>/blobs/<algorithm>/<encoded>
+	uploadDir := path.Join(path.Dir(path.Dir(path.Dir(repoBlobPath))), storageConstants.BlobUploadDir)
+
+	if err := l.storeDriver.EnsureDir(uploadDir); err != nil {
+		return err
+	}
+
+	tempID, err := guuid.NewV4()
+	if err != nil {
+		return err
+	}
+
+	tempPath := path.Join(uploadDir, tempID.String())
+
+	if err := l.storeDriver.Link(globalBlobPath, tempPath); err != nil {
+		return err
+	}
+
+	return l.storeDriver.Move(tempPath, repoBlobPath)
 }
 
 func (l *localHardlinkBlobLifecycle) ShouldDeleteGlobalBlob(globalBlobPath string, digest godigest.Digest,

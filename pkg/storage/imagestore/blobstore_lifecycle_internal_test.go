@@ -195,25 +195,119 @@ func TestLocalBlobLifecycleDelegatesToLink(t *testing.T) {
 	})
 }
 
-// Local migration keeps each repository hardlink after promoting the canonical blob.
-func TestLocalBlobLifecycleRemoveMigratedRepoBlobIsNoOp(t *testing.T) {
-	Convey("RemoveMigratedRepoBlob must not touch the driver on local storage", t, func() {
-		linkCalled := false
+// osLinkDriver links, renames and makes dirs on the real filesystem, failing the operations fail names.
+type osLinkDriver struct {
+	lifecycleStubDriver
 
-		driverStub := &lifecycleStubDriver{
-			nameFn: func() string { return constants.LocalStorageDriverName },
-			linkFn: func(src, dst string) error {
-				linkCalled = true
+	fail  func(op string) bool
+	links int
+}
 
-				return nil
-			},
+func (d *osLinkDriver) EnsureDir(path string) error {
+	return os.MkdirAll(path, constants.DefaultDirPerms)
+}
+
+func (d *osLinkDriver) Link(src, dest string) error {
+	d.links++
+
+	if d.fail != nil && d.fail("Link") {
+		return errInjectedReferenceCheck
+	}
+
+	return os.Link(src, dest)
+}
+
+func (d *osLinkDriver) Move(src, dest string) error {
+	if d.fail != nil && d.fail("Move") {
+		return errInjectedReferenceCheck
+	}
+
+	return os.Rename(src, dest)
+}
+
+func TestLocalBlobLifecycleRemoveMigratedRepoBlob(t *testing.T) {
+	content := []byte("migrated-copy")
+
+	setup := func(shared bool) (string, string, string) {
+		dir := t.TempDir()
+		globalBlobPath := filepath.Join(dir, constants.GlobalBlobsRepo, "blobs", "sha256", "abc")
+		repoBlobPath := filepath.Join(dir, "repo", "blobs", "sha256", "abc")
+
+		So(os.MkdirAll(filepath.Dir(globalBlobPath), constants.DefaultDirPerms), ShouldBeNil)
+		So(os.MkdirAll(filepath.Dir(repoBlobPath), constants.DefaultDirPerms), ShouldBeNil)
+		So(os.WriteFile(globalBlobPath, content, constants.DefaultFilePerms), ShouldBeNil)
+
+		if shared {
+			So(os.Link(globalBlobPath, repoBlobPath), ShouldBeNil)
+		} else {
+			So(os.WriteFile(repoBlobPath, content, constants.DefaultFilePerms), ShouldBeNil)
 		}
 
-		lifecycle := newBlobLifecycle(driverStub, "/root", monitoring.NewNopMetricServer(), zlog.NewTestLogger())
+		return dir, globalBlobPath, repoBlobPath
+	}
 
-		So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
-		So(linkCalled, ShouldBeFalse)
+	newLifecycle := func(dir string, storeDriver storageTypes.Driver) blobLifecycle {
+		return newBlobLifecycle(storeDriver, dir, monitoring.NewNopMetricServer(), zlog.NewTestLogger())
+	}
+
+	sameFile := func(path1, path2 string) bool {
+		info1, err := os.Stat(path1)
+		So(err, ShouldBeNil)
+
+		info2, err := os.Stat(path2)
+		So(err, ShouldBeNil)
+
+		return os.SameFile(info1, info2)
+	}
+
+	local := func() string { return constants.LocalStorageDriverName }
+
+	Convey("A local repo copy already sharing the blobstore copy's inode is left as it is", t, func() {
+		dir, globalBlobPath, repoBlobPath := setup(true)
+		storeDriver := &osLinkDriver{lifecycleStubDriver: lifecycleStubDriver{nameFn: local}}
+
+		So(newLifecycle(dir, storeDriver).RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath), ShouldBeNil)
+		So(storeDriver.links, ShouldEqual, 0)
 	})
+
+	Convey("A local repo copy on its own inode becomes a hardlink of the blobstore copy", t, func() {
+		dir, globalBlobPath, repoBlobPath := setup(false)
+		storeDriver := &osLinkDriver{lifecycleStubDriver: lifecycleStubDriver{nameFn: local}}
+
+		So(newLifecycle(dir, storeDriver).RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath), ShouldBeNil)
+		So(sameFile(globalBlobPath, repoBlobPath), ShouldBeTrue)
+
+		entries, err := os.ReadDir(filepath.Join(dir, "repo", constants.BlobUploadDir))
+		So(err, ShouldBeNil)
+		So(entries, ShouldBeEmpty)
+	})
+
+	Convey("A local repo copy deleted since it was listed is skipped", t, func() {
+		dir, globalBlobPath, repoBlobPath := setup(false)
+		So(os.Remove(repoBlobPath), ShouldBeNil)
+
+		storeDriver := &osLinkDriver{lifecycleStubDriver: lifecycleStubDriver{nameFn: local}}
+
+		So(newLifecycle(dir, storeDriver).RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath), ShouldBeNil)
+		So(storeDriver.links, ShouldEqual, 0)
+	})
+
+	for _, op := range []string{"Link", "Move"} {
+		Convey("A local repo copy keeps its content when the "+op+" replacing it fails", t, func() {
+			dir, globalBlobPath, repoBlobPath := setup(false)
+			storeDriver := &osLinkDriver{
+				lifecycleStubDriver: lifecycleStubDriver{nameFn: local},
+				fail:                func(failing string) bool { return failing == op },
+			}
+
+			So(newLifecycle(dir, storeDriver).RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath), ShouldNotBeNil)
+			So(sameFile(globalBlobPath, repoBlobPath), ShouldBeFalse)
+
+			data, err := os.ReadFile(repoBlobPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+		})
+	}
 }
 
 // A migration that crashed before writing its marker is re-run from the start and revisits
