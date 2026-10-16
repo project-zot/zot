@@ -780,3 +780,32 @@ func TestDynamoDBPutDuplicateAndReplaceBlobErrors(t *testing.T) {
 		So(transport.targets, ShouldResemble, []string{"UpdateItem"})
 	})
 }
+
+// Removing the last reference keeps a record that still has a recorded payload or a claim,
+// and only an emptied record is worth the delete round trip.
+func TestDynamoDBRemoveReferenceCleanup(t *testing.T) {
+	digest := godigest.FromString("remove-reference-cleanup")
+
+	Convey("a record with a recorded payload is left without a delete", t, func() {
+		driver, transport := newScriptedDynamoDriver(
+			scriptedDynamoResponse{http.StatusOK, `{"Attributes":{"Digest":{"S":"d"},"GlobalBlob":{"BOOL":true}}}`},
+		)
+
+		unowned, err := driver.RemoveReference(digest, "repo")
+		So(err, ShouldBeNil)
+		So(unowned, ShouldBeTrue)
+		So(transport.targets, ShouldResemble, []string{"UpdateItem"})
+	})
+
+	Convey("an emptied record is deleted", t, func() {
+		driver, transport := newScriptedDynamoDriver(
+			scriptedDynamoResponse{http.StatusOK, `{"Attributes":{"Digest":{"S":"d"}}}`},
+			scriptedDynamoResponse{http.StatusOK, `{}`},
+		)
+
+		unowned, err := driver.RemoveReference(digest, "repo")
+		So(err, ShouldBeNil)
+		So(unowned, ShouldBeTrue)
+		So(transport.targets, ShouldResemble, []string{"UpdateItem", "DeleteItem"})
+	})
+}
