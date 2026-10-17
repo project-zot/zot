@@ -192,32 +192,82 @@ func TestLocalGlobalBlobstore(t *testing.T) {
 		})
 	})
 
-	Convey("A first push that fails after the blobstore copy is made can be finished", t, func() {
-		dir := t.TempDir()
-		// the first Move is the one renaming the upload onto the repo path
-		imgStore, cacheDriver := newLocalDedupeStoreAt(dir, &failingMoveDriver{Driver: local.New(true), failures: 1})
-		ctx := context.Background()
+	/* The first copy of a digest is moved from the upload into the global blobstore, then recorded
+	and linked into the repo. A failure after the move leaves the payload in place and the upload
+	session consumed: retrying that session fails, and the client's fresh upload must recover,
+	linking to the recorded origin or moving onto the payload left there. */
+	for _, failure := range []struct {
+		name    string
+		wantErr error
+		store   func(dir string) (storageTypes.ImageStore, storageTypes.Cache)
+	}{
+		{"linking the repo copy", errDriverFailed, func(dir string) (storageTypes.ImageStore, storageTypes.Cache) {
+			// the first Link is the one making the repo copy
+			return newLocalDedupeStoreAt(dir, &failingLinkDriver{Driver: local.New(true), failures: 1})
+		}},
+		{"recording the origin", errPutBlobFailed, func(dir string) (storageTypes.ImageStore, storageTypes.Cache) {
+			cacheDriver, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
+				RootDir: dir, Name: "cache", UseRelPaths: true,
+			}, zlog.NewTestLogger())
+			So(err, ShouldBeNil)
 
-		So(imgStore.InitRepo(ctx, "repo-a"), ShouldBeNil)
+			// an empty store opens without recording anything, so the push meets the failure
+			return imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+				nil, local.New(true), &failingPutBlobCache{Cache: cacheDriver, failures: 1}, nil, nil), cacheDriver
+		}},
+	} {
+		Convey("A first push that fails "+failure.name+" after the blobstore copy is made can be pushed again", t,
+			func() {
+				dir := t.TempDir()
+				imgStore, cacheDriver := failure.store(dir)
+				ctx := context.Background()
 
-		uuid, err := imgStore.NewBlobUpload(ctx, "repo-a", godigest.Canonical)
-		So(err, ShouldBeNil)
+				So(imgStore.InitRepo(ctx, "repo-a"), ShouldBeNil)
 
-		_, err = imgStore.PutBlobChunkStreamed(ctx, "repo-a", uuid, bytes.NewReader(content))
-		So(err, ShouldBeNil)
+				globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+				repoBlobPath := imgStore.BlobPath("repo-a", digest)
 
-		So(imgStore.FinishBlobUpload("repo-a", uuid, bytes.NewReader(nil), digest), ShouldNotBeNil)
+				uuid, err := imgStore.NewBlobUpload(ctx, "repo-a", godigest.Canonical)
+				So(err, ShouldBeNil)
 
-		// the upload is still there, and the retry links the repo copy to the recorded origin
-		So(imgStore.FinishBlobUpload("repo-a", uuid, bytes.NewReader(nil), digest), ShouldBeNil)
+				_, err = imgStore.PutBlobChunkStreamed(ctx, "repo-a", uuid, bytes.NewReader(content))
+				So(err, ShouldBeNil)
 
-		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
-		So(sameFile(globalBlobPath, imgStore.BlobPath("repo-a", digest)), ShouldBeTrue)
+				err = imgStore.FinishBlobUpload("repo-a", uuid, bytes.NewReader(nil), digest)
+				So(errors.Is(err, failure.wantErr), ShouldBeTrue)
 
-		record, err := cacheDriver.GetBlob(digest)
-		So(err, ShouldBeNil)
-		So(recordPath(dir, record), ShouldEqual, globalBlobPath)
-	})
+				// the payload was made, the repo copy was not
+				data, err := os.ReadFile(globalBlobPath)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+
+				_, err = os.Stat(repoBlobPath)
+				So(os.IsNotExist(err), ShouldBeTrue)
+
+				// the move consumed the upload, so its session cannot be finished again
+				err = imgStore.FinishBlobUpload("repo-a", uuid, bytes.NewReader(nil), digest)
+				So(errors.Is(err, zerr.ErrUploadNotFound), ShouldBeTrue)
+
+				// a new upload of the same content completes the push
+				uuid, err = imgStore.NewBlobUpload(ctx, "repo-a", godigest.Canonical)
+				So(err, ShouldBeNil)
+
+				_, err = imgStore.PutBlobChunkStreamed(ctx, "repo-a", uuid, bytes.NewReader(content))
+				So(err, ShouldBeNil)
+
+				So(imgStore.FinishBlobUpload("repo-a", uuid, bytes.NewReader(nil), digest), ShouldBeNil)
+
+				So(sameFile(globalBlobPath, repoBlobPath), ShouldBeTrue)
+
+				data, err = imgStore.GetBlobContent("repo-a", digest)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+
+				record, err := cacheDriver.GetBlob(digest)
+				So(err, ShouldBeNil)
+				So(recordPath(dir, record), ShouldEqual, globalBlobPath)
+			})
+	}
 
 	Convey("A local store with dedupe off stores each copy in its repo, never in the global blobstore", t, func() {
 		dir := t.TempDir()
@@ -388,4 +438,23 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 		_, err = os.Stat(globalManifestPath)
 		So(os.IsNotExist(err), ShouldBeTrue)
 	})
+}
+
+var errPutBlobFailed = errors.New("put blob failed") //nolint: gochecknoglobals
+
+// failingPutBlobCache fails the first failures calls to PutBlob, then delegates.
+type failingPutBlobCache struct {
+	storageTypes.Cache
+
+	failures int
+}
+
+func (c *failingPutBlobCache) PutBlob(digest godigest.Digest, path string) error {
+	if c.failures > 0 {
+		c.failures--
+
+		return errPutBlobFailed
+	}
+
+	return c.Cache.PutBlob(digest, path)
 }
