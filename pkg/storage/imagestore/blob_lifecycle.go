@@ -116,10 +116,11 @@ type blobLifecycle interface { //nolint:interfacebloat
 	PromoteCandidate(srcPath, dstPath string, size int64) error
 
 	// RemoveMigratedRepoBlob runs once per pre-existing repo copy during the one-time
-	// upgrade to the global blobstore, after PromoteCandidate has made the canonical copy:
-	// every repo copy that holds the content itself must go, so the content exists once.
-	// Local: a copy on its own inode, written while dedupe was off, is replaced by a hardlink of
-	// the canonical copy. Remote: deletes repoBlobPath; one already gone is not an error.
+	// upgrade to the global blobstore, after PromoteCandidate has made the canonical copy and
+	// the repo copy is recorded as an owner: every repo copy that holds the content itself
+	// must give it up, so the content exists once. Local: a copy on its own inode, written while
+	// dedupe was off, is replaced by a hardlink of the canonical copy. Remote: a copy with
+	// content is replaced by a placeholder; one already a placeholder, or gone, is left as it is.
 	RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath string) error
 
 	// ShouldDeleteGlobalBlob reports whether the global blobstore copy of digest at
@@ -543,8 +544,33 @@ func (r *remoteSharedBlobLifecycle) PromoteCandidate(srcPath, dstPath string, si
 	crash leaves. */
 	stagingPath := path.Join(uploadDirOf(srcPath), stagingID.String())
 
-	if err := r.copyBlob(srcPath, stagingPath); err != nil {
+	digest := digestOfBlobPath(dstPath)
+
+	copied, copiedDigest, err := r.copyBlob(srcPath, stagingPath, digest)
+	if err != nil {
 		return err
+	}
+
+	/* Published only once it matches. Upgrade passes of instances starting together each choose
+	their candidates before any replaces a repo copy with a placeholder, so srcPath may have been
+	emptied since by another pass, which published the payload first: moving its copy over dstPath
+	would then replace that payload with nothing, and every copy left would be empty. A copy whose
+	bytes do not match its digest must not become the content every copy reads either. A digest
+	with no content to find has nothing to verify, nor one whose path names no valid digest. */
+	if !lacksContent(digest, size) && (copied != size || (digest != "" && copiedDigest != digest)) {
+		if derr := r.storeDriver.Delete(stagingPath); derr != nil && !errclass.IsStorageObjectMissing(derr) {
+			r.log.Error().Err(derr).Str("path", stagingPath).Msg("failed to remove a staged blob copy")
+		}
+
+		// the source was emptied by another pass, which published the payload first
+		if kept, err := holdsWholeCopy(r.storeDriver, dstPath, size); err != nil || kept {
+			return err
+		}
+
+		r.log.Error().Str("src", srcPath).Str("dst", dstPath).Int64("size", copied).Int64("expectedSize", size).
+			Str("component", "dedupe").Msg("blob to promote does not match its digest")
+
+		return zerr.ErrBadBlob
 	}
 
 	if err := r.storeDriver.Move(stagingPath, dstPath); err != nil {
@@ -558,12 +584,14 @@ func (r *remoteSharedBlobLifecycle) PromoteCandidate(srcPath, dstPath string, si
 	return nil
 }
 
-// copyBlob streams srcPath into a new object at dstPath.
-func (r *remoteSharedBlobLifecycle) copyBlob(srcPath, dstPath string) error {
+// copyBlob streams srcPath into a new object at dstPath, and returns the number of bytes copied
+// and, for a valid digest, their digest under its algorithm.
+func (r *remoteSharedBlobLifecycle) copyBlob(srcPath, dstPath string, digest godigest.Digest,
+) (int64, godigest.Digest, error) {
 	// a copy, not a Move: the repo copy at srcPath is still served until it is replaced
 	blobReader, err := r.storeDriver.Reader(srcPath, 0)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 
 	blobWriter, err := r.storeDriver.Writer(dstPath, false)
@@ -572,19 +600,30 @@ func (r *remoteSharedBlobLifecycle) copyBlob(srcPath, dstPath string) error {
 			r.log.Error().Err(closeErr).Msg("failed to close blob reader")
 		}
 
-		return err
+		return 0, "", err
 	}
 
-	if _, err := io.Copy(blobWriter, blobReader); err != nil {
+	var (
+		dst      io.Writer = blobWriter
+		digester godigest.Digester
+	)
+
+	if digest != "" {
+		digester = digest.Algorithm().Digester()
+		dst = io.MultiWriter(blobWriter, digester.Hash())
+	}
+
+	copied, err := io.Copy(dst, blobReader)
+	if err != nil {
 		r.abortWrite(blobWriter, blobReader)
 
-		return err
+		return 0, "", err
 	}
 
 	if err := blobWriter.Commit(context.Background()); err != nil {
 		r.abortWrite(blobWriter, blobReader)
 
-		return err
+		return 0, "", err
 	}
 
 	if err := blobReader.Close(); err != nil {
@@ -592,10 +631,26 @@ func (r *remoteSharedBlobLifecycle) copyBlob(srcPath, dstPath string) error {
 			r.log.Error().Err(closeErr).Msg("failed to close blob writer")
 		}
 
-		return err
+		return 0, "", err
 	}
 
-	return blobWriter.Close()
+	var copiedDigest godigest.Digest
+	if digester != nil {
+		copiedDigest = digester.Digest()
+	}
+
+	return copied, copiedDigest, blobWriter.Close()
+}
+
+// digestOfBlobPath returns the digest a blob path <...>/blobs/<algorithm>/<encoded> names, or ""
+// when it names no valid digest of an available algorithm.
+func digestOfBlobPath(blobPath string) godigest.Digest {
+	digest := godigest.NewDigestFromEncoded(godigest.Algorithm(path.Base(path.Dir(blobPath))), path.Base(blobPath))
+	if digest.Validate() != nil || !digest.Algorithm().Available() {
+		return ""
+	}
+
+	return digest
 }
 
 // abortWrite cleans up after copyBlob's copy or commit failed. Every step is best
@@ -614,19 +669,29 @@ func (r *remoteSharedBlobLifecycle) abortWrite(blobWriter driver.FileWriter, blo
 	}
 }
 
-func (r *remoteSharedBlobLifecycle) RemoveMigratedRepoBlob(_, repoBlobPath string) error {
-	// A migration re-run after a crash revisits repo objects it already removed, which a
-	// driver may report as a plain PathNotFoundError: either way the object is gone.
-	err := r.storeDriver.Delete(repoBlobPath)
-	if err == nil || errclass.IsStorageObjectMissing(err) {
+func (r *remoteSharedBlobLifecycle) RemoveMigratedRepoBlob(globalBlobPath, repoBlobPath string) error {
+	binfo, err := r.storeDriver.Stat(repoBlobPath)
+	if err != nil {
+		// A migration re-run after a crash, or a repo deleted meanwhile, may find the copy gone,
+		// which a driver may report as a plain PathNotFoundError: there is nothing to give up.
+		if errclass.IsStorageObjectMissing(err) {
+			return nil
+		}
+
+		if _, ok := errors.AsType[driver.PathNotFoundError](err); ok {
+			return nil
+		}
+
+		return err
+	}
+
+	// already a placeholder, as later copies of an earlier release, or a re-run, left it
+	if binfo.Size() == 0 {
 		return nil
 	}
 
-	if _, ok := errors.AsType[driver.PathNotFoundError](err); ok {
-		return nil
-	}
-
-	return err
+	// a remote Link writes an empty object: the copy becomes a placeholder of the payload
+	return linkDistinct(r.storeDriver, globalBlobPath, repoBlobPath)
 }
 
 // ShouldDeleteGlobalBlob never says yes remotely: other instances may be linking the payload,

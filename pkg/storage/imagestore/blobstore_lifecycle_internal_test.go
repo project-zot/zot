@@ -190,7 +190,8 @@ func TestRemoteBlobLifecycleGetsTheReferenceIndex(t *testing.T) {
 		cacheMock := mocks.CacheMock{}
 
 		refsOf := func(cacheDriver storageTypes.Cache) storageTypes.BlobRefIndex {
-			imgStore, ok := NewImageStore("/root", "/root", true, false, zlog.NewTestLogger(),
+			// dedupe off: the wiring is the same, and the stub driver has no store to upgrade
+			imgStore, ok := NewImageStore("/root", "/root", false, false, zlog.NewTestLogger(),
 				monitoring.NewNopMetricServer(), nil, remoteDriver, cacheDriver, nil, nil).(*ImageStore)
 			So(ok, ShouldBeTrue)
 
@@ -353,17 +354,27 @@ func TestLocalBlobLifecycleRemoveMigratedRepoBlob(t *testing.T) {
 
 // A migration that crashed before writing its marker is re-run from the start and revisits
 // repo objects it already removed; S3's Delete reports those as PathNotFound.
-func TestRemoteBlobLifecycleRemoveMigratedRepoBlobToleratesMissing(t *testing.T) {
-	Convey("Remote RemoveMigratedRepoBlob treats an already-deleted repo object as done", t, func() {
-		var deleteErr error
+func TestRemoteBlobLifecycleRemoveMigratedRepoBlob(t *testing.T) {
+	Convey("Remote RemoveMigratedRepoBlob replaces a copy with content by a placeholder", t, func() {
+		var (
+			statErr error
+			size    int64
+			linked  []string
+		)
 
-		deleted := []string{}
 		driverStub := &lifecycleStubDriver{
 			nameFn: func() string { return constants.S3StorageDriverName },
-			deleteFn: func(path string) error {
-				deleted = append(deleted, path)
+			statFn: func(path string) (driver.FileInfo, error) {
+				if statErr != nil {
+					return nil, statErr
+				}
 
-				return deleteErr
+				return driver.FileInfoInternal{FileInfoFields: driver.FileInfoFields{Path: path, Size: size}}, nil
+			},
+			linkFn: func(src, dest string) error {
+				linked = append(linked, src+"->"+dest)
+
+				return nil
 			},
 		}
 
@@ -371,17 +382,29 @@ func TestRemoteBlobLifecycleRemoveMigratedRepoBlobToleratesMissing(t *testing.T)
 			storeDriver: driverStub, rootDir: "/root", metrics: monitoring.NewNopMetricServer(), log: zlog.NewTestLogger(),
 		})
 
+		size = 10
 		So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
-		So(deleted, ShouldResemble, []string{"repo/blob"})
+		So(linked, ShouldResemble, []string{"global/blob->repo/blob"})
 
-		deleteErr = driver.PathNotFoundError{Path: "repo/blob"}
-		So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
+		Convey("a placeholder, or a copy already gone, is left as it is", func() {
+			linked = nil
 
-		deleteErr = errclass.MarkMissing(driver.PathNotFoundError{Path: "repo/blob"})
-		So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
+			size = 0
+			So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
 
-		deleteErr = errInjectedReferenceCheck
-		So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldEqual, errInjectedReferenceCheck)
+			statErr = driver.PathNotFoundError{Path: "repo/blob"}
+			So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
+
+			statErr = errclass.MarkMissing(driver.PathNotFoundError{Path: "repo/blob"})
+			So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldBeNil)
+
+			So(linked, ShouldBeEmpty)
+		})
+
+		Convey("other errors are returned", func() {
+			statErr = errInjectedReferenceCheck
+			So(lifecycle.RemoveMigratedRepoBlob("global/blob", "repo/blob"), ShouldEqual, errInjectedReferenceCheck)
+		})
 	})
 }
 
@@ -435,7 +458,7 @@ func TestRemoteBlobLifecyclePromoteStreamsContent(t *testing.T) {
 			storeDriver: driverStub, rootDir: "/root", metrics: monitoring.NewNopMetricServer(), log: zlog.NewTestLogger(),
 		})
 
-		So(lifecycle.PromoteCandidate("src/blob", "dst/blob", 7), ShouldBeNil)
+		So(lifecycle.PromoteCandidate("src/blob", "dst/blob", int64(len(content))), ShouldBeNil)
 		So(readerCalls, ShouldEqual, 1)
 		So(writerCalls, ShouldEqual, 1)
 		So(commitCalls, ShouldEqual, 1)
@@ -597,6 +620,127 @@ func TestBlobLifecyclePromoteKeepsOrReplacesWhole(t *testing.T) {
 
 			So(errors.Is(lifecycle.PromoteCandidate(src, dst, int64(len(content))), errInjectedPromote), ShouldBeTrue)
 			So(writes, ShouldBeEmpty)
+		})
+	})
+}
+
+// Upgrade passes of two instances can choose the same repo copy, and the first to finish
+// replaces it with a placeholder: the second must then never publish it over the payload.
+func TestRemoteBlobLifecyclePromoteVerifiesBeforePublishing(t *testing.T) {
+	Convey("Remote PromoteCandidate publishes only a verified copy, never over a published payload", t, func() {
+		content := []byte("remote-lifecycle-verify")
+		digest := godigest.FromBytes(content)
+		size := int64(len(content))
+
+		src := path.Join("/root", "repo", "blobs", digest.Algorithm().String(), digest.Encoded())
+		dst := path.Join("/root", constants.GlobalBlobsRepo, "blobs", digest.Algorithm().String(), digest.Encoded())
+		uploadDir := path.Join("/root", "repo", constants.BlobUploadDir)
+
+		var (
+			source       []byte
+			dstSize      int64 = -1
+			written      []string
+			moved        [][2]string
+			deleted      []string
+			statDstCalls int
+		)
+
+		driverStub := &lifecycleStubDriver{
+			nameFn: func() string { return constants.S3StorageDriverName },
+			statFn: func(statPath string) (driver.FileInfo, error) {
+				statDstCalls++
+
+				if dstSize < 0 {
+					return nil, driver.PathNotFoundError{Path: statPath}
+				}
+
+				return driver.FileInfoInternal{FileInfoFields: driver.FileInfoFields{Path: statPath, Size: dstSize}}, nil
+			},
+			readerFn: func(_ string, _ int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(source)), nil
+			},
+			writerFn: func(writePath string, _ bool) (driver.FileWriter, error) {
+				written = append(written, writePath)
+
+				return &lifecycleWriterStub{}, nil
+			},
+			moveFn: func(from, to string) error {
+				moved = append(moved, [2]string{from, to})
+
+				return nil
+			},
+			deleteFn: func(deletePath string) error {
+				deleted = append(deleted, deletePath)
+
+				return nil
+			},
+		}
+
+		lifecycle := newBlobLifecycle(blobLifecycleDeps{
+			storeDriver: driverStub, rootDir: "/root", metrics: monitoring.NewNopMetricServer(), log: zlog.NewTestLogger(),
+		})
+
+		staged := func() string {
+			So(written, ShouldHaveLength, 1)
+			So(path.Dir(written[0]), ShouldEqual, uploadDir)
+
+			return written[0]
+		}
+
+		Convey("a matching copy is staged, then moved onto the payload", func() {
+			source = content
+
+			So(lifecycle.PromoteCandidate(src, dst, size), ShouldBeNil)
+			So(moved, ShouldResemble, [][2]string{{staged(), dst}})
+			So(deleted, ShouldBeEmpty)
+		})
+
+		Convey("a payload already published is kept, without reading the source", func() {
+			dstSize = size
+
+			So(lifecycle.PromoteCandidate(src, dst, size), ShouldBeNil)
+			So(written, ShouldBeEmpty)
+			So(moved, ShouldBeEmpty)
+		})
+
+		Convey("a source emptied since it was chosen is dropped, and the published payload kept", func() {
+			source = []byte{}
+
+			// published by the other pass after this one first looked
+			driverStub.writerFn = func(writePath string, _ bool) (driver.FileWriter, error) {
+				written = append(written, writePath)
+				dstSize = size
+
+				return &lifecycleWriterStub{}, nil
+			}
+
+			So(lifecycle.PromoteCandidate(src, dst, size), ShouldBeNil)
+			So(moved, ShouldBeEmpty)
+			So(deleted, ShouldResemble, []string{staged()})
+			So(statDstCalls, ShouldEqual, 2)
+		})
+
+		Convey("a copy that does not match, with no payload published, fails", func() {
+			Convey("for its size", func() {
+				source = []byte{}
+			})
+
+			Convey("for its digest", func() {
+				source = bytes.Repeat([]byte("x"), len(content))
+			})
+
+			So(errors.Is(lifecycle.PromoteCandidate(src, dst, size), zerr.ErrBadBlob), ShouldBeTrue)
+			So(moved, ShouldBeEmpty)
+			So(deleted, ShouldResemble, []string{staged()})
+		})
+
+		Convey("a payload whose size cannot be checked fails before anything is copied", func() {
+			driverStub.statFn = func(_ string) (driver.FileInfo, error) {
+				return nil, errInjectedPromote
+			}
+
+			So(errors.Is(lifecycle.PromoteCandidate(src, dst, size), errInjectedPromote), ShouldBeTrue)
+			So(written, ShouldBeEmpty)
 		})
 	})
 }
