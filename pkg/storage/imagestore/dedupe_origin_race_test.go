@@ -94,13 +94,19 @@ func TestDedupeRegistrationNeverCreatesOrigin(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(size, ShouldEqual, len(content))
 
-		pushed := imgStore.BlobPath("repo-push", digest)
+		// the upload's content goes to the global blobstore, which is the origin, and the pushed
+		// copy reads it from there
+		payload := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 
 		record, err := cacheDriver.GetBlob(digest)
 		So(err, ShouldBeNil)
-		So(record, ShouldEqual, pushed)
+		So(record, ShouldEqual, payload)
 
-		data, err := os.ReadFile(pushed)
+		data, err := os.ReadFile(payload)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		data, err = imgStore.GetBlobContent("repo-push", digest)
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, content)
 	})
