@@ -1835,7 +1835,12 @@ func TestCheckBlobTransientSkipsCacheFallback(t *testing.T) {
 		putContentCalls := 0
 
 		storeMock := &mocks.StorageDriverMock{
-			StatFn: func(_ context.Context, _ string) (driver.FileInfo, error) {
+			StatFn: func(_ context.Context, statPath string) (driver.FileInfo, error) {
+				// an upgraded store, so that it opens without upgrading
+				if path.Base(statPath) == storageConstants.BlobstoreMigratedMarker {
+					return &mocks.FileInfoMock{}, nil
+				}
+
 				return nil, errclass.MarkTransient(errStatBlip)
 			},
 			PutContentFn: func(_ context.Context, _ string, _ []byte) error {
