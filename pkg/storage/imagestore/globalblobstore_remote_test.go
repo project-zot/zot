@@ -11,6 +11,7 @@ import (
 	"time"
 
 	godigest "github.com/opencontainers/go-digest"
+	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	. "github.com/smartystreets/goconvey/convey"
 
 	zerr "zotregistry.dev/zot/v2/errors"
@@ -22,6 +23,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage/imagestore"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
+	image "zotregistry.dev/zot/v2/pkg/test/image-utils"
 )
 
 // newRemoteDedupeStoreAt returns a store over dir that takes the remote lifecycle, with dedupe on
@@ -290,6 +292,67 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		refs, err := boltCache.GetReferences(digest)
 		So(err, ShouldBeNil)
 		So(refs, ShouldResemble, []string{imgStore.BlobPath("repo-a", digest)})
+	})
+}
+
+// A manifest delete whose repo copy survives must keep that copy's ownership of the payload: a
+// re-push finds the placeholder intact and writes nothing, so it would not record it again, and
+// the sweep would then delete the payload the placeholder stands for.
+func TestRemoteManifestDeleteFailureKeepsOwnership(t *testing.T) {
+	Convey("A migrated manifest whose delete fails keeps its payload through a re-push and a sweep", t, func() {
+		dir := t.TempDir()
+		ctx := context.Background()
+
+		oldStore := imagestore.NewImageStore(dir, dir, false, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, nil, nil, nil)
+
+		img := image.CreateRandomImage()
+		So(image.WriteImageToFileSystem(img, "repo", "tag", storage.StoreController{DefaultStore: oldStore}),
+			ShouldBeNil)
+
+		// the upgrade moves the manifest into the global blobstore and leaves the repo a placeholder
+		storeDriver := &faultyDriver{Driver: &remoteNamedDriver{Driver: local.New(true)}}
+		cacheDriver := newBoltCacheAbs(dir)
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, storeDriver, cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		manifestDigest := img.Digest()
+		repoManifestPath := imgStore.BlobPath("repo", manifestDigest)
+		globalManifestPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, manifestDigest)
+
+		info, err := os.Stat(repoManifestPath)
+		So(err, ShouldBeNil)
+		So(info.Size(), ShouldEqual, 0)
+
+		body, err := os.ReadFile(globalManifestPath)
+		So(err, ShouldBeNil)
+
+		storeDriver.fail = func(op, p string) bool { return op == "Delete" && p == repoManifestPath }
+
+		// by digest, so that no index entry keeps the manifest blob
+		err = imgStore.DeleteImageManifest(ctx, "repo", manifestDigest.String(), false)
+		So(errors.Is(err, zerr.ErrManifestBlobCleanup), ShouldBeTrue)
+
+		storeDriver.fail = nil
+
+		// the placeholder survived, and still owns the payload
+		refs, err := cacheDriver.GetReferences(manifestDigest)
+		So(err, ShouldBeNil)
+		So(refs, ShouldContain, repoManifestPath)
+
+		_, _, err = imgStore.PutImageManifest(ctx, "repo", "tag", ispec.MediaTypeImageManifest, body, nil)
+		So(err, ShouldBeNil)
+
+		So(sweep(imgStore, 0), ShouldBeNil)
+
+		data, err := os.ReadFile(globalManifestPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, body)
+
+		got, _, _, err := imgStore.GetImageManifest("repo", "tag")
+		So(err, ShouldBeNil)
+		So(got, ShouldResemble, body)
 	})
 }
 
