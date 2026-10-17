@@ -4595,6 +4595,10 @@ func (is *ImageStore) restoreDedupedBlobs(ctx context.Context, digest godigest.D
 		return errclass.Wrap(zerr.ErrDedupeRebuild, err)
 	}
 
+	if err := is.recordRestoredPayload(digest, originalBlob, duplicateBlobs); err != nil {
+		return err
+	}
+
 	for _, blobPath := range duplicateBlobs {
 		if zcommon.IsContextDone(ctx) {
 			return ctx.Err()
@@ -4618,55 +4622,119 @@ func (is *ImageStore) restoreDedupedBlobs(ctx context.Context, digest godigest.D
 			return err
 		}
 
-		// if we find a placeholder, then copy original blob content to it
+		// A placeholder gets the original's content. The read is done before the lock is taken: it
+		// can be large, and must not stall pushes.
+		// Note: this buffers the whole blob in memory, which can spike memory usage for large
+		// layers when many restore tasks run concurrently. Consider streaming the copy instead in
+		// a follow-up; that refactor is heavier and riskier than this fix.
+		var buf []byte
+
 		if is.lifecycle.IsPlaceholder(digest, binfo) {
-			// Read the original blob content without holding the write lock - this can be a
-			// large read and must not stall concurrent push operations.
-			// Note: this buffers the whole blob in memory, which can spike memory usage for
-			// large layers when many restore tasks run concurrently. Consider streaming the
-			// copy instead in a follow-up; that refactor is heavier and riskier than this fix.
-			buf, err := is.storeDriver.ReadFile(originalBlob)
-			if err != nil {
+			if buf, err = is.storeDriver.ReadFile(originalBlob); err != nil {
 				is.log.Error().Err(err).Str("path", originalBlob).Str("component", "dedupe").
 					Msg("failed to get original blob content")
 
 				return err
 			}
+		}
 
-			// Hold the write lock only for the actual blob write so that concurrent
-			// CheckBlob (read lock) and FinishBlobUpload (write lock) are not starved
-			// by the preceding slow reads.
-			err = func() error {
-				var lockLatency time.Time
-
-				is.Lock(&lockLatency)
-				defer is.Unlock(&lockLatency)
-
-				// Re-check size inside the lock: another goroutine may have already
-				// restored or uploaded this blob between our Stat and Lock above.
-				recheck, serr := is.storeDriver.Stat(blobPath)
-				if serr == nil {
-					if !is.lifecycle.IsPlaceholder(digest, recheck) {
-						return nil
-					}
-				} else {
-					if !errclass.IsStorageObjectMissing(serr) {
-						return serr
-					}
-				}
-
-				_, err := is.storeDriver.WriteFile(blobPath, buf)
-
-				return err
-			}()
-			if err != nil {
-				return err
-			}
+		if err := is.restoreRepoCopy(digest, originalBlob, blobPath, buf); err != nil {
+			return err
 		}
 	}
 
 	is.log.Info().Str("digest", digest.String()).
 		Str("component", "dedupe").Msg("restoring deduped blobs for digest finished successfully")
+
+	return nil
+}
+
+/*
+recordRestoredPayload records, when originalBlob is the global blobstore payload, each placeholder
+of duplicateBlobs as its owner, then the payload as present, before the restore drops those owners
+one by one. The index can lack them, as after the cache was lost: the last owner dropped would then
+find no record of the payload, leave no reclaim marker, and the payload, unused, would stay for good.
+The owners go first, so that no sweep claims the payload while a placeholder still needs it.
+*/
+func (is *ImageStore) recordRestoredPayload(digest godigest.Digest, originalBlob string, duplicateBlobs []string,
+) error {
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+	if path.Clean(originalBlob) != path.Clean(globalBlobPath) {
+		return nil
+	}
+
+	for _, blobPath := range duplicateBlobs {
+		binfo, err := is.storeDriver.Stat(blobPath)
+		if err != nil {
+			// deleted since it was listed, as in the loop of restoreDedupedBlobs
+			if errclass.IsStorageObjectMissing(err) {
+				continue
+			}
+
+			return mapStorageErr(err)
+		}
+
+		if !is.lifecycle.IsPlaceholder(digest, binfo) {
+			continue
+		}
+
+		if err := is.lifecycle.PutBlobRef(digest, blobPath); err != nil {
+			is.log.Error().Err(err).Str("path", blobPath).Str("component", "dedupe").
+				Msg("failed to record a placeholder's ownership before restoring it")
+
+			return err
+		}
+	}
+
+	return is.lifecycle.PutBlobRef(digest, globalBlobPath)
+}
+
+/*
+restoreRepoCopy gives the repo copy at blobPath its own content, buf when the caller read it,
+then drops the repo's ownership of the global blobstore payload. The check, the write and the
+drop are done under one hold of the store lock: in between, a delete of this copy followed by a
+mount (CheckBlob) to the same path writes a placeholder and owns the payload again, and dropping
+that ownership would let the reclaim sweep delete the payload the placeholder needs. A copy found
+a placeholder that was not one when the caller looked, recreated by such a mount, has its content
+read here, under the lock. A failure to drop the ownership only leaves the payload around longer.
+*/
+func (is *ImageStore) restoreRepoCopy(digest godigest.Digest, originalBlob, blobPath string, buf []byte) error {
+	var lockLatency time.Time
+
+	is.Lock(&lockLatency)
+	defer is.Unlock(&lockLatency)
+
+	binfo, err := is.storeDriver.Stat(blobPath)
+	if err != nil {
+		// deleted since it was listed: its delete dropped the ownership
+		if errclass.IsStorageObjectMissing(err) {
+			return nil
+		}
+
+		return err
+	}
+
+	if is.lifecycle.IsPlaceholder(digest, binfo) {
+		if buf == nil {
+			if buf, err = is.storeDriver.ReadFile(originalBlob); err != nil {
+				is.log.Error().Err(err).Str("path", originalBlob).Str("component", "dedupe").
+					Msg("failed to get original blob content")
+
+				return err
+			}
+		}
+
+		if _, err := is.storeDriver.WriteFile(blobPath, buf); err != nil {
+			return err
+		}
+	}
+
+	// The copy holds its own content now, so the repo no longer owns the global blobstore payload;
+	// once no repo does, the reclaim sweep deletes it. This also covers a copy an earlier pass restored.
+	if err := is.lifecycle.DeleteBlobRef(digest, blobPath); err != nil {
+		is.log.Error().Err(err).Str("path", blobPath).Str("component", "dedupe").
+			Msg("failed to drop ownership of the global blobstore copy after restoring")
+	}
 
 	return nil
 }
