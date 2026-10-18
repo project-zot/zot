@@ -7,7 +7,6 @@ import (
 	"context"
 	"slices"
 	"testing"
-	"time"
 
 	godigest "github.com/opencontainers/go-digest"
 	. "github.com/smartystreets/goconvey/convey"
@@ -193,7 +192,7 @@ func TestCheckBlobOperationTime(t *testing.T) {
 }
 
 func TestGetNextRepositoryOperationTime(t *testing.T) {
-	Convey("GetNextRepository records the lock wait and the scan as the lock hold", t, func() {
+	Convey("GetNextRepository records its scan, without waiting for the blobstore lock", t, func() {
 		log := zlog.NewTestLogger()
 		metrics := monitoring.NewMetricsServer(true, log)
 		defer metrics.Stop()
@@ -202,17 +201,15 @@ func TestGetNextRepositoryOperationTime(t *testing.T) {
 		So(imgStore.InitRepo(context.Background(), "repo"), ShouldBeNil)
 
 		held := make(chan struct{})
+		release := make(chan struct{})
 		released := make(chan struct{})
-
-		var releasedAt time.Time
 
 		go func() {
 			defer close(released)
 
 			_ = imgStore.WithBlobstoreLock(func() error {
 				close(held)
-				time.Sleep(30 * time.Millisecond)
-				releasedAt = time.Now()
+				<-release
 
 				return nil
 			})
@@ -220,23 +217,23 @@ func TestGetNextRepositoryOperationTime(t *testing.T) {
 
 		<-held
 
+		// the blobstore lock stays held until the scan has returned
 		repo, err := imgStore.GetNextRepository(map[string]struct{}{"done": {}})
-		finished := time.Now()
 
+		close(release)
 		<-released
 
 		So(err, ShouldBeNil)
 		So(repo, ShouldEqual, "repo")
-		So(finished.Before(releasedAt), ShouldBeFalse)
 
-		waitCount, waitSum := operationTime(metrics,
-			storageConstants.StorageOpGetNextRepository, storageConstants.StoragePartLockWait)
-		So(waitCount, ShouldEqual, 1)
-		So(waitSum, ShouldBeGreaterThan, 0)
+		scanCount, scanSum := operationTime(metrics,
+			storageConstants.StorageOpGetNextRepository, storageConstants.StoragePartScan)
+		So(scanCount, ShouldEqual, 1)
+		So(scanSum, ShouldBeGreaterThan, 0)
 
-		holdCount, holdSum := operationTime(metrics,
-			storageConstants.StorageOpGetNextRepository, storageConstants.StoragePartLockHold)
-		So(holdCount, ShouldEqual, 1)
-		So(holdSum, ShouldBeGreaterThan, 0)
+		for _, part := range []string{storageConstants.StoragePartLockWait, storageConstants.StoragePartLockHold} {
+			count, _ := operationTime(metrics, storageConstants.StorageOpGetNextRepository, part)
+			So(count, ShouldEqual, 0)
+		}
 	})
 }
