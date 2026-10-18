@@ -26,18 +26,31 @@ import (
 var errMoveFailed = errors.New("move failed") //nolint: gochecknoglobals
 
 // failingMoveDriver fails the first failures calls to Move, then delegates.
+// failingMoveDriver lets skip Moves through, then fails the next failures Moves. moved lists the
+// destination of every Move that went through.
 type failingMoveDriver struct {
 	storageTypes.Driver
 
+	skip     int
 	failures int
+	moved    []string
 }
 
 func (d *failingMoveDriver) Move(sourcePath, destPath string) error {
+	if d.skip > 0 {
+		d.skip--
+		d.moved = append(d.moved, destPath)
+
+		return d.Driver.Move(sourcePath, destPath)
+	}
+
 	if d.failures > 0 {
 		d.failures--
 
 		return errMoveFailed
 	}
+
+	d.moved = append(d.moved, destPath)
 
 	return d.Driver.Move(sourcePath, destPath)
 }

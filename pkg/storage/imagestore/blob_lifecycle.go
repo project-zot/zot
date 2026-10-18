@@ -33,8 +33,9 @@ import (
 // every copy holds the content. Remote storage keeps no empty directories, and dedupe leaves
 // a zero-byte placeholder at each copy except the one holding the content.
 //
-// Local storage relies on one more driver property: WriteFile rewrites a file in place, so a
-// copy repaired by rewriting it is repaired for every hardlink to it as well.
+// Shared content is never rewritten in place on local storage: readers in other repos hold no
+// lock that excludes the writer, and would see the file truncated or half-written. A repair
+// writes a new file and renames it over each copy instead (see RepairSharedContent).
 //
 // The lifecycle owns the placeholder model, so the image store never assumes it:
 //   - IsPlaceholder decides whether a read has to go through the cache to find the content,
@@ -95,17 +96,28 @@ type blobLifecycle interface { //nolint:interfacebloat
 	// placeholder does not hold the content, which is stored once.
 	DeletesCanDestroySharedContent() bool
 
-	// RepairSharedContent overwrites the content at originPath, which every deduped copy of the
-	// blob shares, with the verified upload at uploadPath, and consumes uploadPath. It is used
-	// when a blob is pushed and the shared content does not match the upload; the cache is not
-	// changed.
-	// Local: copies share one inode, so originPath is rewritten in place (Writer without append
-	// truncates the existing file), which repairs every hardlink to it, and uploadPath is then
-	// deleted. A rename would repair only the path it lands on. If the rewrite fails, originPath
-	// may be left partly written; it was already wrong, the upload is still in place, and the
-	// error reaches the client, so a retry repeats the repair.
+	// RepairSharedContent replaces the content at originPath, which every deduped copy of the
+	// blob shares, with the verified content at uploadPath, and consumes uploadPath. It is used
+	// when a push finds the shared content wrong; the cache is not changed. recorded are the
+	// copies the cache knows; scan lists every path a copy could be at, for copies it does not.
+	// The caller holds the blobstore's write lock, so no copy is linked or deleted meanwhile.
+	// Local: copies share one inode. Rewriting it in place would let a reader in another repo,
+	// which holds only that repo's lock, see it truncated or half-written, so the upload becomes
+	// a new inode instead: each copy still on the old one is relinked to it (a link under a temp
+	// name, renamed over the copy), then uploadPath is renamed over originPath, last. A failure
+	// part way relinks the copies it moved back to originPath, still the old inode, so nothing is
+	// left outside originPath's link count and a retry repairs every copy again. originPath must be
+	// the canonical copy, the global blobstore payload where there is one, so that only a complete
+	// repair makes it right. Every rename is atomic:
+	// a reader, an open stream included, sees the old content or the new, never part of either.
 	// Remote: placeholders resolve to originPath, so uploadPath is moved onto it.
-	RepairSharedContent(uploadPath, originPath string) error
+	RepairSharedContent(uploadPath, originPath string, recorded []string, scan func() ([]string, error)) error
+
+	// SharesContent reports whether the file at filePath is the content of other copies too, so
+	// that it must be repaired with RepairSharedContent rather than rewritten in place.
+	// Local: it has more than one hardlink, or the platform reports no count. Remote: never; an
+	// object is replaced whole by a write, and placeholders hold no content of their own.
+	SharesContent(filePath string) (bool, error)
 
 	// The methods below serve the global blobstore (GlobalBlobsRepo), which holds the one
 	// copy of each deduped blob.
@@ -114,9 +126,10 @@ type blobLifecycle interface { //nolint:interfacebloat
 	// srcPath, of size bytes, making it the canonical copy for that digest. A copy of that size
 	// already at dstPath is kept: an interrupted upgrade, or a concurrent restore (another
 	// instance's, remotely), left it, and readers may be on it. Otherwise dstPath is replaced
-	// whole. Local: a hardlink (cheap, same inode). Remote: a streamed copy of the bytes into a
-	// staging object, moved over dstPath once complete, never removed or left partial on the
-	// way (Azure's Writer deletes and rewrites its object in place).
+	// whole, never removed or left partial on the way. Local: a hardlink (cheap, same inode),
+	// made under a temp name and renamed over dstPath. Remote: a streamed copy of the bytes
+	// into a staging object, moved over dstPath once complete (Azure's Writer deletes and
+	// rewrites its object in place).
 	PromoteCandidate(srcPath, dstPath string, size int64) error
 
 	// RemoveMigratedRepoBlob runs once per pre-existing repo copy during the one-time
@@ -187,7 +200,8 @@ type blobLifecycleDeps struct {
 func newBlobLifecycle(deps blobLifecycleDeps) blobLifecycle {
 	if deps.storeDriver.Name() == storageConstants.LocalStorageDriverName {
 		return &localHardlinkBlobLifecycle{
-			storeDriver: deps.storeDriver, rootDir: deps.rootDir, metrics: deps.metrics, statFn: os.Stat,
+			storeDriver: deps.storeDriver, rootDir: deps.rootDir, metrics: deps.metrics, log: deps.log,
+			statFn: os.Stat,
 		}
 	}
 
@@ -241,6 +255,7 @@ type localHardlinkBlobLifecycle struct {
 	storeDriver storageTypes.Driver
 	rootDir     string
 	metrics     monitoring.MetricServer
+	log         zlog.Logger
 	// statFn reads the hardlink count; os.Stat, overridable in tests so the fallback for
 	// platforms that report no count can be driven.
 	statFn func(name string) (os.FileInfo, error)
@@ -274,44 +289,188 @@ func (l *localHardlinkBlobLifecycle) HandOffContent(digest godigest.Digest, from
 	return true, nil
 }
 
-func (l *localHardlinkBlobLifecycle) RepairSharedContent(uploadPath, originPath string) error {
-	if err := l.rewriteInPlace(uploadPath, originPath); err != nil {
-		return err
+func (l *localHardlinkBlobLifecycle) RepairSharedContent(uploadPath, originPath string, recorded []string,
+	scan func() ([]string, error),
+) error {
+	// the inode every copy of the wrong content shares, until each is relinked below
+	originInfo, err := l.statFn(originPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+
+		// no origin left to share: nothing but originPath itself to replace
+		return l.storeDriver.Move(uploadPath, originPath)
 	}
 
-	// the upload is closed by now: Windows cannot delete a file that is still open
-	return l.storeDriver.Delete(uploadPath)
+	relinked, err := l.relinkCopiesOf(originInfo, originPath, uploadPath, recorded)
+	if err != nil {
+		return l.rollBackRelinks(originPath, relinked, err)
+	}
+
+	/* Copies the cache does not know, such as one whose record failed to be written, still share
+	the old inode. Left there they keep the wrong content, and the new payload's hardlink count
+	leaves them out, so its delete could come while they still use the digest. The old inode's
+	count tells whether any remain: only then is every repo looked at. */
+	if remaining, known := l.otherLinks(originPath); !known || remaining > 0 {
+		paths, err := scan()
+		if err != nil {
+			return l.rollBackRelinks(originPath, relinked, err)
+		}
+
+		found, err := l.relinkCopiesOf(originInfo, originPath, uploadPath, paths)
+		relinked = append(relinked, found...)
+
+		if err != nil {
+			return l.rollBackRelinks(originPath, relinked, err)
+		}
+
+		if remaining, known := l.otherLinks(originPath); known && remaining > 0 {
+			// not at any repo's path for the digest: nothing serves it, so nothing reads it wrong
+			l.log.Warn().Str("origin", originPath).Uint64("links", remaining).Str("component", "dedupe").
+				Msg("links to the replaced content were left on it: none is a repo's copy of the digest")
+		}
+	}
+
+	// last: until now originPath still holds the wrong content, so a failure above is retried
+	if err := l.storeDriver.Move(uploadPath, originPath); err != nil {
+		return l.rollBackRelinks(originPath, relinked, err)
+	}
+
+	l.log.Info().Str("origin", originPath).Int("relinkedCopies", len(relinked)).Str("component", "dedupe").
+		Msg("replaced shared content")
+
+	return nil
 }
 
-// rewriteInPlace copies the file at srcPath over the file at dstPath without replacing it, so
-// that every hardlink to dstPath sees the new content.
-func (l *localHardlinkBlobLifecycle) rewriteInPlace(srcPath, dstPath string) error {
-	reader, err := l.storeDriver.Reader(srcPath, 0)
+/*
+rollBackRelinks undoes a repair that failed part way: each copy it relinked to the new content goes
+back to originPath, which still has the old inode, and cause is returned. A retry relinks only the
+copies on the old inode, so a copy left on the new one would be repaired but never linked to the
+final payload: outside its hardlink count, the payload could be deleted while that copy still uses
+the digest. A copy that cannot be rolled back keeps the right content, and the next dedupe walk
+links it to the payload.
+*/
+func (l *localHardlinkBlobLifecycle) rollBackRelinks(originPath string, relinked []string, cause error) error {
+	for _, copyPath := range relinked {
+		if err := l.relinkAtomically(originPath, copyPath); err != nil {
+			l.log.Error().Err(err).Str("copy", copyPath).Str("origin", originPath).Str("component", "dedupe").
+				Msg("failed to roll back a copy relinked by a failed repair; the next dedupe walk relinks it")
+		}
+	}
+
+	if len(relinked) > 0 {
+		l.log.Warn().Err(cause).Str("origin", originPath).Int("rolledBack", len(relinked)).
+			Str("component", "dedupe").Msg("shared content repair failed; relinked copies rolled back for the retry")
+	}
+
+	return cause
+}
+
+func (l *localHardlinkBlobLifecycle) SharesContent(filePath string) (bool, error) {
+	info, err := l.statFn(filePath)
+	if err != nil {
+		return false, err
+	}
+
+	nLink, ok := hardLinkCount(info)
+
+	// with no count, assume shared: the repair is right for a file of its own too, only slower
+	return !ok || nLink > 1, nil
+}
+
+// relinkCopiesOf relinks each of paths that is still a hardlink of originInfo, other than
+// originPath, to the new content at newPath, and returns the paths it relinked, those relinked
+// before a failure included. A path that no longer exists, or that holds other content, is left
+// alone.
+func (l *localHardlinkBlobLifecycle) relinkCopiesOf(originInfo os.FileInfo, originPath, newPath string,
+	paths []string,
+) ([]string, error) {
+	relinked := []string{}
+
+	for _, copyPath := range paths {
+		if path.Clean(copyPath) == path.Clean(originPath) {
+			continue
+		}
+
+		info, err := l.statFn(copyPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+
+			return relinked, err
+		}
+
+		if !os.SameFile(info, originInfo) {
+			continue
+		}
+
+		if err := l.relinkAtomically(newPath, copyPath); err != nil {
+			l.log.Error().Err(err).Str("copy", copyPath).Str("component", "dedupe").
+				Msg("failed to relink a copy to the replaced content")
+
+			return relinked, err
+		}
+
+		relinked = append(relinked, copyPath)
+	}
+
+	return relinked, nil
+}
+
+// otherLinks reports how many hardlinks besides path itself its inode has, and whether the
+// platform reports a count at all.
+func (l *localHardlinkBlobLifecycle) otherLinks(filePath string) (uint64, bool) {
+	info, err := l.statFn(filePath)
+	if err != nil {
+		return 0, false
+	}
+
+	nLink, ok := hardLinkCount(info)
+	if !ok || nLink == 0 {
+		return 0, false
+	}
+
+	return nLink - 1, true
+}
+
+/*
+relinkAtomically makes dstPath a hardlink of srcPath without a moment where dstPath is missing or
+partly written: the link is made under a temp name in dstPath's repo upload dir, on the same
+filesystem, then renamed over dstPath. dstPath is <repo>/blobs/<algorithm>/<encoded>.
+*/
+func (l *localHardlinkBlobLifecycle) relinkAtomically(srcPath, dstPath string) error {
+	return l.relinkVia(uploadDirOf(dstPath), srcPath, dstPath)
+}
+
+// relinkVia is relinkAtomically with the temp link made in uploadDir.
+func (l *localHardlinkBlobLifecycle) relinkVia(uploadDir, srcPath, dstPath string) error {
+	if err := l.storeDriver.EnsureDir(uploadDir); err != nil {
+		return err
+	}
+
+	tempID, err := guuid.NewV4()
 	if err != nil {
 		return err
 	}
 
-	defer reader.Close()
+	tempPath := path.Join(uploadDir, tempID.String())
 
-	// not Cancel on failure: it removes the file, which here is a link to the shared content
-	writer, err := l.storeDriver.Writer(dstPath, false)
-	if err != nil {
+	if err := l.storeDriver.Link(srcPath, tempPath); err != nil {
 		return err
 	}
 
-	if _, err := io.Copy(writer, reader); err != nil {
-		_ = writer.Close()
-
-		return err
-	}
-
-	if err := writer.Commit(context.Background()); err != nil {
-		_ = writer.Close()
+	if err := l.storeDriver.Move(tempPath, dstPath); err != nil {
+		// the temp link is a second name for srcPath, never content of its own
+		if derr := l.storeDriver.Delete(tempPath); derr != nil && !errclass.IsStorageObjectMissing(derr) {
+			l.log.Error().Err(derr).Str("path", tempPath).Msg("failed to remove a temp link")
+		}
 
 		return err
 	}
 
-	return writer.Close()
+	return nil
 }
 
 func (l *localHardlinkBlobLifecycle) PromoteCandidate(srcPath, dstPath string, size int64) error {
@@ -322,10 +481,18 @@ func (l *localHardlinkBlobLifecycle) PromoteCandidate(srcPath, dstPath string, s
 	// Keep a payload that is there already, a hardlink of the same content or not: Link would
 	// remove it before linking, so a concurrent mount that has just found it could fail.
 	if kept, err := holdsWholeCopy(l.storeDriver, dstPath, size); err != nil || kept {
+		if kept {
+			l.log.Info().Str("src", srcPath).Str("dst", dstPath).Str("component", "dedupe").
+				Msg("keeping the global blobstore copy already there")
+		}
+
 		return err
 	}
 
-	return linkDistinct(l.storeDriver, srcPath, dstPath)
+	// A wrong-size copy is replaced by a rename, so dstPath is never missing. The temp link
+	// goes in the candidate repo's upload dir, where GC removes one left by a crash; in the
+	// blobstore's it would add a link to the payload that no repo copy accounts for.
+	return l.relinkVia(uploadDirOf(srcPath), srcPath, dstPath)
 }
 
 /*
@@ -357,25 +524,7 @@ func (l *localHardlinkBlobLifecycle) RemoveMigratedRepoBlob(globalBlobPath, repo
 		return nil
 	}
 
-	// repoBlobPath is <repo>/blobs/<algorithm>/<encoded>
-	uploadDir := path.Join(path.Dir(path.Dir(path.Dir(repoBlobPath))), storageConstants.BlobUploadDir)
-
-	if err := l.storeDriver.EnsureDir(uploadDir); err != nil {
-		return err
-	}
-
-	tempID, err := guuid.NewV4()
-	if err != nil {
-		return err
-	}
-
-	tempPath := path.Join(uploadDir, tempID.String())
-
-	if err := l.storeDriver.Link(globalBlobPath, tempPath); err != nil {
-		return err
-	}
-
-	return l.storeDriver.Move(tempPath, repoBlobPath)
+	return l.relinkAtomically(globalBlobPath, repoBlobPath)
 }
 
 func (l *localHardlinkBlobLifecycle) ShouldDeleteGlobalBlob(globalBlobPath string, digest godigest.Digest,
@@ -509,9 +658,15 @@ func (r *remoteSharedBlobLifecycle) HandOffContent(_ godigest.Digest, fromPath s
 	return true, nil
 }
 
-func (r *remoteSharedBlobLifecycle) RepairSharedContent(uploadPath, originPath string) error {
+func (r *remoteSharedBlobLifecycle) RepairSharedContent(uploadPath, originPath string, _ []string,
+	_ func() ([]string, error),
+) error {
 	// every placeholder resolves to originPath through the cache, so replacing it repairs them all
 	return r.storeDriver.Move(uploadPath, originPath)
+}
+
+func (r *remoteSharedBlobLifecycle) SharesContent(_ string) (bool, error) {
+	return false, nil
 }
 
 func (r *remoteSharedBlobLifecycle) PromoteCandidate(srcPath, dstPath string, size int64) error {

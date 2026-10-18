@@ -2954,8 +2954,9 @@ func TestReuploadMissingManifestRecordsMetrics(t *testing.T) {
 		_, _, err = imgStore.PutImageManifest(context.Background(), repo, "1.0", mediaType, manifestBody, nil)
 		So(err, ShouldBeNil)
 		So(imgStore.VerifyBlobDigestValue(repo, manifestDigest), ShouldBeNil)
-		// Re-upload emits two lock-latency metrics and one upload metric.
-		So(metrics.sendMetricCalls, ShouldEqual, sendMetricCalls+3)
+		// Re-upload emits three lock-latency metrics (with dedupe the manifest push takes the
+		// blobstore's read lock and the repo's lock, each observed) and one upload metric.
+		So(metrics.sendMetricCalls, ShouldEqual, sendMetricCalls+4)
 		So(metrics.forceSendMetricCalls, ShouldEqual, forceSendMetricCalls+1)
 	})
 }
@@ -3143,8 +3144,16 @@ func TestReuploadManifestShortWrite(t *testing.T) {
 		_, err = baseDriver.WriteFile(manifestPath, corruptedBody)
 		So(err, ShouldBeNil)
 
+		// the rewrite is staged under .uploads and moved into place: the live file, which other
+		// repos' readers may open without this repo's lock, is never written in place
+		directWrites := 0
+		shortWrite := true
 		hookDriver.writeFileHook = func(filePath string, content []byte) (int, error, bool) {
 			if filePath == manifestPath {
+				directWrites++
+			}
+
+			if shortWrite && filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
 				return len(content) - 1, nil, true
 			}
 
@@ -3157,6 +3166,17 @@ func TestReuploadManifestShortWrite(t *testing.T) {
 		storedBody, err := baseDriver.ReadFile(manifestPath)
 		So(err, ShouldBeNil)
 		So(storedBody, ShouldResemble, corruptedBody)
+
+		// a retry that writes in full repairs the manifest, still without a direct write
+		shortWrite = false
+
+		_, _, err = imgStore.PutImageManifest(context.Background(), repo, "1.0", mediaType, manifestBody, nil)
+		So(err, ShouldBeNil)
+
+		storedBody, err = baseDriver.ReadFile(manifestPath)
+		So(err, ShouldBeNil)
+		So(storedBody, ShouldResemble, manifestBody)
+		So(directWrites, ShouldEqual, 0)
 	})
 }
 
