@@ -317,7 +317,7 @@ func TestBlobLifecycle(t *testing.T) {
 		})
 
 		Convey("repairs shared content by moving the upload onto the origin", func() {
-			So(lifecycle.RepairSharedContent("/upload", "/origin"), ShouldBeNil)
+			So(lifecycle.RepairSharedContent("/upload", "/origin", nil, nil), ShouldBeNil)
 			So(storeDriver.moves, ShouldResemble, [][2]string{{"/upload", "/origin"}})
 		})
 

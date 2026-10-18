@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"strings"
 	"testing"
+	"time"
 
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -473,6 +475,136 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 
 		_, err = os.Stat(globalManifestPath)
 		So(os.IsNotExist(err), ShouldBeTrue)
+	})
+}
+
+func TestSharedManifestRepairReplacesTheInode(t *testing.T) {
+	Convey("A push over a corrupt shared manifest replaces it for every repo, not in place", t, func() {
+		dir := t.TempDir()
+		ctx := context.Background()
+		moveDriver := &failingMoveDriver{Driver: local.New(true)}
+		imgStore, _ := newLocalDedupeStoreAt(dir, moveDriver)
+		storeController := storage.StoreController{DefaultStore: imgStore}
+
+		img := image.CreateRandomImage()
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			So(image.WriteImageToFileSystem(img, repo, "tag", storeController), ShouldBeNil)
+		}
+
+		body, manifestDigest, mediaType, err := imgStore.GetImageManifest("repo-a", "tag")
+		So(err, ShouldBeNil)
+
+		repoA := imgStore.BlobPath("repo-a", manifestDigest)
+		repoB := imgStore.BlobPath("repo-b", manifestDigest)
+		payload := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, manifestDigest)
+
+		// both repo copies and the payload as links of one inode, as the dedupe walk leaves them;
+		// made by hand, so the cache records none of them and only the repair's scan finds repo-b
+		So(os.MkdirAll(path.Dir(payload), 0o755), ShouldBeNil)
+		So(os.Link(repoA, payload), ShouldBeNil)
+		So(os.Remove(repoB), ShouldBeNil)
+		So(os.Link(repoA, repoB), ShouldBeNil)
+
+		// corrupt in place, same size: every repo's copy reads the corruption
+		corrupt := bytes.Clone(body)
+		corrupt[len(corrupt)-2] ^= 0xff
+		So(os.WriteFile(payload, corrupt, 0o600), ShouldBeNil)
+
+		// a reader of repo-b's copy, open across the repair
+		reader, err := os.Open(repoB)
+		So(err, ShouldBeNil)
+
+		defer reader.Close()
+
+		/* A repair that fails after relinking repo-a's copy: the payload is the canonical copy and
+		is replaced last, so it still reads wrong, and repo-a's copy is rolled back onto its inode.
+		Had the payload been replaced first, it would read right while repo-b's copy read wrong. */
+		moveDriver.skip, moveDriver.failures = 1, 1
+
+		_, _, err = imgStore.PutImageManifest(ctx, "repo-a", "tag", mediaType, body, nil)
+		So(err, ShouldNotBeNil)
+
+		oldInfo, err := os.Stat(payload)
+		So(err, ShouldBeNil)
+
+		for _, repoPath := range []string{repoA, repoB, payload} {
+			data, err := os.ReadFile(repoPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, corrupt)
+
+			info, err := os.Stat(repoPath)
+			So(err, ShouldBeNil)
+			So(os.SameFile(info, oldInfo), ShouldBeTrue)
+		}
+
+		// the repair needs the blobstore's write lock: it waits while a reader holds the read lock
+		held, release, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+
+		go func() {
+			defer close(released)
+
+			_ = imgStore.WithBlobstoreReadLock(func() error {
+				close(held)
+				<-release
+
+				return nil
+			})
+		}()
+
+		<-held
+
+		done := make(chan error, 1)
+		moveDriver.moved = nil
+
+		go func() {
+			_, _, err := imgStore.PutImageManifest(ctx, "repo-a", "tag", mediaType, body, nil)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			close(release)
+			<-released
+			So(err, ShouldBeNil)
+			So("the repair did not wait for the blobstore write lock", ShouldBeEmpty)
+		case <-time.After(200 * time.Millisecond):
+		}
+
+		close(release)
+		<-released
+
+		select {
+		case err := <-done:
+			So(err, ShouldBeNil)
+		case <-time.After(10 * time.Second):
+			So("the repair did not finish", ShouldBeEmpty)
+		}
+
+		// the canonical copy is replaced last, once every other copy reads the repair
+		So(moveDriver.moved, ShouldNotBeEmpty)
+		So(moveDriver.moved[len(moveDriver.moved)-1], ShouldEqual, payload)
+
+		// the old inode was left whole for the reader that had it open
+		data, err := io.ReadAll(reader)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, corrupt)
+
+		payloadInfo, err := os.Stat(payload)
+		So(err, ShouldBeNil)
+
+		for _, repoPath := range []string{repoA, repoB, payload} {
+			data, err := os.ReadFile(repoPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, body)
+
+			info, err := os.Stat(repoPath)
+			So(err, ShouldBeNil)
+			So(os.SameFile(info, payloadInfo), ShouldBeTrue)
+		}
+
+		got, _, _, err := imgStore.GetImageManifest("repo-b", "tag")
+		So(err, ShouldBeNil)
+		So(got, ShouldResemble, body)
 	})
 }
 
