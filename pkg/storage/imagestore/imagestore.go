@@ -1029,9 +1029,10 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 		return mDigest, subjectDigest, err
 	}
 
-	/* Rare: the stored manifest is wrong and its file is shared with other repos. Nothing was
-	changed yet; the push runs again under the blobstore's write lock, which the repair needs to
-	relink the other repos' copies with no link or delete in between. */
+	/* Rare: the stored manifest is wrong and its file is shared with other repos, or locally could
+	become shared before the repair. Nothing was changed yet; the push runs again under the
+	blobstore's write lock, which the repair needs to relink the other repos' copies, or to replace
+	the file, with no link or delete in between. */
 	is.log.Info().Str("repository", repo).Str("reference", reference).Str("component", "dedupe").
 		Msg("repairing a shared manifest under the blobstore write lock")
 
@@ -1040,7 +1041,7 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 
 // errSharedManifestRepair asks PutImageManifest to run the push again under the blobstore's write
 // lock: putImageManifest returns it, before changing anything, when it has to repair a manifest
-// whose file other repos share and holds only the blobstore's read lock.
+// whose file other repos share, or locally could link, and holds only the blobstore's read lock.
 var errSharedManifestRepair = errors.New("shared manifest repair needs the blobstore write lock")
 
 // putImageManifest is PutImageManifest. blobstoreWrite takes the blobstore's write lock instead of
@@ -1204,8 +1205,17 @@ func (is *ImageStore) putImageManifest(ctx context.Context, repo, reference, med
 			}
 		}
 
+		/* Locally, a file that is not shared yet can become shared before the repair renames over
+		it: with a cache, a mount in another repo links the cache origin, and a read restoring a lost
+		payload links a repo copy into the blobstore, both under the blobstore's read lock only. The
+		new link would keep the wrong content after the repair. Under the write lock, which excludes
+		them, the push runs again and checks the sharing anew. Remotely nothing links a file's
+		content, and without a cache nothing links at all. */
+		linkable := statErr == nil && !is.isCacheNil() &&
+			is.storeDriver.Name() == storageConstants.LocalStorageDriverName
+
 		switch {
-		case shared && !blobstoreWrite:
+		case (shared || linkable) && !blobstoreWrite:
 			// before any change: the caller runs the push again under the blobstore's write lock
 			err = errSharedManifestRepair
 
@@ -2033,6 +2043,12 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 
 	dst := is.BlobPath(repo, dstDigest)
 
+	if is.dedupe && !is.isCacheNil() {
+		if handled, err := is.dedupeBlobFastPath(context.Background(), src, dstDigest, repo, dst); handled || err != nil {
+			return err
+		}
+	}
+
 	// with dedupe, the upload may become, link to or repair a global blobstore payload
 	if is.dedupe && !is.isCacheNil() {
 		defer is.lockBlobstoreAndRepo(repo)()
@@ -2174,6 +2190,19 @@ func (is *ImageStore) FullBlobUpload(ctx context.Context, repo string, body io.R
 
 	dst := is.BlobPath(repo, dstDigest)
 
+	if is.dedupe && !is.isCacheNil() {
+		handled, err := is.dedupeBlobFastPath(ctx, src, dstDigest, repo, dst)
+		if err != nil {
+			return "", -1, err
+		}
+
+		if handled {
+			cleanupStaging = false
+
+			return uuid, nbytes, nil
+		}
+	}
+
 	// with dedupe, the upload may become, link to or repair a global blobstore payload
 	if is.dedupe && !is.isCacheNil() {
 		defer is.lockBlobstoreAndRepo(repo)()
@@ -2211,6 +2240,89 @@ func (is *ImageStore) FullBlobUpload(ctx context.Context, repo string, body io.R
 	cleanupStaging = false
 
 	return uuid, nbytes, nil
+}
+
+// dedupeBlobFastPath links the verified upload at src into repo when the store already holds
+// its content: the cache names a payload that exists and has the upload's size. That only reads
+// the payload, so it needs the blobstore's read lock, not its write lock, and pushes of known
+// content to different repos run side by side. It reports handled=false, having changed nothing
+// but possibly repo's layout and its ownership of digest, whenever DedupeBlob's write-locked path
+// is needed instead: a first copy, a stale cache record, or a payload to repair.
+func (is *ImageStore) dedupeBlobFastPath(ctx context.Context, src string, digest godigest.Digest, repo, dst string,
+) (bool, error) {
+	defer is.rlockBlobstoreAndLockRepo(repo)()
+
+	// repo-local, so the repo's write lock covers it, as on the write-locked path
+	if err := is.initRepo(ctx, repo); err != nil {
+		return false, err
+	}
+
+	if err := is.storeDriver.EnsureDir(path.Dir(dst)); err != nil {
+		is.log.Error().Str("directory", path.Dir(dst)).Err(err).Msg("failed to create dir")
+
+		return false, err
+	}
+
+	record, err := is.cache.GetBlob(digest)
+	if err != nil {
+		if errors.Is(err, zerr.ErrCacheMiss) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	// owned before it is relied on, as in DedupeBlob; a sweep's claim makes this wait
+	if err := is.lifecycle.PutBlobRef(digest, dst); err != nil {
+		return false, err
+	}
+
+	record = is.cacheRecordPath(record)
+
+	recordInfo, err := is.storeDriver.Stat(record)
+	if err != nil {
+		// a stale record is healed on the write-locked path
+		return false, nil //nolint:nilerr
+	}
+
+	uploadInfo, err := is.storeDriver.Stat(src)
+	if err != nil {
+		return false, mapStorageErr(err)
+	}
+
+	// Wrong shared content is repaired on the write-locked path. Only sizes are compared:
+	// checking the digest would read the whole payload on every push of known content.
+	if recordInfo.Size() != uploadInfo.Size() {
+		return false, nil
+	}
+
+	if !is.storeDriver.SameFile(dst, record) {
+		if err := is.lifecycle.LinkBlob(record, dst); err != nil {
+			is.log.Error().Err(err).Str("blobPath", record).Str("component", "dedupe").Msg("failed to link blobs")
+
+			return false, err
+		}
+
+		// a copy, never the origin: if the record is gone since it was read, the write-locked path
+		// makes the upload the origin
+		if err := is.cache.PutDuplicate(digest, dst); err != nil {
+			if errors.Is(err, zerr.ErrCacheMiss) {
+				return false, nil
+			}
+
+			is.log.Error().Err(err).Str("blobPath", dst).Str("component", "dedupe").Msg("failed to insert blob record")
+
+			return false, err
+		}
+	}
+
+	if err := is.storeDriver.Delete(src); err != nil {
+		is.log.Error().Err(err).Str("src", src).Str("component", "dedupe").Msg("failed to remove blob")
+
+		return false, err
+	}
+
+	return true, nil
 }
 
 // DedupeBlob's repo argument is unused: the shared content is checked against the verified
