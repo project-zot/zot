@@ -1072,9 +1072,17 @@ func TestRemoveIdleRepositoryPruneFailures(t *testing.T) {
 			return mocks.FileInfoFile(size)
 		}
 
+		// the repo directory itself is not deleted remotely, where there are no directory objects:
+		// the last delete that can fail is index.json's
 		Convey("a layout delete failure", func() {
 			storeMock := &mocks.StorageDriverMock{
-				StatFn:       func(_ context.Context, _ string) (driver.FileInfo, error) { return dirInfo(), nil },
+				StatFn: func(_ context.Context, objectPath string) (driver.FileInfo, error) {
+					if objectPath == indexPath {
+						return fileInfo(int64(len(emptyIndex))), nil
+					}
+
+					return dirInfo(), nil
+				},
 				GetContentFn: func(_ context.Context, _ string) ([]byte, error) { return emptyIndex, nil },
 				ListFn: func(_ context.Context, listPath string) ([]string, error) {
 					if listPath == repoDir {
@@ -1084,7 +1092,7 @@ func TestRemoveIdleRepositoryPruneFailures(t *testing.T) {
 					return nil, notFound(listPath)
 				},
 				DeleteFn: func(_ context.Context, deletePath string) error {
-					if deletePath == repoDir {
+					if deletePath == indexPath {
 						return errDriverFailed
 					}
 

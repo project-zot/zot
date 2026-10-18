@@ -401,8 +401,9 @@ func TestUpgradeToGlobalBlobstoreFailures(t *testing.T) {
 				driverFault: func(op, p string) bool { return op == "EnsureDir" && inGlobalBlobstore(p) },
 			},
 			{
-				name:        "linking a repo copy into the blobstore fails",
-				driverFault: func(op, p string) bool { return op == "Link" && inGlobalBlobstore(p) },
+				name: "linking a repo copy into the blobstore fails",
+				// a link under a temp name, then a rename into the blobstore
+				driverFault: func(op, p string) bool { return (op == "Link" || op == "Move") && inGlobalBlobstore(p) },
 			},
 			{
 				name:       "recording a repo copy fails",

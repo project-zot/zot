@@ -51,17 +51,19 @@ const (
 type ImageStore struct {
 	rootDir     string
 	storeDriver storageTypes.Driver
-	lock        *sync.RWMutex
-	log         zlog.Logger
-	metrics     monitoring.MetricServer
-	events      events.Recorder
-	cache       storageTypes.Cache
-	lifecycle   blobLifecycle
-	dedupe      bool
-	linter      common.Lint
-	commit      bool
-	compat      []compat.MediaCompatibility
-	uploads     uploadSessionRegistry
+	// blobstoreLock and repoLocks: see "Locking" below
+	blobstoreLock *sync.RWMutex
+	repoLocks     repoLockMap
+	log           zlog.Logger
+	metrics       monitoring.MetricServer
+	events        events.Recorder
+	cache         storageTypes.Cache
+	lifecycle     blobLifecycle
+	dedupe        bool
+	linter        common.Lint
+	commit        bool
+	compat        []compat.MediaCompatibility
+	uploads       uploadSessionRegistry
 	// dedupeRebuildDone is set once RunDedupeBlobs has walked all blobs, i.e. the
 	// cache accounts for every pre-existing blob; see deleteBlob.
 	dedupeRebuildDone atomic.Bool
@@ -101,18 +103,18 @@ func NewImageStore(rootDir string, cacheDir string, dedupe, commit bool, log zlo
 	}
 
 	imgStore := &ImageStore{
-		rootDir:     rootDir,
-		storeDriver: storeDriver,
-		lock:        &sync.RWMutex{},
-		log:         log,
-		metrics:     metrics,
-		dedupe:      dedupe,
-		linter:      linter,
-		commit:      commit,
-		cache:       cacheDriver,
-		compat:      compat,
-		events:      recorder,
-		uploads:     newUploadSessionRegistry(),
+		rootDir:       rootDir,
+		storeDriver:   storeDriver,
+		blobstoreLock: &sync.RWMutex{},
+		log:           log,
+		metrics:       metrics,
+		dedupe:        dedupe,
+		linter:        linter,
+		commit:        commit,
+		cache:         cacheDriver,
+		compat:        compat,
+		events:        recorder,
+		uploads:       newUploadSessionRegistry(),
 	}
 
 	lifecycleDeps := blobLifecycleDeps{storeDriver: storeDriver, rootDir: rootDir, metrics: metrics, log: log}
@@ -144,97 +146,221 @@ func (is *ImageStore) ConcurrentReadSafe() bool {
 	return true
 }
 
-// WithRepoLock runs wrappedFunc while holding the store's single write lock. The repo name
-// does not select anything, and cannot simply start to: see storageTypes.ImageStore for why
-// work on one repo can reach blobs stored under another.
-func (is *ImageStore) WithRepoLock(_ string, wrappedFunc func() error) error {
-	var lockLatency time.Time
+// Locking. Two domains: the global blobstore, one lock for the store, and each repository, a
+// lock per repo. An operation that only reads or writes one repo's own files takes that repo's
+// lock. One that also writes, links from, or reclaims a global blobstore payload takes the
+// blobstore lock first, then the repo's: always in that order, and never two repos' locks at
+// once, so no two operations wait for each other in a cycle. The With*Lock wrappers are how
+// callers outside the store take them; inside, the lock* helpers return their unlock function.
 
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+// repoLockMap hands out one RWMutex per repository name. Entries are reference counted and
+// removed when the last holder or waiter releases them, so the map is bounded by in-flight
+// operations rather than by every name ever asked for: CheckBlob locks repositories that may
+// not exist (mount, hydrate-on-read), and a request can name any repository it likes.
+type repoLockMap struct {
+	mu    sync.Mutex
+	locks map[string]*repoLockEntry
+}
+
+type repoLockEntry struct {
+	sync.RWMutex
+
+	// users counts holders and waiters; guarded by repoLockMap.mu.
+	users int
+}
+
+// acquire returns repo's lock entry with its user count raised. The count is taken before
+// the caller blocks on the lock itself, so an entry someone is waiting on is never dropped
+// and two goroutines can never end up with different mutexes for the same repo.
+func (locks *repoLockMap) acquire(repo string) *repoLockEntry {
+	locks.mu.Lock()
+	defer locks.mu.Unlock()
+
+	if locks.locks == nil {
+		locks.locks = map[string]*repoLockEntry{}
+	}
+
+	entry, ok := locks.locks[repo]
+	if !ok {
+		entry = &repoLockEntry{}
+		locks.locks[repo] = entry
+	}
+
+	entry.users++
+
+	return entry
+}
+
+// release must be called after the caller has unlocked entry.
+func (locks *repoLockMap) release(repo string, entry *repoLockEntry) {
+	locks.mu.Lock()
+	defer locks.mu.Unlock()
+
+	entry.users--
+	if entry.users == 0 {
+		delete(locks.locks, repo)
+	}
+}
+
+// observeLock returns the function that releases a lock taken at start with release, recording
+// how long it was waited for and held under label.
+func (is *ImageStore) observeLock(start time.Time, release func(), label string) func() {
+	return func() {
+		release()
+
+		monitoring.ObserveStorageLockLatency(is.metrics, time.Since(start), is.RootDir(), label)
+	}
+}
+
+// lockRepo, rlockRepo, lockBlobstore and rlockBlobstore each take one lock and return what releases it.
+func (is *ImageStore) lockRepo(repo string) func() {
+	start, entry := time.Now(), is.repoLocks.acquire(repo)
+	entry.Lock()
+
+	return is.observeLock(start, func() {
+		entry.Unlock()
+		is.repoLocks.release(repo, entry)
+	}, storageConstants.RepoRWLock)
+}
+
+func (is *ImageStore) rlockRepo(repo string) func() {
+	start, entry := time.Now(), is.repoLocks.acquire(repo)
+	entry.RLock()
+
+	return is.observeLock(start, func() {
+		entry.RUnlock()
+		is.repoLocks.release(repo, entry)
+	}, storageConstants.RepoRLock)
+}
+
+func (is *ImageStore) lockBlobstore() func() {
+	start := time.Now()
+	is.blobstoreLock.Lock()
+
+	return is.observeLock(start, is.blobstoreLock.Unlock, storageConstants.BlobstoreRWLock)
+}
+
+func (is *ImageStore) rlockBlobstore() func() {
+	start := time.Now()
+	is.blobstoreLock.RLock()
+
+	return is.observeLock(start, is.blobstoreLock.RUnlock, storageConstants.BlobstoreRLock)
+}
+
+// lockBlobstoreAndRepo takes the blobstore's write lock, then repo's, and returns what releases both.
+func (is *ImageStore) lockBlobstoreAndRepo(repo string) func() {
+	unlockBlobstore := is.lockBlobstore()
+	unlockRepo := is.lockRepo(repo)
+
+	return func() {
+		unlockRepo()
+		unlockBlobstore()
+	}
+}
+
+// rlockBlobstoreAndLockRepo takes the blobstore's read lock, then repo's write lock, and returns
+// what releases both.
+func (is *ImageStore) rlockBlobstoreAndLockRepo(repo string) func() {
+	unlockBlobstore := is.rlockBlobstore()
+	unlockRepo := is.lockRepo(repo)
+
+	return func() {
+		unlockRepo()
+		unlockBlobstore()
+	}
+}
+
+/*
+readsNeedBlobstoreLock reports whether reading a repo's blobs must also hold the blobstore's read
+lock. With dedupe off and a cache, placeholders written while dedupe was on can remain until the
+restore walk has given each repo its content back, and the cache can name another repo's copy as
+their origin. A delete in that repo hands the origin's content off to a copy it does not lock, under
+the blobstore's write lock only: without the read lock, a read could resolve the origin, then find
+it gone, or a mount could link it over the copy the content was just handed to. With dedupe on,
+placeholders resolve to the global blobstore payload, which a repo copy keeps owned.
+*/
+func (is *ImageStore) readsNeedBlobstoreLock() bool {
+	return !is.dedupe && !is.isCacheNil()
+}
+
+// rlockRepoForRead takes repo's read lock for reading its blobs, after the blobstore's read lock
+// when readsNeedBlobstoreLock says so, and returns what releases them.
+func (is *ImageStore) rlockRepoForRead(repo string) func() {
+	if !is.readsNeedBlobstoreLock() {
+		return is.rlockRepo(repo)
+	}
+
+	unlockBlobstore := is.rlockBlobstore()
+	unlockRepo := is.rlockRepo(repo)
+
+	return func() {
+		unlockRepo()
+		unlockBlobstore()
+	}
+}
+
+// repoOfBlobPath returns the repo of a blob path the store built, <rootDir>/<repo>/blobs/<algorithm>/<digest>.
+func (is *ImageStore) repoOfBlobPath(blobPath string) string {
+	repoDir := path.Dir(path.Dir(path.Dir(blobPath)))
+
+	rel, err := filepath.Rel(is.rootDir, repoDir)
+	if err != nil {
+		return repoDir
+	}
+
+	return filepath.ToSlash(rel)
+}
+
+// WithRepoLock runs wrappedFunc while holding repo's write lock. It must not take another
+// repo's lock, nor the blobstore's, inside: use WithBlobstoreAndRepoLock for both.
+func (is *ImageStore) WithRepoLock(repo string, wrappedFunc func() error) error {
+	defer is.lockRepo(repo)()
 
 	return wrappedFunc()
 }
 
 // WithRepoReadLock is WithRepoLock's read-lock counterpart.
-func (is *ImageStore) WithRepoReadLock(_ string, wrappedFunc func() error) error {
-	var lockLatency time.Time
-
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+// Callers read blobs inside it (StatBlob, GetBlobContent), so it is rlockRepoForRead's lock.
+func (is *ImageStore) WithRepoReadLock(repo string, wrappedFunc func() error) error {
+	defer is.rlockRepoForRead(repo)()
 
 	return wrappedFunc()
 }
 
-// WithBlobstoreLock runs wrappedFunc while holding the store's single write lock, the same
-// one WithRepoLock takes: see storageTypes.ImageStore.
+// WithBlobstoreLock runs wrappedFunc while holding the global blobstore's write lock.
 func (is *ImageStore) WithBlobstoreLock(wrappedFunc func() error) error {
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	defer is.lockBlobstore()()
 
 	return wrappedFunc()
 }
 
 // WithBlobstoreReadLock is WithBlobstoreLock's read-lock counterpart.
 func (is *ImageStore) WithBlobstoreReadLock(wrappedFunc func() error) error {
-	var lockLatency time.Time
-
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	defer is.rlockBlobstore()()
 
 	return wrappedFunc()
 }
 
-// WithBlobstoreAndRepoLock takes the single write lock once: it stands for both.
+// WithBlobstoreAndRepoLock takes the blobstore's write lock, then repo's: the only way to hold
+// both, in the order every operation takes them.
 func (is *ImageStore) WithBlobstoreAndRepoLock(repo string, wrappedFunc func() error) error {
-	return is.WithRepoLock(repo, wrappedFunc)
+	defer is.lockBlobstoreAndRepo(repo)()
+
+	return wrappedFunc()
 }
 
-// WithBlobstoreReadAndRepoLock needs repo's write lock, which here is the single write lock.
+// WithBlobstoreReadAndRepoLock takes the blobstore's read lock, then repo's write lock: for
+// work in repo that relies on a global blobstore payload staying put without changing it.
 func (is *ImageStore) WithBlobstoreReadAndRepoLock(repo string, wrappedFunc func() error) error {
-	return is.WithRepoLock(repo, wrappedFunc)
+	defer is.rlockBlobstoreAndLockRepo(repo)()
+
+	return wrappedFunc()
 }
 
-// WithRepoCleanupLock covers shared content as well as repo: with dedupe, deleting a blob
-// from repo can move or remove content that other repositories link to.
+// WithRepoCleanupLock covers the global blobstore as well as repo: deleting repo's blobs can
+// reclaim their payloads.
 func (is *ImageStore) WithRepoCleanupLock(repo string, wrappedFunc func() error) error {
 	return is.WithBlobstoreAndRepoLock(repo, wrappedFunc)
-}
-
-// RLock read-lock.
-func (is *ImageStore) RLock(lockStart *time.Time) {
-	*lockStart = time.Now()
-
-	is.lock.RLock()
-}
-
-// RUnlock read-unlock.
-func (is *ImageStore) RUnlock(lockStart *time.Time) {
-	is.lock.RUnlock()
-
-	lockEnd := time.Now()
-	// includes time spent in acquiring and holding a lock
-	latency := lockEnd.Sub(*lockStart)
-	monitoring.ObserveStorageLockLatency(is.metrics, latency, is.RootDir(), storageConstants.RLOCK) // histogram
-}
-
-// Lock write-lock.
-func (is *ImageStore) Lock(lockStart *time.Time) {
-	*lockStart = time.Now()
-
-	is.lock.Lock()
-}
-
-// Unlock write-unlock.
-func (is *ImageStore) Unlock(lockStart *time.Time) {
-	is.lock.Unlock()
-
-	lockEnd := time.Now()
-	// includes time spent in acquiring and holding a lock
-	latency := lockEnd.Sub(*lockStart)
-	monitoring.ObserveStorageLockLatency(is.metrics, latency, is.RootDir(), storageConstants.RWLOCK) // histogram
 }
 
 // isReservedLayoutComponent reports whether component is an OCI layout sidecar
@@ -348,10 +474,7 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 
 // InitRepo creates an image repository under this store.
 func (is *ImageStore) InitRepo(ctx context.Context, name string) error {
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	defer is.lockRepo(name)()
 
 	return is.initRepo(ctx, name)
 }
@@ -477,12 +600,8 @@ func isRepoContentDir(rel string, repos map[string]struct{}) bool {
 
 func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filterFn storageTypes.FilterRepoFunc,
 ) ([]string, bool, error) {
-	var lockLatency time.Time
-
+	// no lock: a listing of every repo cannot be atomic across repos
 	dir := is.rootDir
-
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
 
 	stores := make([]string, 0)
 	repos := make(map[string]struct{})
@@ -598,27 +717,20 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 // GetRepositories returns a list of all the repositories under this store.
 // Transient/Permanent ValidateRepo failures abort (inventory fail-closed for dedupe / scrub).
 // HTTP catalog soft-skips per-path outages via GetNextRepositories.
+// GetRepositories takes no lock: a listing of every repo cannot be atomic across repos, and
+// reading a directory that is being changed is safe.
 func (is *ImageStore) GetRepositories() ([]string, error) {
-	var lockLatency time.Time
-
+	// no lock: only the scan is timed, as in GetNextRepository
 	timing := operationTiming{operation: storageConstants.StorageOpGetRepositories}
 	defer timing.publish(is.metrics)
 
-	lockStart := time.Now()
-
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
-
-	lockAcquired := time.Now()
-	timing.observe(storageConstants.StoragePartLockWait, lockStart)
-
-	defer timing.observe(storageConstants.StoragePartLockHold, lockAcquired)
+	defer timing.observe(storageConstants.StoragePartScan, time.Now())
 
 	return is.getRepositories()
 }
 
-// getRepositories is GetRepositories without the store lock, for callers that hold it or that
-// run before the store is in use, such as the global blobstore upgrade.
+// getRepositories is GetRepositories' listing, which the global blobstore upgrade also runs
+// before the store is in use.
 func (is *ImageStore) getRepositories() ([]string, error) {
 	dir := is.rootDir
 
@@ -727,22 +839,13 @@ func incompleteListingErr(op, dir string, cause error) error {
 // Transient/Permanent ValidateRepo failures abort (inventory fail-closed for GC / metrics).
 // HTTP catalog soft-skips per-path outages via GetNextRepositories.
 func (is *ImageStore) GetNextRepository(processedRepos map[string]struct{}) (string, error) {
-	var lockLatency time.Time
-
-	dir := is.rootDir
-
+	// no lock: a listing of every repo cannot be atomic across repos, so only the scan is timed
 	timing := operationTiming{operation: storageConstants.StorageOpGetNextRepository}
 	defer timing.publish(is.metrics)
 
-	lockStart := time.Now()
+	defer timing.observe(storageConstants.StoragePartScan, time.Now())
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
-
-	lockAcquired := time.Now()
-	timing.observe(storageConstants.StoragePartLockWait, lockStart)
-
-	defer timing.observe(storageConstants.StoragePartLockHold, lockAcquired)
+	dir := is.rootDir
 
 	_, err := is.storeDriver.List(dir)
 	if err != nil {
@@ -838,14 +941,11 @@ func (is *ImageStore) GetNextRepository(processedRepos map[string]struct{}) (str
 
 // GetImageTags returns a list of image tags available in the specified repository.
 func (is *ImageStore) GetImageTags(repo string) ([]string, error) {
-	var lockLatency time.Time
-
 	if err := is.statRepoDir(repo); err != nil {
 		return nil, err
 	}
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	defer is.rlockRepo(repo)()
 
 	index, err := common.GetIndex(is, repo, is.log)
 	if err != nil {
@@ -861,13 +961,11 @@ func (is *ImageStore) GetImageManifest(repo, reference string) ([]byte, godigest
 		return nil, "", "", err
 	}
 
-	var lockLatency time.Time
-
 	var err error
 
-	is.RLock(&lockLatency)
+	unlock := is.rlockRepoForRead(repo)
 	defer func() {
-		is.RUnlock(&lockLatency)
+		unlock()
 
 		if err == nil {
 			monitoring.IncDownloadCounter(is.metrics, repo)
@@ -907,8 +1005,32 @@ func (is *ImageStore) GetImageManifest(repo, reference string) ([]byte, godigest
 // When extraTags is non-empty, the reference must be a digest; each entry becomes an
 // org.opencontainers.image.ref.name on a separate index descriptor (distribution-spec
 // digest push with tag query params).
-func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, mediaType string, //nolint: gocyclo,cyclop
+func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, mediaType string,
 	body []byte, extraTags []string,
+) (godigest.Digest, godigest.Digest, error) {
+	mDigest, subjectDigest, err := is.putImageManifest(ctx, repo, reference, mediaType, body, extraTags, false)
+	if !errors.Is(err, errSharedManifestRepair) {
+		return mDigest, subjectDigest, err
+	}
+
+	/* Rare: the stored manifest is wrong and its file is shared with other repos. Nothing was
+	changed yet; the push runs again under the blobstore's write lock, which the repair needs to
+	relink the other repos' copies with no link or delete in between. */
+	is.log.Info().Str("repository", repo).Str("reference", reference).Str("component", "dedupe").
+		Msg("repairing a shared manifest under the blobstore write lock")
+
+	return is.putImageManifest(ctx, repo, reference, mediaType, body, extraTags, true)
+}
+
+// errSharedManifestRepair asks PutImageManifest to run the push again under the blobstore's write
+// lock: putImageManifest returns it, before changing anything, when it has to repair a manifest
+// whose file other repos share and holds only the blobstore's read lock.
+var errSharedManifestRepair = errors.New("shared manifest repair needs the blobstore write lock")
+
+// putImageManifest is PutImageManifest. blobstoreWrite takes the blobstore's write lock instead of
+// its read lock (or none), for a repair of shared content.
+func (is *ImageStore) putImageManifest(ctx context.Context, repo, reference, mediaType string, //nolint: gocyclo,cyclop
+	body []byte, extraTags []string, blobstoreWrite bool,
 ) (godigest.Digest, godigest.Digest, error) {
 	if err := is.InitRepo(ctx, repo); err != nil {
 		is.log.Debug().Err(err).Msg("init repo")
@@ -916,13 +1038,24 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 		return "", "", err
 	}
 
-	var lockLatency time.Time
-
 	var err error
 
-	is.Lock(&lockLatency)
+	// With dedupe, a manifest copy may be a placeholder whose content is a global blobstore
+	// payload, which a mismatch below rewrites: the payload must stay put meanwhile. With dedupe
+	// off and a cache, ValidateManifest's StatBlob can resolve a layer to another repo's origin,
+	// which a delete there may hand off: the same read lock as other blob reads keeps it put.
+	unlock := is.lockRepo
+	if is.dedupe || is.readsNeedBlobstoreLock() {
+		unlock = is.rlockBlobstoreAndLockRepo
+	}
+
+	if blobstoreWrite {
+		unlock = is.lockBlobstoreAndRepo
+	}
+
+	unlockRepo := unlock(repo)
 	defer func() {
-		is.Unlock(&lockLatency)
+		unlockRepo()
 
 		if err == nil {
 			is.lifecycle.UpdateStorageUsage(repo)
@@ -1044,21 +1177,43 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 	}
 
 	if needsWrite {
-		// Prefer in-place write for digest blobs so that every copy linked to this one
-		// shares the repair (see blobLifecycle on WriteFile).
-		nbytes, writeErr := is.storeDriver.WriteFile(contentPath, body)
-		if writeErr != nil {
-			err = writeErr
-			is.log.Error().Err(err).Str("file", contentPath).Msg("failed to write")
+		// a file other repos share is never rewritten in place: their readers do not hold this
+		// repo's lock, and would see it truncated or half-written (see RepairSharedContent)
+		shared := false
+		if statErr == nil {
+			if shared, err = is.lifecycle.SharesContent(contentPath); err != nil {
+				is.log.Error().Err(err).Str("file", contentPath).Msg("failed to check whether the manifest is shared")
 
-			return "", "", err
+				return "", "", err
+			}
 		}
 
-		if nbytes != len(body) {
-			err = io.ErrShortWrite
-			is.log.Error().Err(err).Str("file", contentPath).Msg("failed to write manifest: short write")
+		switch {
+		case shared && !blobstoreWrite:
+			// before any change: the caller runs the push again under the blobstore's write lock
+			err = errSharedManifestRepair
 
 			return "", "", err
+		case shared:
+			if err = is.repairSharedManifest(repo, mDigest, contentPath, body); err != nil {
+				return "", "", err
+			}
+		default:
+			// a file of this repo's own, or an object remotely: writing it replaces it whole
+			nbytes, writeErr := is.storeDriver.WriteFile(contentPath, body)
+			if writeErr != nil {
+				err = writeErr
+				is.log.Error().Err(err).Str("file", contentPath).Msg("failed to write")
+
+				return "", "", err
+			}
+
+			if nbytes != len(body) {
+				err = io.ErrShortWrite
+				is.log.Error().Err(err).Str("file", contentPath).Msg("failed to write manifest: short write")
+
+				return "", "", err
+			}
 		}
 	}
 
@@ -1204,10 +1359,8 @@ func (is *ImageStore) DeleteImageManifest(ctx context.Context, repo, reference s
 		return err
 	}
 
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// deleting a manifest can reclaim its global blobstore copy
+	defer is.lockBlobstoreAndRepo(repo)()
 
 	err := is.deleteImageManifest(ctx, repo, reference, detectCollisions)
 	if err != nil {
@@ -1228,10 +1381,8 @@ func (is *ImageStore) RetagManifest(_ context.Context, repo, reference string, d
 		return zerr.ErrBadManifest
 	}
 
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// only rewrites this repo's index; no blob is linked or reclaimed
+	defer is.lockRepo(repo)()
 
 	index, err := common.GetIndex(is, repo, is.log)
 	if err != nil {
@@ -1867,10 +2018,12 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 
 	dst := is.BlobPath(repo, dstDigest)
 
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// with dedupe, the upload may become, link to or repair a global blobstore payload
+	if is.dedupe && !is.isCacheNil() {
+		defer is.lockBlobstoreAndRepo(repo)()
+	} else {
+		defer is.lockRepo(repo)()
+	}
 
 	// Chunk PUT/PATCH no longer call InitRepo (that lock stalled unread bodies vs GC).
 	// Recreate the OCI layout here, while we already hold the store lock for the move,
@@ -2006,10 +2159,12 @@ func (is *ImageStore) FullBlobUpload(ctx context.Context, repo string, body io.R
 
 	dst := is.BlobPath(repo, dstDigest)
 
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// with dedupe, the upload may become, link to or repair a global blobstore payload
+	if is.dedupe && !is.isCacheNil() {
+		defer is.lockBlobstoreAndRepo(repo)()
+	} else {
+		defer is.lockRepo(repo)()
+	}
 
 	if err := is.initRepo(ctx, repo); err != nil {
 		return "", -1, err
@@ -2160,12 +2315,13 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 		}
 
 		/* An origin whose size differs from the upload's holds wrong content: empty, truncated,
-		or left partly rewritten by an earlier repair that failed. Every copy shares it, dst
-		included now, so repair it, which repairs them all. The upload was verified before this
-		store lock was taken, and an upload can still be appended to without it, so the repair
-		uses a snapshot verified here instead: unverified bytes must never reach shared content.
-		This comes last, so that until it succeeds the upload stays in place for the client to
-		retry, and a retry after a partial repair sees the wrong size again. */
+		or left by an earlier repair that failed. Every copy shares it, dst included now, so
+		repair it, which repairs them all; this path holds the blobstore's write lock, so no
+		copy is linked or deleted meanwhile. The upload was verified before this lock was taken,
+		and an upload can still be appended to without it, so the repair uses a snapshot verified
+		here instead: unverified bytes must never reach shared content. This comes last, so that
+		until it succeeds the upload stays in place for the client to retry, and a retry after a
+		partial repair sees the wrong size again. */
 		if blobInfo.Size() != uploadInfo.Size() {
 			is.log.Warn().Str("origin", dstRecord).Int64("originSize", blobInfo.Size()).
 				Int64("uploadSize", uploadInfo.Size()).Str("component", "dedupe").
@@ -2179,7 +2335,17 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 				return err
 			}
 
-			if err := is.lifecycle.RepairSharedContent(snapshot, dstRecord); err != nil {
+			recorded, err := is.recordedCopies(dstDigest, dst)
+			if err != nil {
+				if derr := is.storeDriver.Delete(snapshot); derr != nil && !errclass.IsStorageObjectMissing(derr) {
+					is.log.Error().Err(derr).Str("snapshot", snapshot).Msg("failed to remove upload snapshot")
+				}
+
+				return err
+			}
+
+			if err := is.lifecycle.RepairSharedContent(snapshot, dstRecord, recorded,
+				func() ([]string, error) { return is.repoCopyPaths(dstDigest) }); err != nil {
 				is.log.Error().Err(err).Str("src", snapshot).Str("origin", dstRecord).Str("component", "dedupe").
 					Msg("failed to repair shared blob content")
 
@@ -2451,8 +2617,6 @@ func (is *ImageStore) BlobPath(repo string, digest godigest.Digest) string {
 }
 
 func (is *ImageStore) GetAllDedupeReposCandidates(digest godigest.Digest) ([]string, error) {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return nil, err
 	}
@@ -2461,8 +2625,7 @@ func (is *ImageStore) GetAllDedupeReposCandidates(digest godigest.Digest) ([]str
 		return nil, nil //nolint:nilnil
 	}
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	// no lock: the cache is the only thing read
 
 	blobsPaths, err := is.cache.GetAllBlobs(digest)
 	if err != nil {
@@ -2549,8 +2712,6 @@ func (timing *operationTiming) publish(metrics monitoring.MetricServer) {
 // checkBlob implements CheckBlob and CheckBlobWithSize, a negative expectedSize means unknown.
 func (is *ImageStore) checkBlob(ctx context.Context, repo string, digest godigest.Digest, expectedSize int64,
 ) (bool, int64, error) {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return false, -1, err
 	}
@@ -2562,12 +2723,14 @@ func (is *ImageStore) checkBlob(ctx context.Context, repo string, digest godiges
 
 	lockStart := time.Now()
 
-	if is.dedupe && !is.isCacheNil() {
-		is.Lock(&lockLatency)
-		defer is.Unlock(&lockLatency)
+	/* With a cache, a copy missing from repo, or a placeholder in it, may be linked from the
+	origin the cache records, which must stay put meanwhile: a global blobstore payload with dedupe
+	on, or, with dedupe off, another repo's copy that a delete could hand off into this repo (see
+	readsNeedBlobstoreLock). The link writes into repo, so its write lock is taken. */
+	if !is.isCacheNil() {
+		defer is.rlockBlobstoreAndLockRepo(repo)()
 	} else {
-		is.RLock(&lockLatency)
-		defer is.RUnlock(&lockLatency)
+		defer is.rlockRepo(repo)()
 	}
 
 	lockAcquired := time.Now()
@@ -2925,12 +3088,124 @@ func (is *ImageStore) cacheRecordPath(record string) string {
 	return record
 }
 
+/*
+repairSharedManifest replaces the content of the manifest file at contentPath, which other repos'
+copies share, with body: written to a new file in repo's upload dir, then put in place of every
+copy by RepairSharedContent. When the global blobstore payload shares the file, it is the repair's
+origin and contentPath one of the copies: the origin is replaced last, so that a failure leaves the
+payload wrong and the next push repairs every copy again. The caller holds the blobstore's write
+lock.
+*/
+func (is *ImageStore) repairSharedManifest(repo string, digest godigest.Digest, contentPath string, body []byte) error {
+	is.log.Warn().Str("file", contentPath).Str("digest", digest.String()).Str("component", "dedupe").
+		Msg("repairing a manifest other repos share")
+
+	uploadDir := path.Join(is.rootDir, repo, storageConstants.BlobUploadDir)
+	if err := is.storeDriver.EnsureDir(uploadDir); err != nil {
+		return err
+	}
+
+	tempID, err := guuid.NewV4()
+	if err != nil {
+		return err
+	}
+
+	tempPath := path.Join(uploadDir, tempID.String())
+
+	// the new content is complete before any copy is pointed at it
+	nbytes, err := is.storeDriver.WriteFile(tempPath, body)
+	if err == nil && nbytes != len(body) {
+		err = io.ErrShortWrite
+	}
+
+	if err == nil {
+		// the payload is canonical: replaced before the other copies, it would read right while they
+		// still read wrong, and a push of the digest as a blob, which checks only the payload, would
+		// skip the repair
+		origin, copies := contentPath, []string{is.BlobPath(storageConstants.GlobalBlobsRepo, digest)}
+		if is.storeDriver.SameFile(copies[0], contentPath) {
+			origin, copies = copies[0], []string{contentPath}
+		}
+
+		if !is.isCacheNil() {
+			var cached []string
+
+			cached, err = is.recordedCopies(digest)
+			copies = append(copies, cached...)
+		}
+
+		if err == nil {
+			is.log.Info().Str("origin", origin).Str("digest", digest.String()).Str("component", "dedupe").
+				Msg("replacing a shared manifest through its canonical copy")
+
+			err = is.lifecycle.RepairSharedContent(tempPath, origin, copies,
+				func() ([]string, error) { return is.repoCopyPaths(digest) })
+		}
+	}
+
+	if err != nil {
+		is.log.Error().Err(err).Str("file", contentPath).Str("component", "dedupe").
+			Msg("failed to repair a shared manifest")
+
+		// RepairSharedContent consumes the temp file only once it succeeds
+		if derr := is.storeDriver.Delete(tempPath); derr != nil && !errclass.IsStorageObjectMissing(derr) {
+			is.log.Error().Err(derr).Str("path", tempPath).Msg("failed to remove a manifest repair temp file")
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// recordedCopies returns the paths the cache records for digest, which a repair relinks, with
+// extra, a copy that may not be recorded yet, added.
+func (is *ImageStore) recordedCopies(digest godigest.Digest, extra ...string) ([]string, error) {
+	records, err := is.cache.GetAllBlobs(digest)
+	if err != nil && !errors.Is(err, zerr.ErrCacheMiss) {
+		is.log.Error().Err(err).Str("digest", digest.String()).Str("component", "dedupe").
+			Msg("failed to list the copies to repair")
+
+		return nil, err
+	}
+
+	copies := make([]string, 0, len(records)+len(extra))
+	for _, record := range records {
+		copies = append(copies, is.cacheRecordPath(record))
+	}
+
+	return append(copies, extra...), nil
+}
+
+// repoCopyPaths returns the path digest's copy would have in each repo, for a repair to find
+// the copies the cache does not record. A repo holds a digest only at that one path.
+func (is *ImageStore) repoCopyPaths(digest godigest.Digest) ([]string, error) {
+	repos, err := is.getRepositories()
+	if err != nil {
+		is.log.Error().Err(err).Str("digest", digest.String()).Str("component", "dedupe").
+			Msg("failed to list the repos to look for unrecorded copies in")
+
+		return nil, err
+	}
+
+	is.log.Info().Str("digest", digest.String()).Int("repos", len(repos)).Str("component", "dedupe").
+		Msg("looking in every repo for copies of shared content the cache does not record")
+
+	paths := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		paths = append(paths, is.BlobPath(repo, digest))
+	}
+
+	return paths, nil
+}
+
 // checkDedupeOrigin rejects a dedupe origin before it is linked into a repository: one that is
 // empty for a non-empty digest, or, when expectedSize is known (not negative), one of another size.
 // copyBlob links first, so checking only its result would leave the rejected content in the
 // repository, where a later stat finds it (e.g. a refused mount charged at a smaller recorded size).
-// The caller holds the store lock, so the origin cannot change between this check and the link;
-// the checks after copyBlob stay as a guard against a racing writer on a shared backend.
+// The caller holds the blobstore read lock, and a digest's origin changes only under its write lock,
+// so the origin cannot change between this check and the link; the checks after copyBlob stay as a
+// guard against a racing writer on a shared backend.
 func (is *ImageStore) checkDedupeOrigin(digest godigest.Digest, dstRecord string, expectedSize int64) error {
 	binfo, err := is.storeDriver.Stat(dstRecord)
 	if err != nil {
@@ -2993,14 +3268,11 @@ func (is *ImageStore) copyBlob(ctx context.Context, repo string, digest godigest
 // blob selector instead of directly downloading the blob.
 func (is *ImageStore) GetBlobPartial(repo string, digest godigest.Digest, mediaType string, from, to int64,
 ) (io.ReadCloser, int64, int64, error) {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return nil, -1, -1, err
 	}
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	defer is.rlockRepoForRead(repo)()
 
 	binfo, err := is.originalBlobInfo(repo, digest)
 	if err != nil {
@@ -3089,14 +3361,11 @@ func (is *ImageStore) originalBlobInfo(repo string, digest godigest.Digest) (dri
 // GetBlob returns a stream to read the blob.
 // blob selector instead of directly downloading the blob.
 func (is *ImageStore) GetBlob(repo string, digest godigest.Digest, mediaType string) (io.ReadCloser, int64, error) {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return nil, -1, err
 	}
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	defer is.rlockRepoForRead(repo)()
 
 	binfo, err := is.originalBlobInfo(repo, digest)
 	if err != nil {
@@ -3115,15 +3384,12 @@ func (is *ImageStore) GetBlob(repo string, digest godigest.Digest, mediaType str
 }
 
 func (is *ImageStore) GetBlobRedirectURL(r *http.Request, repo string, digest godigest.Digest) (string, error) {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return "", zerr.ErrBadBlobDigest
 	}
 
 	return is.lifecycle.RedirectURL(r, func() (string, error) {
-		is.RLock(&lockLatency)
-		defer is.RUnlock(&lockLatency)
+		defer is.rlockRepoForRead(repo)()
 
 		binfo, err := is.originalBlobInfo(repo, digest)
 		if err != nil {
@@ -3190,10 +3456,7 @@ func (is *ImageStore) VerifyBlobDigestValue(repo string, digest godigest.Digest)
 
 func (is *ImageStore) GetReferrers(repo string, gdigest godigest.Digest, artifactTypes []string,
 ) (ispec.Index, error) {
-	var lockLatency time.Time
-
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	defer is.rlockRepoForRead(repo)()
 
 	return common.GetReferrers(is, repo, gdigest, artifactTypes, is.log)
 }
@@ -3316,14 +3579,12 @@ func (is *ImageStore) writeFileViaStaging(repo, destination string, content []by
 
 // DeleteBlob removes the blob from the repository.
 func (is *ImageStore) DeleteBlob(repo string, digest godigest.Digest) error {
-	var lockLatency time.Time
-
 	if err := digest.Validate(); err != nil {
 		return err
 	}
 
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// deleting a blob can reclaim its global blobstore copy
+	defer is.lockBlobstoreAndRepo(repo)()
 
 	return is.deleteBlob(repo, digest)
 }
@@ -3643,8 +3904,13 @@ func (is *ImageStore) pruneRepositoryLayout(repo string) error {
 		return err
 	}
 
+	/* not a recursive delete: a nested repo's InitRepo, and with dedupe off its manifest push,
+	take neither this repo's lock nor the blobstore's write lock that the cleanup holds, so the
+	nested repo can be created and published after the listing above, and a recursive delete
+	would erase it. RemoveEmptyDir leaves a directory that is no longer empty alone, and remote
+	drivers have no directory objects to remove. */
 	if len(entries) == 0 {
-		return is.deletePathIfPresent(dir)
+		return is.storeDriver.RemoveEmptyDir(dir)
 	}
 
 	is.log.Info().Str("repository", repo).Int("remaining", len(entries)).
@@ -4180,12 +4446,9 @@ func (is *ImageStore) GetAllBlobs(repo string) ([]godigest.Digest, error) {
 
 func (is *ImageStore) GetNextDigestWithBlobPaths(repos []string, lastDigests []godigest.Digest,
 ) (godigest.Digest, []string, error) {
-	var lockLatency time.Time
-
 	dir := is.rootDir
 
-	is.RLock(&lockLatency)
-	defer is.RUnlock(&lockLatency)
+	// no lock: a walk of every repo cannot be atomic across repos
 
 	var duplicateBlobs []string
 
@@ -4478,7 +4741,12 @@ func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, d
 			}
 
 			if originalBlob != "" {
-				if err := is.lifecycle.LinkBlob(originalBlob, blobPath); err != nil {
+				unlockRepo := is.lockRepo(is.repoOfBlobPath(blobPath))
+				err := is.lifecycle.LinkBlob(originalBlob, blobPath)
+
+				unlockRepo()
+
+				if err != nil {
 					is.log.Error().Err(err).Str("path", blobPath).Str("component", "dedupe").Msg("failed to dedupe blob")
 
 					return err
@@ -4576,7 +4844,7 @@ func (is *ImageStore) restoreDedupedBlobs(ctx context.Context, digest godigest.D
 		}
 
 		// A placeholder gets the original's content. The read is done before the lock is taken: it
-		// can be large, and must not stall pushes.
+		// can be large, and must not stall pushes to the repo.
 		// Note: this buffers the whole blob in memory, which can spike memory usage for large
 		// layers when many restore tasks run concurrently. Consider streaming the copy instead in
 		// a follow-up; that refactor is heavier and riskier than this fix.
@@ -4605,17 +4873,15 @@ func (is *ImageStore) restoreDedupedBlobs(ctx context.Context, digest godigest.D
 /*
 restoreRepoCopy gives the repo copy at blobPath its own content, buf when the caller read it,
 then drops the repo's ownership of the global blobstore payload. The check, the write and the
-drop are done under one hold of the store lock: in between, a delete of this copy followed by a
+drop are done under one hold of the repo lock: in between, a delete of this copy followed by a
 mount (CheckBlob) to the same path writes a placeholder and owns the payload again, and dropping
 that ownership would let the reclaim sweep delete the payload the placeholder needs. A copy found
 a placeholder that was not one when the caller looked, recreated by such a mount, has its content
 read here, under the lock. A failure to drop the ownership only leaves the payload around longer.
 */
 func (is *ImageStore) restoreRepoCopy(digest godigest.Digest, originalBlob, blobPath string, buf []byte) error {
-	var lockLatency time.Time
-
-	is.Lock(&lockLatency)
-	defer is.Unlock(&lockLatency)
+	// the payload read from must stay put while this copy is written
+	defer is.rlockBlobstoreAndLockRepo(is.repoOfBlobPath(blobPath))()
 
 	binfo, err := is.storeDriver.Stat(blobPath)
 	if err != nil {
@@ -4656,10 +4922,9 @@ func (is *ImageStore) RunDedupeForDigest(ctx context.Context, digest godigest.Di
 	duplicateBlobs []string,
 ) error {
 	if dedupe {
-		var lockLatency time.Time
-
-		is.Lock(&lockLatency)
-		defer is.Unlock(&lockLatency)
+		// the walk may make a copy the payload's origin, or link copies in several repos to it;
+		// each copy it changes also takes its repo's lock (see dedupeBlobs)
+		defer is.lockBlobstore()()
 
 		return is.dedupeBlobs(ctx, digest, duplicateBlobs)
 	}
