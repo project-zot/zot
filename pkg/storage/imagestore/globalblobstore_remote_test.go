@@ -294,6 +294,7 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 
 			So(imgStore.RunDedupeForDigest(ctx, digest, true, []string{repoA, repoB}), ShouldBeNil)
+			imagestore.FinishDedupeWalk(imgStore)
 
 			So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
 			So(imgStore.DeleteBlob("repo-b", digest), ShouldBeNil)
@@ -595,6 +596,7 @@ func TestDedupeWalkRechecksPayloadOnceOwned(t *testing.T) {
 		peer := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
 			nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
 		So(peer, ShouldNotBeNil)
+		imagestore.FinishDedupeWalk(peer)
 
 		// the peer sweeps after the walk found the payload, before the walk owns it
 		var swept atomic.Bool
@@ -675,6 +677,7 @@ func TestMountRechecksPayloadOnceOwned(t *testing.T) {
 		peer := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
 			nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
 		So(peer, ShouldNotBeNil)
+		imagestore.FinishDedupeWalk(peer)
 
 		globalBlobPath := seedStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 		repoC := seedStore.BlobPath("repo-c", digest)

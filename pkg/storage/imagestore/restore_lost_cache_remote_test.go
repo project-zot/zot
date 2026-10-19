@@ -103,6 +103,7 @@ func TestRestoreWithLostCacheReclaimsPayload(t *testing.T) {
 		_, err := os.Stat(markerPath)
 		So(err, ShouldBeNil)
 
+		imagestore.FinishDedupeWalk(store)
 		So(sweep(store, 0), ShouldBeNil)
 
 		_, err = os.Stat(globalBlobPath)
@@ -145,6 +146,7 @@ func TestRestoreWithLostCacheReclaimsPayload(t *testing.T) {
 		_, err := os.Stat(markerPath)
 		So(err, ShouldBeNil)
 
+		imagestore.FinishDedupeWalk(store)
 		So(sweep(store, 0), ShouldBeNil)
 
 		_, err = os.Stat(globalBlobPath)
@@ -216,6 +218,7 @@ func TestRestoreWithLostCacheReclaimsPayload(t *testing.T) {
 		}
 
 		// with no owner left, the sweep reclaims the payload
+		imagestore.FinishDedupeWalk(store)
 		So(sweep(store, 0), ShouldBeNil)
 
 		_, err = os.Stat(dedupedStore.BlobPath(storageConstants.GlobalBlobsRepo, digest))
