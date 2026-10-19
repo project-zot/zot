@@ -23,6 +23,10 @@ import (
 // reference before relying on the payload, which fails while a claim is held, so the two never
 // both proceed. The markers are only hints telling the sweep where to look; safety comes from the
 // claim alone.
+//
+// What the claim does not cover is a delete and a push of the same repo and digest on two
+// instances: a reference names a path, and the repo lock that orders the two is per instance.
+// See DeleteBlobRef.
 
 const (
 	// _blobstore/_reclaim/<algorithm>/<encoded> holds a digest's reclaim marker.
@@ -52,6 +56,20 @@ func (r *remoteSharedBlobLifecycle) DeleteBlobRef(digest godigest.Digest, repoPa
 		return nil
 	}
 
+	/* The placeholder is gone by now, and its reference goes next, so that a failure in between
+	only leaks the reference. Within an instance the repo lock keeps a push of the same blob to
+	the same repo out of that gap.
+
+	Known limitation, scale-out only (several instances sharing remote storage and a Redis or
+	DynamoDB cache; BoltDB cannot be shared, local storage keeps no index): across instances
+	nothing keeps a push out of the gap. Another instance can add the reference again (a no-op,
+	as the path is still recorded) and write the placeholder anew, and this removal then takes
+	away the reference that push relied on, leaving its payload to a later sweep. The same class
+	as #4543 on main; see "Known limitations" in pkg/storage/README.md.
+	Follow-up: a generation per digest record, bumped by every AddReference and read before the
+	placeholder is deleted; the removal then succeeds only while it is unchanged, and is skipped
+	once the placeholder is back. The linker adds its reference again once its placeholder is
+	written, and checks the payload survived (see PutBlobRef). */
 	unowned, err := r.refs.RemoveReference(digest, repoPath)
 	if err != nil || !unowned {
 		return err
