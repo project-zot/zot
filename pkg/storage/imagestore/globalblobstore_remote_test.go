@@ -272,6 +272,37 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		So(data, ShouldResemble, content)
 	})
 
+	Convey("After the cache is lost, the dedupe walk lets the sweep reclaim the payload once its repos let go", t,
+		func() {
+			dir := t.TempDir()
+			imgStore, _ := newRemoteDedupeStoreAt(dir)
+			ctx := context.Background()
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+				So(err, ShouldBeNil)
+			}
+
+			// no push before the walk: only the walk can record the payload in the fresh cache
+			freshCache := newBoltCacheAbs(t.TempDir())
+			imgStore = imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, freshCache, nil, nil)
+
+			repoA := imgStore.BlobPath("repo-a", digest)
+			repoB := imgStore.BlobPath("repo-b", digest)
+			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+			So(imgStore.RunDedupeForDigest(ctx, digest, true, []string{repoA, repoB}), ShouldBeNil)
+
+			So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
+			So(imgStore.DeleteBlob("repo-b", digest), ShouldBeNil)
+
+			So(sweep(imgStore, 0), ShouldBeNil)
+
+			_, err := os.Stat(globalBlobPath)
+			So(os.IsNotExist(err), ShouldBeTrue)
+		})
+
 	Convey("Failing to drop a remote repo copy's ownership does not fail its delete", t, func() {
 		dir := t.TempDir()
 		boltCache := newBoltCacheAbs(dir)
@@ -292,6 +323,59 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		refs, err := boltCache.GetReferences(digest)
 		So(err, ShouldBeNil)
 		So(refs, ShouldResemble, []string{imgStore.BlobPath("repo-a", digest)})
+	})
+}
+
+func TestRemoteDedupeWalkPromotesRepoOrigin(t *testing.T) {
+	Convey("The dedupe walk moves a manifest pushed after the upgrade into the global blobstore", t, func() {
+		dir := t.TempDir()
+		ctx := context.Background()
+		imgStore, cacheDriver := newRemoteDedupeStoreAt(dir)
+
+		// the same image in two repos: its manifest is written to each repo, never to the blobstore
+		img := image.CreateRandomImage()
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			So(image.WriteImageToFileSystem(img, repo, "tag", storage.StoreController{DefaultStore: imgStore}),
+				ShouldBeNil)
+		}
+
+		manifestDigest := img.Digest()
+		repoA := imgStore.BlobPath("repo-a", manifestDigest)
+		repoB := imgStore.BlobPath("repo-b", manifestDigest)
+		globalManifestPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, manifestDigest)
+
+		body, err := os.ReadFile(repoA)
+		So(err, ShouldBeNil)
+
+		// the walk a restart runs
+		So(imgStore.RunDedupeForDigest(ctx, manifestDigest, true, []string{repoA, repoB}), ShouldBeNil)
+
+		data, err := os.ReadFile(globalManifestPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, body)
+
+		origin, err := cacheDriver.GetBlob(manifestDigest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalManifestPath)
+
+		for _, repoPath := range []string{repoA, repoB} {
+			info, err := os.Stat(repoPath)
+			So(err, ShouldBeNil)
+			So(info.Size(), ShouldEqual, 0)
+		}
+
+		// deleting the copy that held the content leaves the other repo's manifest readable; by
+		// digest, so that no index entry keeps the manifest blob
+		So(imgStore.DeleteImageManifest(ctx, "repo-a", manifestDigest.String(), false), ShouldBeNil)
+
+		_, err = os.Stat(repoA)
+		So(os.IsNotExist(err), ShouldBeTrue)
+
+		So(sweep(imgStore, 0), ShouldBeNil)
+
+		got, _, _, err := imgStore.GetImageManifest("repo-b", "tag")
+		So(err, ShouldBeNil)
+		So(got, ShouldResemble, body)
 	})
 }
 

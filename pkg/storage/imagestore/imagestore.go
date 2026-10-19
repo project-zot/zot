@@ -4750,6 +4750,122 @@ func (is *ImageStore) getOriginalBlob(digest godigest.Digest, duplicateBlobs []s
 	return originalBlob, nil
 }
 
+// globalBlobstoreOrigin returns the global blobstore copy of digest when it has content, recorded
+// as the digest's origin and in the reference index, or "" when there is none. That copy is the
+// origin every repo copy is linked to. The walk lists repo copies only, so without this the first
+// one with content would be made the origin instead, as in earlier releases: on local storage,
+// where every copy is a hardlink with content, that happened on each walk. The empty digest, whose
+// copies are all zero-size, keeps the old selection.
+func (is *ImageStore) globalBlobstoreOrigin(digest godigest.Digest) (string, error) {
+	if digest.Validate() != nil {
+		return "", nil //nolint:nilerr // an invalid digest has no global blobstore copy to link to
+	}
+
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+	binfo, err := is.storeDriver.Stat(globalBlobPath)
+	if errclass.IsStorageObjectMissing(err) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	if binfo.Size() == 0 {
+		return "", nil
+	}
+
+	// a local cache records paths relative to the root: compare the path it names
+	if origin, err := is.cache.GetBlob(digest); err != nil || is.cacheRecordPath(origin) != globalBlobPath {
+		if err := is.cache.SetOrigin(digest, globalBlobPath); err != nil {
+			return "", err
+		}
+	}
+
+	// After a lost cache the payload is known to the reference index only through this walk:
+	// without the record, deleting its last repo copy leaves no reclaim marker and the sweep never
+	// deletes it.
+	if err := is.lifecycle.PutBlobRef(digest, globalBlobPath); err != nil {
+		return "", err
+	}
+
+	return globalBlobPath, nil
+}
+
+/*
+promoteToGlobalBlobstore copies a copy of digest that holds its content into the global blobstore,
+records that payload as the origin and in the reference index, and returns its path, or "" when no
+copy holds the content. The walk then links every repo copy to it. Content that never went through
+the blobstore, such as a manifest pushed after the upgrade, which is written to its repo, would
+otherwise get a repo copy as its origin and the other repos' copies as placeholders of it. Deleting
+that manifest removes the origin without a hand-off, and remotely the placeholders lose their
+content. The empty digest, whose copies are all zero-size, keeps the old selection.
+*/
+func (is *ImageStore) promoteToGlobalBlobstore(digest godigest.Digest, duplicateBlobs []string) (string, error) {
+	// an invalid digest has no blobstore path, and the empty digest keeps the old selection
+	if digest.Validate() != nil || isEmptyContentDigest(digest) {
+		return "", nil //nolint:nilerr // not an error: there is nothing to promote
+	}
+
+	candidate, err := is.getOriginalBlob(digest, duplicateBlobs)
+	if err != nil {
+		if errors.Is(err, zerr.ErrBlobNotFound) {
+			// every copy is a placeholder: the walk looks for their origin as before
+			return "", nil
+		}
+
+		return "", err
+	}
+
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+	if path.Clean(candidate) == path.Clean(globalBlobPath) {
+		return globalBlobPath, is.cache.SetOrigin(digest, globalBlobPath)
+	}
+
+	candidateInfo, err := is.storeDriver.Stat(candidate)
+	if err != nil {
+		return "", mapStorageErr(err)
+	}
+
+	// recorded first, as for a first push: a sweep's claim on the digest makes this fail
+	if err := is.lifecycle.PutBlobRef(digest, globalBlobPath); err != nil {
+		return "", err
+	}
+
+	if err := is.storeDriver.EnsureDir(path.Dir(globalBlobPath)); err != nil {
+		return "", err
+	}
+
+	// a copy (a hardlink locally): the candidate stays readable until the walk links it below
+	if err := is.lifecycle.PromoteCandidate(candidate, globalBlobPath, candidateInfo.Size()); err != nil {
+		return "", err
+	}
+
+	// every copy is about to be linked to the payload, which must hold all the content first
+	globalInfo, err := is.storeDriver.Stat(globalBlobPath)
+	if err != nil {
+		return "", mapStorageErr(err)
+	}
+
+	if globalInfo.Size() != candidateInfo.Size() {
+		is.log.Error().Str("src", candidate).Str("dst", globalBlobPath).Int64("size", globalInfo.Size()).
+			Int64("expectedSize", candidateInfo.Size()).Str("component", "dedupe").
+			Msg("global blobstore copy has the wrong size")
+
+		return "", zerr.ErrBadBlob
+	}
+
+	if err := is.cache.SetOrigin(digest, globalBlobPath); err != nil {
+		return "", err
+	}
+
+	is.log.Info().Str("digest", digest.String()).Str("src", candidate).Str("component", "dedupe").
+		Msg("copied a repo origin into the global blobstore")
+
+	return globalBlobPath, nil
+}
+
 func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, duplicateBlobs []string) error {
 	if is.isCacheNil() {
 		is.log.Error().Err(zerr.ErrDedupeRebuild).Msg("failed to dedupe blobs, no cache driver found")
@@ -4759,7 +4875,20 @@ func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, d
 
 	is.log.Info().Str("digest", digest.String()).Str("component", "dedupe").Msg("deduping blobs for digest")
 
-	var originalBlob string
+	originalBlob, err := is.globalBlobstoreOrigin(digest)
+	if err != nil {
+		return err
+	}
+
+	if originalBlob == "" {
+		originalBlob, err = is.promoteToGlobalBlobstore(digest, duplicateBlobs)
+		if err != nil {
+			is.log.Error().Err(err).Str("digest", digest.String()).Str("component", "dedupe").
+				Msg("failed to copy a repo origin into the global blobstore")
+
+			return err
+		}
+	}
 
 	// rebuild from dedupe false to true
 	for _, blobPath := range duplicateBlobs {

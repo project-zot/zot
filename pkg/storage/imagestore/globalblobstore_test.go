@@ -427,6 +427,12 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, content)
 
+		So(imgStore.RunDedupeForDigest(context.Background(), digest, true, repoPaths[1:]), ShouldBeNil)
+
+		record, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(path.Join(dir, record), ShouldEqual, globalBlobPath)
+
 		data, err = imgStore.GetBlobContent("repo-b", digest)
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, content)
@@ -475,6 +481,72 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 
 		_, err = os.Stat(globalManifestPath)
 		So(os.IsNotExist(err), ShouldBeTrue)
+	})
+}
+
+func TestDedupeWalkKeepsGlobalBlobstoreOrigin(t *testing.T) {
+	Convey("The local dedupe walk keeps the global blobstore copy as the origin", t, func() {
+		content := []byte("dedupe-walk-origin")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+
+		cacheDriver := newBoltCacheAbs(dir)
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, local.New(true), cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		repoPaths := []string{}
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			repoPaths = append(repoPaths, imgStore.BlobPath(repo, digest))
+		}
+
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		// every repo copy is a hardlink with content, which the walk once took for an origin
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+		origin, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+	})
+
+	Convey("The walk leaves an origin a relative-path cache already records alone", t, func() {
+		content := []byte("dedupe-walk-relative-origin")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+
+		relCache, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
+			RootDir: dir, Name: "cache", UseRelPaths: true,
+		}, zlog.NewTestLogger())
+		So(err, ShouldBeNil)
+
+		// any change of origin fails the walk: the record is already the payload's
+		cacheDriver := &failingSetOriginCache{Cache: relCache, failures: 1}
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, local.New(true), cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		repoPaths := []string{}
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			repoPaths = append(repoPaths, imgStore.BlobPath(repo, digest))
+		}
+
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+		So(cacheDriver.failures, ShouldEqual, 1)
+
+		origin, err := relCache.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(path.Join(dir, origin), ShouldEqual, imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest))
 	})
 }
 
