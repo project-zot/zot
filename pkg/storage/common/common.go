@@ -1247,6 +1247,9 @@ func (gen *DedupeTaskGenerator) checkCompletion(run *restoreRunState) {
 // aborts the walk after some repositories have already been collected (see
 // pkg/storage/gcs/nextrepo_walk_abort_test.go). GetAllBlobs treats a missing blobs
 // directory as empty for that one repository, so it cannot curtail the whole result.
+//
+// A path may be a digest-shaped directory, as GetAllBlobs does not Stat: RunDedupeForDigest, which
+// stats each path anyway, skips those.
 func BlobPathsByDigest(imgStore storageTypes.ImageStore, repos []string, log zlog.Logger,
 ) ([]godigest.Digest, map[godigest.Digest][]string, error) {
 	digests := []godigest.Digest{}
