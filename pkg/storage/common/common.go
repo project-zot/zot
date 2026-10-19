@@ -1151,13 +1151,14 @@ func IsEmptyLayersError(err error) bool {
 // in-flight, Reset() keeps the same instance so their onDone callbacks can still drive
 // checkCompletion for this run.
 type restoreRunState struct {
-	// pendingTaskCount counts restore tasks generated for this run that have not yet
-	// completed successfully. It is incremented when a task is generated and decremented
-	// only by onDone, which a task calls on success (see dedupeTask.DoWork). A failed task
-	// is therefore never decremented, so the count intentionally never reaches zero again
-	// for this run, preventing checkCompletion from firing OnRunComplete after a failure.
+	// pendingTaskCount counts tasks generated for this run that have not finished yet. It is
+	// incremented when a task is generated and decremented by onDone, which a task calls
+	// whether it succeeds or fails (see dedupeTask.DoWork).
 	pendingTaskCount atomic.Int64
-	// completeOnce ensures OnRunComplete is called at most once for this run.
+	// failed is set when a task of this run fails: once every task has finished, the run
+	// calls OnRunFailed instead of OnRunComplete.
+	failed atomic.Bool
+	// completeOnce ensures OnRunComplete, or OnRunFailed, is called at most once for this run.
 	completeOnce sync.Once
 	// done is set to true once all tasks for this run have been generated. It is read
 	// both by IsDone() on the scheduler goroutine and by checkCompletion() from onDone
@@ -1189,6 +1190,10 @@ type DedupeTaskGenerator struct {
 	// both kinds use it to signal the image store that blob deletes may proceed
 	// (see ImageStore.deleteBlob).
 	OnRunComplete func()
+	// OnRunFailed is called exactly once after all tasks of a run have finished, at least one
+	// of them having failed. OnRunComplete is not called for such a run; the caller can run
+	// the generator again (see scheduler.RunGeneratorNow), which starts a new run.
+	OnRunFailed func()
 	// run holds the completion-tracking state for the current run. onDone closures
 	// capture the *restoreRunState pointer directly and operate on it independently
 	// of any later Reset(). It is an atomic.Pointer because checkCompletion() compares
@@ -1217,24 +1222,38 @@ func (gen *DedupeTaskGenerator) getRun() *restoreRunState {
 
 // All restore tasks for this run have been generated AND all of them have completed successfully.
 func (gen *DedupeTaskGenerator) checkCompletion(run *restoreRunState) {
-	if gen.OnRunComplete != nil &&
-		run.done.Load() &&
-		run.pendingTaskCount.Load() == 0 {
-		// Dispatch asynchronously so the executor goroutine that triggered completion
-		// isn't blocked on the marker write, which may be a slow S3 PUT.
-		run.completeOnce.Do(func() {
-			go func() {
-				defer func() {
-					if r := recover(); r != nil {
-						gen.Log.Error().Interface("panic", r).Str("component", "dedupe").
-							Msg("panic in OnRunComplete")
-					}
-				}()
-
-				gen.OnRunComplete()
-			}()
-		})
+	if !gen.tracksCompletion() || !run.done.Load() || run.pendingTaskCount.Load() != 0 {
+		return
 	}
+
+	callback, name := gen.OnRunComplete, "OnRunComplete"
+	if run.failed.Load() {
+		callback, name = gen.OnRunFailed, "OnRunFailed"
+	}
+
+	// Dispatch asynchronously so the executor goroutine that triggered completion
+	// isn't blocked on the marker write, which may be a slow S3 PUT.
+	run.completeOnce.Do(func() {
+		if callback == nil {
+			return
+		}
+
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					gen.Log.Error().Interface("panic", r).Str("component", "dedupe").
+						Msg("panic in " + name)
+				}
+			}()
+
+			callback()
+		}()
+	})
+}
+
+// tracksCompletion reports whether the generator counts its tasks to tell when a run ends.
+func (gen *DedupeTaskGenerator) tracksCompletion() bool {
+	return gen.OnRunComplete != nil || gen.OnRunFailed != nil
 }
 
 // BlobPathsByDigest groups every blob path in the given repositories by digest, using one
@@ -1285,6 +1304,15 @@ func (gen *DedupeTaskGenerator) Next() (scheduler.Task, error) {
 	var err error
 
 	run := gen.getRun()
+
+	/* The scheduler calls Next again only for a new pass, a periodic rerun or RunGeneratorNow,
+	once a run has generated all its tasks: start that pass with its own completion state. Tasks
+	of the old run still in flight report to the state they captured, and a failed run's state
+	is never reused, so its failure cannot keep the new pass from completing. */
+	if run.done.Load() {
+		run = &restoreRunState{}
+		gen.run.Store(run)
+	}
 
 	/* at first run get from storage currently found repositories so that we skip the ones that gets synced/uploaded
 	while this generator runs, there are deduped/restored inline, no need to run dedupe/restore again */
@@ -1345,13 +1373,17 @@ func (gen *DedupeTaskGenerator) Next() (scheduler.Task, error) {
 		return nil, nil //nolint:nilnil
 	}
 
-	// Track each task so completion fires only after all of them succeed.
-	var onDone func()
+	// Track each task so completion fires only after all of them finish.
+	var onDone func(succeeded bool)
 
-	if gen.OnRunComplete != nil {
+	if gen.tracksCompletion() {
 		run.pendingTaskCount.Add(1)
 
-		onDone = func() {
+		onDone = func(succeeded bool) {
+			if !succeeded {
+				run.failed.Store(true)
+			}
+
 			if run.pendingTaskCount.Add(-1) == 0 {
 				gen.checkCompletion(run)
 			}
@@ -1378,7 +1410,7 @@ func (gen *DedupeTaskGenerator) Reset() {
 	// their onDone callbacks can still drive checkCompletion to fire OnRunComplete
 	// once they finish; replacing gen.run here would otherwise make that run's
 	// completion unobservable forever.
-	if gen.OnRunComplete == nil || (run.done.Load() && run.pendingTaskCount.Load() == 0) {
+	if !gen.tracksCompletion() || (run.done.Load() && run.pendingTaskCount.Load() == 0) {
 		gen.run.Store(&restoreRunState{})
 	}
 
@@ -1398,12 +1430,13 @@ type dedupeTask struct {
 	duplicateBlobs []string
 	dedupe         bool
 	log            zlog.Logger
-	// onDone is called when this task succeeds; nil when completion isn't tracked.
-	onDone func()
+	// onDone is called when this task finishes, with whether it succeeded; nil when completion
+	// isn't tracked.
+	onDone func(succeeded bool)
 }
 
 func newDedupeTask(imgStore storageTypes.ImageStore, digest godigest.Digest, dedupe bool,
-	duplicateBlobs []string, log zlog.Logger, onDone func(),
+	duplicateBlobs []string, log zlog.Logger, onDone func(succeeded bool),
 ) *dedupeTask {
 	return &dedupeTask{
 		imgStore:       imgStore,
@@ -1416,6 +1449,14 @@ func newDedupeTask(imgStore storageTypes.ImageStore, digest godigest.Digest, ded
 }
 
 func (dt *dedupeTask) DoWork(ctx context.Context) error {
+	succeeded := false
+
+	// Signal that the task finished, also on a failure or a panic, so the generator can tell
+	// when the run is over and whether every task succeeded.
+	if dt.onDone != nil {
+		defer func() { dt.onDone(succeeded) }()
+	}
+
 	// run task
 	err := dt.imgStore.RunDedupeForDigest(ctx, dt.digest, dt.dedupe, dt.duplicateBlobs) //nolint: contextcheck
 	if err != nil {
@@ -1426,10 +1467,7 @@ func (dt *dedupeTask) DoWork(ctx context.Context) error {
 		return err
 	}
 
-	// Signal successful completion so the generator can track when all restores are done.
-	if dt.onDone != nil {
-		dt.onDone()
-	}
+	succeeded = true
 
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
+	"zotregistry.dev/zot/v2/pkg/storage/imagestore"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
@@ -79,6 +80,7 @@ func TestRemoteDedupeWalkOwnership(t *testing.T) {
 
 			peer := openRemoteTestStore(dir, true, cacheDriver, local.New(true))
 			So(peer, ShouldNotBeNil)
+			imagestore.FinishDedupeWalk(peer)
 
 			// the peer's sweep finishes while the walk's copy is staged, before it is published
 			hookDriver := &moveHookDriver{Driver: local.New(true), destPath: globalBlobPath, before: func() {
@@ -95,6 +97,7 @@ func TestRemoteDedupeWalkOwnership(t *testing.T) {
 			So(data, ShouldResemble, content)
 
 			// the payload kept its record, so it is reclaimed once its owners are gone instead of leaking
+			imagestore.FinishDedupeWalk(store)
 
 			for _, repo := range []string{"repo-b", "repo-c"} {
 				So(store.DeleteBlob(repo, digest), ShouldBeNil)
@@ -133,6 +136,7 @@ func TestRemoteDedupeWalkOwnership(t *testing.T) {
 		store := openRemoteTestStore(dir, true, newBoltCacheAbs(t.TempDir()), local.New(true))
 		So(store, ShouldNotBeNil)
 		So(store.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+		imagestore.FinishDedupeWalk(store)
 
 		// a push of the right content publishes the payload again
 		_, _, err := store.FullBlobUpload(ctx, "repo-c", bytes.NewReader(content), digest)

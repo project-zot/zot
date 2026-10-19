@@ -31,3 +31,31 @@ func SetLinkerClaimWait(store storageTypes.ImageStore, wait time.Duration) {
 	lifecycle, _ := imgStore.lifecycle.(*remoteSharedBlobLifecycle)
 	lifecycle.claimWait = wait
 }
+
+// FinishDedupeWalk marks the startup dedupe walk done, as its OnRunComplete does, for tests that
+// run single digests through RunDedupeForDigest instead of the whole walk.
+func FinishDedupeWalk(store storageTypes.ImageStore) {
+	imgStore, _ := store.(*ImageStore)
+	imgStore.dedupeRebuildDone.Store(true)
+	imgStore.blobRefsRebuilt.Store(true)
+}
+
+// SetDedupeWalkRetry sets how long a failed dedupe walk of store waits before running again.
+func SetDedupeWalkRetry(store storageTypes.ImageStore, base, maxDelay time.Duration) {
+	imgStore, _ := store.(*ImageStore)
+	imgStore.dedupeWalkRetryBase, imgStore.dedupeWalkRetryMax = base, maxDelay
+}
+
+// DedupeWalkRetryDelay is dedupeWalkRetryDelay.
+func DedupeWalkRetryDelay(store storageTypes.ImageStore, failedRuns int64) time.Duration {
+	imgStore, _ := store.(*ImageStore)
+
+	return imgStore.dedupeWalkRetryDelay(failedRuns)
+}
+
+// BlobRefsRebuilt reports whether the reclaim sweep's gate is open.
+func BlobRefsRebuilt(store storageTypes.ImageStore) bool {
+	imgStore, _ := store.(*ImageStore)
+
+	return imgStore.blobRefsRebuilt.Load()
+}

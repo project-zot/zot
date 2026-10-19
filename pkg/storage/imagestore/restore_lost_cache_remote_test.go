@@ -65,6 +65,7 @@ func TestRestoreWithLostCacheReclaimsPayload(t *testing.T) {
 		_, err := os.Stat(markerPath)
 		So(err, ShouldBeNil)
 
+		imagestore.FinishDedupeWalk(store)
 		So(sweep(store, 0), ShouldBeNil)
 
 		_, err = os.Stat(globalBlobPath)

@@ -67,9 +67,17 @@ type ImageStore struct {
 	// dedupeRebuildDone is set once RunDedupeBlobs has walked all blobs, i.e. the
 	// cache accounts for every pre-existing blob; see deleteBlob.
 	dedupeRebuildDone atomic.Bool
+	// blobRefsRebuilt is set once this process has seen every repo copy recorded in the
+	// reference index: by a full upgrade pass, or by the startup dedupe walk. Until then the
+	// reclaim sweep does nothing; see ReclaimGlobalBlobs.
+	blobRefsRebuilt atomic.Bool
 	// upgradeInvalidated is set once a store that does not dedupe into the global blobstore has
 	// removed the migration marker, or found none; see ensureUpgradeInvalidated.
 	upgradeInvalidated atomic.Bool
+	// dedupeWalkRetryBase and dedupeWalkRetryMax bound how long a failed dedupe walk waits
+	// before running again; see dedupeWalkRetryDelay.
+	dedupeWalkRetryBase time.Duration
+	dedupeWalkRetryMax  time.Duration
 }
 
 // isCacheNil reports whether is.cache is unusable: either the interface itself is nil,
@@ -118,6 +126,9 @@ func NewImageStore(rootDir string, cacheDir string, dedupe, commit bool, log zlo
 		compat:        compat,
 		events:        recorder,
 		uploads:       newUploadSessionRegistry(),
+
+		dedupeWalkRetryBase: defaultDedupeWalkRetryBase,
+		dedupeWalkRetryMax:  defaultDedupeWalkRetryMax,
 	}
 
 	lifecycleDeps := blobLifecycleDeps{storeDriver: storeDriver, rootDir: rootDir, metrics: metrics, log: log}
@@ -4329,9 +4340,31 @@ func (is *ImageStore) reclaimGlobalBlob(digest godigest.Digest, repoPath string)
 	}
 }
 
-// ReclaimGlobalBlobs deletes the global blobstore payloads no repo has owned for at least delay.
-// Only remote stores defer that to this sweep; see blobLifecycle.ReclaimGlobalBlobs.
+/*
+ReclaimGlobalBlobs deletes the global blobstore payloads no repo has owned for at least delay.
+Only remote stores defer that to this sweep; see blobLifecycle.ReclaimGlobalBlobs.
+
+It waits for the reference index to be rebuilt. The migration marker lives in storage and
+outlives the cache, so after the cache is lost or replaced the upgrade pass is skipped and the
+index knows only what has been pushed since. A push of a digest older placeholders still read
+would record just its own repo, and once that copy was deleted, a sweep would delete the
+payload from under them. The dedupe walk records every placeholder, after which the index is
+whole again.
+
+The gate is per process: it does not cover a cache that is flushed or replaced while instances
+sharing it keep running, since an instance whose walk finished before then would go on
+sweeping. Follow-up: keep the readiness in the cache itself, as an epoch the walk takes when it
+starts and marks rebuilt when it finishes, unless the epoch changed meanwhile, so that losing
+the cache stops every instance's sweep at once. That would also spare an ordinary restart the
+wait for the walk.
+*/
 func (is *ImageStore) ReclaimGlobalBlobs(ctx context.Context, delay time.Duration) error {
+	if !is.blobRefsRebuilt.Load() {
+		is.log.Debug().Msg("skipping global blob reclaim until the dedupe walk has rebuilt the reference index")
+
+		return nil
+	}
+
 	return is.lifecycle.ReclaimGlobalBlobs(ctx, delay)
 }
 
@@ -5466,8 +5499,10 @@ func (is *ImageStore) RunDedupeBlobs(interval time.Duration, sch *scheduler.Sche
 				is.log.Info().Str("component", "dedupe").
 					Msg("restore-complete marker present, skipping dedupe restore scan")
 
-				// storage holds no deduped blobs, so deletes are safe without a walk
+				// storage holds no deduped blobs, so deletes are safe without a walk, and there
+				// are no placeholders for the reference index to miss
 				is.dedupeRebuildDone.Store(true)
+				is.blobRefsRebuilt.Store(true)
 
 				return
 			}
@@ -5487,8 +5522,10 @@ func (is *ImageStore) RunDedupeBlobs(interval time.Duration, sch *scheduler.Sche
 	}
 
 	generator.OnRunComplete = func() {
-		// walk finished: deferred blob deletes may proceed (see deleteBlob)
+		// walk finished: deferred blob deletes may proceed (see deleteBlob), and so may the
+		// reclaim sweep (see ReclaimGlobalBlobs)
 		is.dedupeRebuildDone.Store(true)
+		is.blobRefsRebuilt.Store(true)
 
 		if is.dedupe {
 			return
@@ -5504,7 +5541,49 @@ func (is *ImageStore) RunDedupeBlobs(interval time.Duration, sch *scheduler.Sche
 		}
 	}
 
+	/* A failed task leaves the run incomplete, and the gates above closed: for a one-shot walk,
+	for the life of the process, so even payloads no repo uses would never be reclaimed. Run the
+	walk again, a new run with its own completion tracking, backing off while it keeps failing.
+	The gates still open only once a whole walk succeeds. */
+	var failedRuns atomic.Int64
+
+	generator.OnRunFailed = func() {
+		delay := is.dedupeWalkRetryDelay(failedRuns.Add(1))
+
+		is.log.Warn().Str("component", "dedupe").Dur("retryIn", delay).
+			Msg("dedupe walk failed for some digests, running it again")
+
+		time.AfterFunc(delay, func() {
+			if !sch.RunGeneratorNow(generator) {
+				is.log.Info().Str("component", "dedupe").
+					Msg("dedupe walk not run again, the scheduler is shutting down")
+			}
+		})
+	}
+
 	sch.SubmitGenerator(generator, interval, scheduler.MediumPriority)
+}
+
+// How long a failed dedupe walk waits before running again, at first and at most.
+const (
+	defaultDedupeWalkRetryBase = time.Minute
+	defaultDedupeWalkRetryMax  = time.Hour
+)
+
+// dedupeWalkRetryDelay returns how long to wait before running the dedupe walk again after its
+// failedRuns-th failed run in a row: the delay doubles with each failed run, up to the maximum.
+func (is *ImageStore) dedupeWalkRetryDelay(failedRuns int64) time.Duration {
+	delay := is.dedupeWalkRetryBase
+
+	for range failedRuns - 1 {
+		if delay >= is.dedupeWalkRetryMax/2 { //nolint:mnd
+			return is.dedupeWalkRetryMax
+		}
+
+		delay *= 2 //nolint:mnd
+	}
+
+	return min(delay, is.dedupeWalkRetryMax)
 }
 
 func (is *ImageStore) PopulateStorageMetrics(interval time.Duration, sch *scheduler.Scheduler) {
