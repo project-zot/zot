@@ -293,6 +293,7 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 
 			So(imgStore.RunDedupeForDigest(ctx, digest, true, []string{repoA, repoB}), ShouldBeNil)
+			imagestore.FinishDedupeWalk(imgStore)
 
 			So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
 			So(imgStore.DeleteBlob("repo-b", digest), ShouldBeNil)
