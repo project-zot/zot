@@ -99,7 +99,7 @@ func TestS3DeleteBlobUploadErrors(t *testing.T) {
 				},
 			}
 			store := imagestore.NewImageStore("/store", "", false, false, log.NewTestLogger(),
-				monitoring.NewNopMetricServer(), nil, s3.New(backend), nil, nil, nil)
+				monitoring.NewNopMetricServer(), nil, s3.New(withoutMigrationMarker(backend)), nil, nil, nil)
 			err := store.DeleteBlobUpload("repo", "upload")
 			require.ErrorIs(t, err, test.wantErr)
 			assert.Equal(t, test.wantWriter, opened)

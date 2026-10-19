@@ -106,6 +106,22 @@ func (is *ImageStore) upgradeToGlobalBlobstore() error {
 		}
 	}
 
+	/* Every repo owns its digests before any payload is checked or promoted: a payload a dedupe
+	off pass left behind, with no owner and waiting for the sweep, is kept by the promotion below,
+	and another instance's sweep could otherwise delete it between that check and this pass making
+	the repo copies placeholders of it. Recording an owner waits out a sweep's claim on the digest:
+	a payload the sweep deleted meanwhile is then rebuilt by the promotion, from a copy with content.
+	The owners only keep a payload longer if this pass fails: the next pass, or a dedupe off pass,
+	settles them. */
+	for _, ref := range repoBlobRefs {
+		if err := is.lifecycle.PutBlobRef(ref.digest, ref.blobPath); err != nil {
+			is.log.Error().Err(err).Str("digest", ref.digest.String()).Str("repo", ref.repoName).
+				Msg("failed to record repo blob ownership during upgrade")
+
+			return err
+		}
+	}
+
 	markerOnlyDigests := 0
 
 	for digest, candidate := range candidates {
@@ -131,15 +147,7 @@ func (is *ImageStore) upgradeToGlobalBlobstore() error {
 			return err
 		}
 
-		// The repo owns the payload before its copy gives up the content, so that a failure in
-		// between leaves a copy with content, never a placeholder nothing owns.
-		if err := is.lifecycle.PutBlobRef(ref.digest, ref.blobPath); err != nil {
-			is.log.Error().Err(err).Str("digest", ref.digest.String()).Str("repo", ref.repoName).
-				Msg("failed to record repo blob ownership during upgrade")
-
-			return err
-		}
-
+		// the repo owns the payload already (see above), before its copy gives up the content
 		globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, ref.digest)
 
 		if err := is.lifecycle.RemoveMigratedRepoBlob(globalBlobPath, ref.blobPath); err != nil {
@@ -242,6 +250,52 @@ func (is *ImageStore) completeBlobstoreUpgrade(markerPath string, promotedDigest
 	}
 
 	is.writeBlobstoreMigrationMarker(markerPath)
+
+	return nil
+}
+
+/*
+ensureUpgradeInvalidated removes the migration marker of a store that does not dedupe into the
+global blobstore, before its first write of a plain repo copy: an upload or a manifest committed
+to a repo, or a copy the restore walk gives its content back. With dedupe off the store leaves the
+upgraded layout that way, and on remote storage the sweep then reclaims the payloads no repo owns
+any more. Were the marker kept, turning dedupe back on would skip the upgrade, and the dedupe walk
+would make a repo copy the origin of any digest with no global blobstore copy, the layout of
+earlier releases. The store tries when it opens, and does not fail the open: a store without
+dedupe never needed its storage reachable to start. Until a try succeeds, every such write tries
+again first, and fails if the marker cannot be removed. Concurrent tries are harmless: each
+looks, then deletes, and a marker already gone is success.
+*/
+func (is *ImageStore) ensureUpgradeInvalidated() error {
+	if is.upgradeInvalidated.Load() {
+		return nil
+	}
+
+	if err := is.invalidateBlobstoreUpgrade(); err != nil {
+		is.log.Error().Err(err).Msg("failed to remove the global blobstore migration marker")
+
+		return err
+	}
+
+	is.upgradeInvalidated.Store(true)
+
+	return nil
+}
+
+// invalidateBlobstoreUpgrade removes the migration marker; see ensureUpgradeInvalidated.
+func (is *ImageStore) invalidateBlobstoreUpgrade() error {
+	markerPath := path.Join(is.rootDir, storageConstants.BlobstoreMigratedMarker)
+
+	// Most stores never had a marker: look before deleting so opening one writes nothing. A failed
+	// look still tries the delete, which then decides.
+	if _, err := is.storeDriver.Stat(markerPath); errclass.IsStorageObjectMissing(err) {
+		return nil
+	}
+
+	err := is.storeDriver.Delete(markerPath)
+	if err != nil && !errclass.IsStorageObjectMissing(err) {
+		return err
+	}
 
 	return nil
 }

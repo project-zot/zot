@@ -86,6 +86,15 @@ func (d upgradedStoreDriver) Stat(ctx context.Context, statPath string) (driver.
 	return d.StorageDriver.Stat(ctx, statPath)
 }
 
+// Delete drops the marker, which only this wrapper holds, as a store opened with dedupe off does.
+func (d upgradedStoreDriver) Delete(ctx context.Context, deletePath string) error {
+	if path.Base(deletePath) == storageConstants.BlobstoreMigratedMarker {
+		return nil
+	}
+
+	return d.StorageDriver.Delete(ctx, deletePath)
+}
+
 func createMockStorage(rootDir string, cacheDir string, dedupe bool, store driver.StorageDriver,
 ) storageTypes.ImageStore {
 	log := log.NewTestLogger()
