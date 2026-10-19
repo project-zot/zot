@@ -272,6 +272,37 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		So(data, ShouldResemble, content)
 	})
 
+	Convey("After the cache is lost, the dedupe walk lets the sweep reclaim the payload once its repos let go", t,
+		func() {
+			dir := t.TempDir()
+			imgStore, _ := newRemoteDedupeStoreAt(dir)
+			ctx := context.Background()
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+				So(err, ShouldBeNil)
+			}
+
+			// no push before the walk: only the walk can record the payload in the fresh cache
+			freshCache := newBoltCacheAbs(t.TempDir())
+			imgStore = imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, freshCache, nil, nil)
+
+			repoA := imgStore.BlobPath("repo-a", digest)
+			repoB := imgStore.BlobPath("repo-b", digest)
+			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+			So(imgStore.RunDedupeForDigest(ctx, digest, true, []string{repoA, repoB}), ShouldBeNil)
+
+			So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
+			So(imgStore.DeleteBlob("repo-b", digest), ShouldBeNil)
+
+			So(sweep(imgStore, 0), ShouldBeNil)
+
+			_, err := os.Stat(globalBlobPath)
+			So(os.IsNotExist(err), ShouldBeTrue)
+		})
+
 	Convey("Failing to drop a remote repo copy's ownership does not fail its delete", t, func() {
 		dir := t.TempDir()
 		boltCache := newBoltCacheAbs(dir)
