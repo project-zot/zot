@@ -173,6 +173,207 @@ func TestRestoreRemoteGlobalBlobstore(t *testing.T) {
 	})
 }
 
+func TestReenablingDedupeUpgradesAgain(t *testing.T) {
+	content := []byte("reenable-dedupe-content")
+	digest := godigest.FromBytes(content)
+
+	for _, backend := range []struct {
+		name      string
+		newDriver func() storageTypes.Driver
+	}{
+		{"local", func() storageTypes.Driver { return local.New(true) }},
+		{"remote", func() storageTypes.Driver { return &remoteNamedDriver{Driver: local.New(true)} }},
+	} {
+		Convey("Turning dedupe off, then on again, brings back the "+backend.name+" global blobstore", t, func() {
+			dir := t.TempDir()
+			cacheDriver := newBoltCacheAbs(dir)
+			ctx := context.Background()
+
+			openStore := func(dedupe bool) storageTypes.ImageStore {
+				return imagestore.NewImageStore(dir, dir, dedupe, true, zlog.NewTestLogger(),
+					monitoring.NewNopMetricServer(), nil, backend.newDriver(), cacheDriver, nil, nil)
+			}
+
+			dedupedStore := openStore(true)
+			So(dedupedStore, ShouldNotBeNil)
+
+			repoPaths := []string{}
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				_, _, err := dedupedStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+				So(err, ShouldBeNil)
+
+				repoPaths = append(repoPaths, dedupedStore.BlobPath(repo, digest))
+			}
+
+			globalBlobPath := dedupedStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+			// with dedupe off the copies get their content back, and a remote payload is reclaimed
+			store := openStore(false)
+			So(store, ShouldNotBeNil)
+			So(store.RunDedupeForDigest(ctx, digest, false, repoPaths), ShouldBeNil)
+			So(sweep(store, 0), ShouldBeNil)
+
+			_, err := os.Stat(path.Join(dir, storageConstants.BlobstoreMigratedMarker))
+			So(errors.Is(err, os.ErrNotExist), ShouldBeTrue)
+
+			// with dedupe on again the upgrade runs, rather than the walk picking a repo copy as origin
+			store = openStore(true)
+			So(store, ShouldNotBeNil)
+			So(store.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+			data, err := os.ReadFile(globalBlobPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+
+			origin, err := cacheDriver.GetBlob(digest)
+			So(err, ShouldBeNil)
+			So(origin, ShouldEqual, globalBlobPath)
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				data, err := store.GetBlobContent(repo, digest)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+			}
+		})
+	}
+
+	for _, backend := range []struct {
+		name      string
+		newDriver func() storageTypes.Driver
+	}{
+		{"local", func() storageTypes.Driver { return local.New(true) }},
+		{"remote", func() storageTypes.Driver { return &remoteNamedDriver{Driver: local.New(true)} }},
+	} {
+		// The restore walk of an empty store has nothing to restore; turning dedupe off must still
+		// make the next start with dedupe on upgrade what was pushed meanwhile.
+		Convey("An empty "+backend.name+" store pushed to with dedupe off is upgraded when it is turned on", t,
+			func() {
+				dir := t.TempDir()
+				cacheDriver := newBoltCacheAbs(dir)
+				ctx := context.Background()
+				marker := path.Join(dir, storageConstants.BlobstoreMigratedMarker)
+
+				openStore := func(dedupe bool) storageTypes.ImageStore {
+					return imagestore.NewImageStore(dir, dir, dedupe, true, zlog.NewTestLogger(),
+						monitoring.NewNopMetricServer(), nil, backend.newDriver(), cacheDriver, nil, nil)
+				}
+
+				So(openStore(true), ShouldNotBeNil)
+
+				_, err := os.Stat(marker)
+				So(err, ShouldBeNil)
+
+				store := openStore(false)
+				So(store, ShouldNotBeNil)
+
+				_, err = os.Stat(marker)
+				So(errors.Is(err, os.ErrNotExist), ShouldBeTrue)
+
+				_, _, err = store.FullBlobUpload(ctx, "repo-a", bytes.NewReader(content), digest)
+				So(err, ShouldBeNil)
+
+				store = openStore(true)
+				So(store, ShouldNotBeNil)
+
+				globalBlobPath := store.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+				origin, err := cacheDriver.GetBlob(digest)
+				So(err, ShouldBeNil)
+				So(origin, ShouldEqual, globalBlobPath)
+
+				data, err := os.ReadFile(globalBlobPath)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+
+				data, err = store.GetBlobContent("repo-a", digest)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+			})
+	}
+
+	Convey("A store opened with dedupe off that cannot remove the migration marker writes no plain copy", t, func() {
+		dir := t.TempDir()
+		cacheDriver := newBoltCacheAbs(dir)
+		ctx := context.Background()
+
+		dedupedStore := newRemoteStore(dir, true, cacheDriver, local.New(true))
+		So(dedupedStore, ShouldNotBeNil)
+
+		repoPaths := []string{}
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			_, _, err := dedupedStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			repoPaths = append(repoPaths, dedupedStore.BlobPath(repo, digest))
+		}
+
+		markerPath := path.Join(dir, storageConstants.BlobstoreMigratedMarker)
+
+		var markerStuck atomic.Bool
+
+		markerStuck.Store(true)
+
+		storeDriver := &faultyDriver{Driver: local.New(true), fail: func(op, p string) bool {
+			return markerStuck.Load() && op == "Delete" && path.Base(p) == storageConstants.BlobstoreMigratedMarker
+		}}
+
+		// storage a store without dedupe cannot change is no reason to refuse to start
+		store := newRemoteStore(dir, false, cacheDriver, storeDriver)
+		So(store, ShouldNotBeNil)
+
+		otherContent := []byte("plain-copy-content")
+		otherDigest := godigest.FromBytes(otherContent)
+
+		So(store.RunDedupeForDigest(ctx, digest, false, repoPaths), ShouldNotBeNil)
+
+		_, _, err := store.FullBlobUpload(ctx, "repo-c", bytes.NewReader(otherContent), otherDigest)
+		So(err, ShouldNotBeNil)
+
+		// nothing was restored or written, no ownership dropped, and the marker is still there
+		for _, repoPath := range repoPaths {
+			binfo, err := os.Stat(repoPath)
+			So(err, ShouldBeNil)
+			So(binfo.Size(), ShouldEqual, 0)
+		}
+
+		_, err = os.Stat(store.BlobPath("repo-c", otherDigest))
+		So(errors.Is(err, os.ErrNotExist), ShouldBeTrue)
+
+		refs, err := cacheDriver.GetReferences(digest)
+		So(err, ShouldBeNil)
+		So(refs, ShouldHaveLength, 2)
+
+		_, err = os.Stat(markerPath)
+		So(err, ShouldBeNil)
+
+		// once the marker can be removed, the first write removes it and goes ahead
+		markerStuck.Store(false)
+
+		_, _, err = store.FullBlobUpload(ctx, "repo-c", bytes.NewReader(otherContent), otherDigest)
+		So(err, ShouldBeNil)
+
+		_, err = os.Stat(markerPath)
+		So(errors.Is(err, os.ErrNotExist), ShouldBeTrue)
+
+		So(store.RunDedupeForDigest(ctx, digest, false, repoPaths), ShouldBeNil)
+
+		for _, repoPath := range repoPaths {
+			data, err := os.ReadFile(repoPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+		}
+	})
+}
+
+func newRemoteStore(dir string, dedupe bool, cacheDriver storageTypes.Cache,
+	storeDriver storageTypes.Driver,
+) storageTypes.ImageStore {
+	return imagestore.NewImageStore(dir, dir, dedupe, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+		nil, &remoteNamedDriver{Driver: storeDriver}, cacheDriver, nil, nil)
+}
+
 // interleavingCache runs during once, when the first RemoveReference for path is about to happen.
 // Later calls, including ones during makes, do not wait for it.
 type interleavingCache struct {
