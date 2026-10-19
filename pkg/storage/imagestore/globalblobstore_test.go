@@ -427,6 +427,12 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, content)
 
+		So(imgStore.RunDedupeForDigest(context.Background(), digest, true, repoPaths[1:]), ShouldBeNil)
+
+		record, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(path.Join(dir, record), ShouldEqual, globalBlobPath)
+
 		data, err = imgStore.GetBlobContent("repo-b", digest)
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, content)
@@ -475,6 +481,72 @@ func TestUpgradeLocalStoreToGlobalBlobstore(t *testing.T) {
 
 		_, err = os.Stat(globalManifestPath)
 		So(os.IsNotExist(err), ShouldBeTrue)
+	})
+}
+
+func TestDedupeWalkKeepsGlobalBlobstoreOrigin(t *testing.T) {
+	Convey("The local dedupe walk keeps the global blobstore copy as the origin", t, func() {
+		content := []byte("dedupe-walk-origin")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+
+		cacheDriver := newBoltCacheAbs(dir)
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, local.New(true), cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		repoPaths := []string{}
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			repoPaths = append(repoPaths, imgStore.BlobPath(repo, digest))
+		}
+
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		// every repo copy is a hardlink with content, which the walk once took for an origin
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+		origin, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+	})
+
+	Convey("The walk leaves an origin a relative-path cache already records alone", t, func() {
+		content := []byte("dedupe-walk-relative-origin")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+
+		relCache, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
+			RootDir: dir, Name: "cache", UseRelPaths: true,
+		}, zlog.NewTestLogger())
+		So(err, ShouldBeNil)
+
+		// any change of origin fails the walk: the record is already the payload's
+		cacheDriver := &failingSetOriginCache{Cache: relCache, failures: 1}
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, local.New(true), cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		repoPaths := []string{}
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			repoPaths = append(repoPaths, imgStore.BlobPath(repo, digest))
+		}
+
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+		So(cacheDriver.failures, ShouldEqual, 1)
+
+		origin, err := relCache.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(path.Join(dir, origin), ShouldEqual, imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest))
 	})
 }
 
@@ -625,4 +697,163 @@ func (c *failingPutBlobCache) PutBlob(digest godigest.Digest, path string) error
 	}
 
 	return c.Cache.PutBlob(digest, path)
+}
+
+func TestDedupeWalkPromotesRepoCopies(t *testing.T) {
+	content := []byte("dedupe-walk-promote")
+	digest := godigest.FromBytes(content)
+
+	for _, testCase := range []struct {
+		name      string
+		newDriver func() storageTypes.Driver
+		remote    bool
+	}{
+		{"local", func() storageTypes.Driver { return local.New(true) }, false},
+		{"remote", func() storageTypes.Driver { return &remoteNamedDriver{Driver: local.New(true)} }, true},
+	} {
+		Convey("The "+testCase.name+" dedupe walk promotes a digest the global blobstore has no copy of", t, func() {
+			dir := t.TempDir()
+			ctx := context.Background()
+			cacheDriver := newBoltCacheAbs(dir)
+
+			imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, testCase.newDriver(), cacheDriver, nil, nil)
+			So(imgStore, ShouldNotBeNil)
+
+			// full copies in two repos the cache does not know, as a manifest written to its repo is
+			repoPaths := []string{imgStore.BlobPath("repo-a", digest), imgStore.BlobPath("repo-b", digest)}
+
+			for _, repoPath := range repoPaths {
+				So(os.MkdirAll(path.Dir(repoPath), storageConstants.DefaultDirPerms), ShouldBeNil)
+				So(os.WriteFile(repoPath, content, storageConstants.DefaultFilePerms), ShouldBeNil)
+			}
+
+			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+			So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+			data, err := os.ReadFile(globalBlobPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+
+			origin, err := cacheDriver.GetBlob(digest)
+			So(err, ShouldBeNil)
+			So(origin, ShouldEqual, globalBlobPath)
+
+			globalInfo, err := os.Stat(globalBlobPath)
+			So(err, ShouldBeNil)
+
+			for _, repoPath := range repoPaths {
+				repoInfo, err := os.Stat(repoPath)
+				So(err, ShouldBeNil)
+
+				if testCase.remote {
+					// a placeholder of the payload, which its repo owns
+					So(repoInfo.Size(), ShouldEqual, 0)
+				} else {
+					So(os.SameFile(globalInfo, repoInfo), ShouldBeTrue)
+				}
+			}
+
+			if testCase.remote {
+				refs, err := cacheDriver.GetReferences(digest)
+				So(err, ShouldBeNil)
+
+				for _, repoPath := range repoPaths {
+					So(refs, ShouldContain, repoPath)
+				}
+			}
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				data, err := imgStore.GetBlobContent(repo, digest)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+			}
+		})
+	}
+}
+
+func TestDedupeWalkPassesOverACorruptCopy(t *testing.T) {
+	Convey("The remote dedupe walk promotes the first copy that matches its digest", t, func() {
+		content := []byte("dedupe-walk-corrupt")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+		cacheDriver := newBoltCacheAbs(dir)
+
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		// repo-a's copy has the size of the content but not its bytes
+		corrupt := bytes.Repeat([]byte("x"), len(content))
+		repoPaths := []string{imgStore.BlobPath("repo-a", digest), imgStore.BlobPath("repo-b", digest)}
+
+		for i, blob := range [][]byte{corrupt, content} {
+			So(os.MkdirAll(path.Dir(repoPaths[i]), storageConstants.DefaultDirPerms), ShouldBeNil)
+			So(os.WriteFile(repoPaths[i], blob, storageConstants.DefaultFilePerms), ShouldBeNil)
+		}
+
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		data, err := os.ReadFile(globalBlobPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		origin, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+
+		// the corrupt copy is now a placeholder of the verified payload
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			data, err := imgStore.GetBlobContent(repo, digest)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+		}
+	})
+}
+
+func TestDedupeWalkRecordsNoCorruptOrigin(t *testing.T) {
+	Convey("The remote dedupe walk leaves a digest alone when no copy matches it", t, func() {
+		content := []byte("dedupe-walk-all-corrupt")
+		digest := godigest.FromBytes(content)
+		dir := t.TempDir()
+		ctx := context.Background()
+		cacheDriver := newBoltCacheAbs(dir)
+
+		imgStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
+		So(imgStore, ShouldNotBeNil)
+
+		// both copies have the size of the content but not its bytes
+		corrupt := [][]byte{bytes.Repeat([]byte("x"), len(content)), bytes.Repeat([]byte("y"), len(content))}
+		repoPaths := []string{imgStore.BlobPath("repo-a", digest), imgStore.BlobPath("repo-b", digest)}
+
+		for i, blob := range corrupt {
+			So(os.MkdirAll(path.Dir(repoPaths[i]), storageConstants.DefaultDirPerms), ShouldBeNil)
+			So(os.WriteFile(repoPaths[i], blob, storageConstants.DefaultFilePerms), ShouldBeNil)
+		}
+
+		// the walk completes, the digest's copies untouched and none of them recorded as the origin
+		So(imgStore.RunDedupeForDigest(ctx, digest, true, repoPaths), ShouldBeNil)
+
+		_, err := cacheDriver.GetBlob(digest)
+		So(errors.Is(err, zerr.ErrCacheMiss), ShouldBeTrue)
+
+		for i, repoPath := range repoPaths {
+			data, err := os.ReadFile(repoPath)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, corrupt[i])
+		}
+
+		// so a push of the right content still publishes it, rather than linking to a corrupt copy
+		_, _, err = imgStore.FullBlobUpload(ctx, "repo-c", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+
+		data, err := imgStore.GetBlobContent("repo-c", digest)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+	})
 }

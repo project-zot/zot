@@ -2726,6 +2726,43 @@ func mockDedupeSizesDriver(sizes map[string]int64, emptied *[]string) *mocks.Sto
 
 			return nil
 		},
+		// the walk copies a repo origin into the global blobstore: a copy of a path's size
+		ReaderFn: func(ctx context.Context, objectPath string, offset int64) (io.ReadCloser, error) {
+			size, ok := sizes[objectPath]
+			if !ok {
+				return nil, driver.PathNotFoundError{Path: objectPath}
+			}
+
+			return io.NopCloser(bytes.NewReader(make([]byte, size-offset))), nil
+		},
+		WriterFn: func(ctx context.Context, objectPath string, isAppend bool) (driver.FileWriter, error) {
+			var written int64
+
+			return &mocks.FileWriterMock{
+				WriteFn: func(buf []byte) (int, error) {
+					written += int64(len(buf))
+
+					return len(buf), nil
+				},
+				CommitFn: func() error {
+					sizes[objectPath] = written
+
+					return nil
+				},
+			}, nil
+		},
+		// the copy is staged, then moved over the global blobstore path
+		MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
+			size, ok := sizes[sourcePath]
+			if !ok {
+				return driver.PathNotFoundError{Path: sourcePath}
+			}
+
+			sizes[destPath] = size
+			delete(sizes, sourcePath)
+
+			return nil
+		},
 	}
 }
 
@@ -2764,12 +2801,18 @@ func mutableCacheOriginMock(cachedOrigin *string) *mocks.CacheMock {
 }
 
 func TestDedupeBlobsPreservesOrigin(t *testing.T) {
+	const originSize int64 = 42
+
 	testDir := t.TempDir()
-	validDigest := godigest.FromString("digest")
+	// the digest of the content mockDedupeSizesDriver serves, so that a promoted copy verifies
+	validDigest := godigest.FromBytes(make([]byte, originSize))
 	stubPath := dedupeTestBlobPath("a/img", validDigest)
 	originPath := dedupeTestBlobPath("b/img", validDigest)
 
-	const originSize int64 = 42
+	// with no global blobstore payload, the walk copies the content into one and links every
+	// repo copy to it, the old origin included: the content must reach the payload whole
+	globalPath := path.Join(testDir, storageConstants.GlobalBlobsRepo, "blobs",
+		validDigest.Algorithm().String(), validDigest.Encoded())
 
 	Convey("startup dedupe walk must not empty the content-bearing original", t, func() {
 		Convey("stub listed before origin, cache points at origin", func() {
@@ -2789,8 +2832,8 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("still replaces a second full copy with a stub", func() {
@@ -2812,10 +2855,34 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath, dupPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			So(sizes[dupPath], ShouldEqual, 0)
 			So(emptied, ShouldContain, dupPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
+		})
+
+		Convey("a failed copy into the global blobstore fails the walk and empties no copy", func() {
+			sizes := map[string]int64{
+				stubPath:   0,
+				originPath: originSize,
+			}
+			emptied := []string{}
+			driverMock := mockDedupeSizesDriver(sizes, &emptied)
+			driverMock.WriterFn = func(ctx context.Context, objectPath string, isAppend bool) (driver.FileWriter, error) {
+				return &mocks.FileWriterMock{CommitFn: func() error { return errS3 }}, nil
+			}
+
+			imgStore := createMockStorageWithMockCache(testDir, driverMock, &mocks.CacheMock{
+				GetBlobFn: func(digest godigest.Digest) (string, error) {
+					return originPath, nil
+				},
+			})
+
+			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
+				[]string{stubPath, originPath})
+			So(err, ShouldNotBeNil)
+			So(sizes[originPath], ShouldEqual, originSize)
+			So(emptied, ShouldBeEmpty)
 		})
 
 		Convey("full copy between stub and cached origin does not empty the origin", func() {
@@ -2837,10 +2904,10 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, midPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			So(sizes[midPath], ShouldEqual, 0)
 			So(emptied, ShouldContain, midPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("non-PathNotFound stat error on cached origin fails the rebuild", func() {
@@ -2996,10 +3063,12 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
+			// one to drop the missing origin: the repo copy is never recorded as the origin on the way,
+			// only the promoted payload is
 			So(deleteCalls, ShouldEqual, 1)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("PathNotFound on cached origin validation falls through to disk search", func() {
@@ -3032,8 +3101,8 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("remote rebuild does not rewrite existing stubs", func() {
@@ -3053,10 +3122,10 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			// Size-0 remote stubs are already placeholders; rebuild only repairs cache.
 			So(emptied, ShouldNotContain, stubPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("genuine empty-content digest origin is kept", func() {
@@ -3153,12 +3222,18 @@ func TestCopyBlobLinkFailure(t *testing.T) {
 }
 
 func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
+	const originSize int64 = 42
+
 	testDir := t.TempDir()
-	validDigest := godigest.FromString("digest")
+	// the digest of the content mockDedupeSizesDriver serves, so that a promoted copy verifies
+	validDigest := godigest.FromBytes(make([]byte, originSize))
 	stubPath := dedupeTestBlobPath("a/img", validDigest)
 	originPath := dedupeTestBlobPath("b/img", validDigest)
 
-	const originSize int64 = 42
+	// with no global blobstore payload, the walk copies the content into one and links every
+	// repo copy to it, the old origin included: the content must reach the payload whole
+	globalPath := path.Join(testDir, storageConstants.GlobalBlobsRepo, "blobs",
+		validDigest.Algorithm().String(), validDigest.Encoded())
 
 	Convey("dedupe rebuild repairs stale cache origin metadata", t, func() {
 		Convey("stub listed before origin, stale cache points at stub", func() {
@@ -3175,9 +3250,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("origin listed before stub still repairs stale cache origin", func() {
@@ -3194,9 +3269,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{originPath, stubPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("cache backend errors during origin repair are not treated as misses", func() {
@@ -3239,7 +3314,7 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 				originPath: originSize,
 			}
 			emptied := []string{}
-			deleteCalls := 0
+			deleted := []string{}
 
 			imgStore := createMockStorageWithMockCache(testDir, mockDedupeSizesDriver(sizes, &emptied),
 				&mocks.CacheMock{
@@ -3247,7 +3322,7 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 						return originPath, nil
 					},
 					DeleteBlobFn: func(digest godigest.Digest, objectPath string) error {
-						deleteCalls++
+						deleted = append(deleted, objectPath)
 
 						return nil
 					},
@@ -3256,8 +3331,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(deleteCalls, ShouldEqual, 0)
-			So(sizes[originPath], ShouldEqual, originSize)
+			// only the origin record moves, to the payload: the stub's entry stays
+			So(deleted, ShouldResemble, []string{originPath})
+			So(sizes[globalPath], ShouldEqual, originSize)
 		})
 
 		Convey("repairs cache origin when many stale entries are present", func() {
@@ -3312,10 +3388,10 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 			So(len(cachedPaths), ShouldBeGreaterThan, 0)
-			So(cachedPaths[0], ShouldEqual, originPath)
+			So(cachedPaths[0], ShouldEqual, globalPath)
 		})
 	})
 }

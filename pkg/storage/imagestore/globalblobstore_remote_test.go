@@ -273,6 +273,37 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		So(data, ShouldResemble, content)
 	})
 
+	Convey("After the cache is lost, the dedupe walk lets the sweep reclaim the payload once its repos let go", t,
+		func() {
+			dir := t.TempDir()
+			imgStore, _ := newRemoteDedupeStoreAt(dir)
+			ctx := context.Background()
+
+			for _, repo := range []string{"repo-a", "repo-b"} {
+				_, _, err := imgStore.FullBlobUpload(ctx, repo, bytes.NewReader(content), digest)
+				So(err, ShouldBeNil)
+			}
+
+			// no push before the walk: only the walk can record the payload in the fresh cache
+			freshCache := newBoltCacheAbs(t.TempDir())
+			imgStore = imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, &remoteNamedDriver{Driver: local.New(true)}, freshCache, nil, nil)
+
+			repoA := imgStore.BlobPath("repo-a", digest)
+			repoB := imgStore.BlobPath("repo-b", digest)
+			globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+			So(imgStore.RunDedupeForDigest(ctx, digest, true, []string{repoA, repoB}), ShouldBeNil)
+
+			So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
+			So(imgStore.DeleteBlob("repo-b", digest), ShouldBeNil)
+
+			So(sweep(imgStore, 0), ShouldBeNil)
+
+			_, err := os.Stat(globalBlobPath)
+			So(os.IsNotExist(err), ShouldBeTrue)
+		})
+
 	Convey("Failing to drop a remote repo copy's ownership does not fail its delete", t, func() {
 		dir := t.TempDir()
 		boltCache := newBoltCacheAbs(dir)
@@ -293,6 +324,59 @@ func TestRemoteGlobalBlobstore(t *testing.T) {
 		refs, err := boltCache.GetReferences(digest)
 		So(err, ShouldBeNil)
 		So(refs, ShouldResemble, []string{imgStore.BlobPath("repo-a", digest)})
+	})
+}
+
+func TestRemoteDedupeWalkPromotesRepoOrigin(t *testing.T) {
+	Convey("The dedupe walk moves a manifest pushed after the upgrade into the global blobstore", t, func() {
+		dir := t.TempDir()
+		ctx := context.Background()
+		imgStore, cacheDriver := newRemoteDedupeStoreAt(dir)
+
+		// the same image in two repos: its manifest is written to each repo, never to the blobstore
+		img := image.CreateRandomImage()
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			So(image.WriteImageToFileSystem(img, repo, "tag", storage.StoreController{DefaultStore: imgStore}),
+				ShouldBeNil)
+		}
+
+		manifestDigest := img.Digest()
+		repoA := imgStore.BlobPath("repo-a", manifestDigest)
+		repoB := imgStore.BlobPath("repo-b", manifestDigest)
+		globalManifestPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, manifestDigest)
+
+		body, err := os.ReadFile(repoA)
+		So(err, ShouldBeNil)
+
+		// the walk a restart runs
+		So(imgStore.RunDedupeForDigest(ctx, manifestDigest, true, []string{repoA, repoB}), ShouldBeNil)
+
+		data, err := os.ReadFile(globalManifestPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, body)
+
+		origin, err := cacheDriver.GetBlob(manifestDigest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalManifestPath)
+
+		for _, repoPath := range []string{repoA, repoB} {
+			info, err := os.Stat(repoPath)
+			So(err, ShouldBeNil)
+			So(info.Size(), ShouldEqual, 0)
+		}
+
+		// deleting the copy that held the content leaves the other repo's manifest readable; by
+		// digest, so that no index entry keeps the manifest blob
+		So(imgStore.DeleteImageManifest(ctx, "repo-a", manifestDigest.String(), false), ShouldBeNil)
+
+		_, err = os.Stat(repoA)
+		So(os.IsNotExist(err), ShouldBeTrue)
+
+		So(sweep(imgStore, 0), ShouldBeNil)
+
+		got, _, _, err := imgStore.GetImageManifest("repo-b", "tag")
+		So(err, ShouldBeNil)
+		So(got, ShouldResemble, body)
 	})
 }
 
@@ -427,6 +511,128 @@ func newBoltCacheAbs(dir string) storageTypes.Cache {
 	So(err, ShouldBeNil)
 
 	return cacheDriver
+}
+
+func TestDedupeWalkPublishesOnlyAVerifiedPayload(t *testing.T) {
+	content := []byte("walk-promotion-fails-content")
+	digest := godigest.FromBytes(content)
+
+	Convey("A walk whose promotion fails leaves no repo copy recorded as the origin", t, func() {
+		dir := t.TempDir()
+		cacheDriver := newBoltCacheAbs(dir)
+		ctx := context.Background()
+
+		globalBlobPath := path.Join(dir, storageConstants.GlobalBlobsRepo, "blobs", digest.Algorithm().String(),
+			digest.Encoded())
+
+		var failPromotion atomic.Bool
+
+		failPromotion.Store(true)
+
+		storeDriver := &faultyDriver{Driver: local.New(true), fail: func(op, p string) bool {
+			return failPromotion.Load() && op == "Move" && p == globalBlobPath
+		}}
+
+		store := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+			nil, &remoteNamedDriver{Driver: storeDriver}, cacheDriver, nil, nil)
+		So(store, ShouldNotBeNil)
+
+		// a copy with content the cache does not know, as a lost cache leaves
+		repoCopy := store.BlobPath("repo-a", digest)
+		So(os.MkdirAll(path.Dir(repoCopy), 0o755), ShouldBeNil)
+		So(os.WriteFile(repoCopy, content, 0o600), ShouldBeNil)
+
+		So(store.RunDedupeForDigest(ctx, digest, true, []string{repoCopy}), ShouldNotBeNil)
+
+		// not the repo copy: a push would link its placeholder to it
+		origin, err := cacheDriver.GetBlob(digest)
+		So(origin, ShouldNotEqual, repoCopy)
+
+		if err == nil {
+			So(origin, ShouldEqual, globalBlobPath)
+		}
+
+		// the next walk promotes it, and only then is the payload the origin
+		failPromotion.Store(false)
+		So(store.RunDedupeForDigest(ctx, digest, true, []string{repoCopy}), ShouldBeNil)
+
+		origin, err = cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+
+		data, err := store.GetBlobContent("repo-a", digest)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+	})
+}
+
+func TestDedupeWalkRechecksPayloadOnceOwned(t *testing.T) {
+	content := []byte("walk-peer-sweep-content")
+	digest := godigest.FromBytes(content)
+
+	Convey("A walk rebuilds a payload a peer's sweep deleted before the walk owned it", t, func() {
+		dir := t.TempDir()
+		cacheDriver := newBoltCacheAbs(dir)
+		ctx := context.Background()
+
+		seedStore := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+			nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
+		So(seedStore, ShouldNotBeNil)
+
+		_, _, err := seedStore.FullBlobUpload(ctx, "repo-a", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+
+		globalBlobPath := seedStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		// repo-b holds the content itself, as a copy from a time dedupe was off, and owns nothing
+		repoB := seedStore.BlobPath("repo-b", digest)
+		So(os.MkdirAll(path.Dir(repoB), 0o755), ShouldBeNil)
+		So(os.WriteFile(repoB, content, 0o600), ShouldBeNil)
+
+		// repo-a's copy goes: the payload is unowned, and waits for the sweep
+		So(seedStore.DeleteBlob("repo-a", digest), ShouldBeNil)
+
+		peer := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+			nil, &remoteNamedDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
+		So(peer, ShouldNotBeNil)
+
+		// the peer sweeps after the walk found the payload, before the walk owns it
+		var swept atomic.Bool
+
+		storeDriver := &faultyDriver{Driver: local.New(true), fail: func(op, p string) bool {
+			if op == "Stat" && p == repoB && swept.CompareAndSwap(false, true) {
+				So(sweep(peer, 0), ShouldBeNil)
+
+				_, err := os.Stat(globalBlobPath)
+				So(os.IsNotExist(err), ShouldBeTrue)
+			}
+
+			return false
+		}}
+
+		store := imagestore.NewImageStore(dir, dir, true, true, zlog.NewTestLogger(), monitoring.NewNopMetricServer(),
+			nil, &remoteNamedDriver{Driver: storeDriver}, cacheDriver, nil, nil)
+		So(store, ShouldNotBeNil)
+
+		So(store.RunDedupeForDigest(ctx, digest, true, []string{repoB}), ShouldBeNil)
+		So(swept.Load(), ShouldBeTrue)
+
+		// repo-b is a placeholder of a payload that holds the content
+		data, err := os.ReadFile(globalBlobPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		data, err = store.GetBlobContent("repo-b", digest)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		// owned now, so the peer's next sweep keeps it
+		So(sweep(peer, 0), ShouldBeNil)
+
+		data, err = store.GetBlobContent("repo-b", digest)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+	})
 }
 
 // sweepOnOwn runs a peer's sweep just before the store records path as an owner of a digest, so

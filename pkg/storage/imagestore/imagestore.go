@@ -1027,6 +1027,10 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 // whose file other repos share and holds only the blobstore's read lock.
 var errSharedManifestRepair = errors.New("shared manifest repair needs the blobstore write lock")
 
+// errNoVerifiedCopy is the dedupe walk's promotion finding copies with content, none of which
+// matches the digest: the walk leaves the digest alone (see dedupeBlobs).
+var errNoVerifiedCopy = errors.New("no copy with content matches the digest")
+
 // putImageManifest is PutImageManifest. blobstoreWrite takes the blobstore's write lock instead of
 // its read lock (or none), for a repair of shared content.
 func (is *ImageStore) putImageManifest(ctx context.Context, repo, reference, mediaType string, //nolint: gocyclo,cyclop
@@ -4692,6 +4696,27 @@ func (is *ImageStore) getOriginalBlobFromDisk(digest godigest.Digest, duplicateB
 }
 
 func (is *ImageStore) getOriginalBlob(digest godigest.Digest, duplicateBlobs []string) (string, error) {
+	originalBlob, err := is.selectOriginalBlob(digest, duplicateBlobs)
+	if err != nil {
+		return originalBlob, err
+	}
+
+	// PutBlob never replaces an existing origin entry. After rejecting an empty copy
+	// (or recovering via disk search), point the cache at the validated content path.
+	if !is.isCacheNil() {
+		if err := is.cache.SetOrigin(digest, originalBlob); err != nil {
+			return originalBlob, err
+		}
+	}
+
+	is.log.Info().Str("originalBlob", originalBlob).Str("component", "dedupe").Msg("found original blob")
+
+	return originalBlob, nil
+}
+
+// selectOriginalBlob returns the copy of digest that holds its content and getOriginalBlob makes
+// the origin, without recording it as the origin.
+func (is *ImageStore) selectOriginalBlob(digest godigest.Digest, duplicateBlobs []string) (string, error) {
 	var originalBlob string
 
 	var err error
@@ -4743,20 +4768,279 @@ func (is *ImageStore) getOriginalBlob(digest godigest.Digest, duplicateBlobs []s
 		}
 	}
 
-	// PutBlob never replaces an existing origin entry. After rejecting an empty copy
-	// (or recovering via disk search), point the cache at the validated content path.
-	if !is.isCacheNil() {
-		if err := is.cache.SetOrigin(digest, originalBlob); err != nil {
-			return originalBlob, err
-		}
-	}
-
-	is.log.Info().Str("originalBlob", originalBlob).Str("component", "dedupe").Msg("found original blob")
-
 	return originalBlob, nil
 }
 
+// globalBlobstoreOrigin returns the global blobstore copy of digest when it has content, recorded
+// as the digest's origin and in the reference index, or "" when there is none. That copy is the
+// origin every repo copy is linked to. The walk lists repo copies only, so without this the first
+// one with content would be made the origin instead, as in earlier releases: on local storage,
+// where every copy is a hardlink with content, that happened on each walk. The empty digest, whose
+// copies are all zero-size, keeps the old selection.
+func (is *ImageStore) globalBlobstoreOrigin(digest godigest.Digest) (string, error) {
+	if digest.Validate() != nil {
+		return "", nil //nolint:nilerr // an invalid digest has no global blobstore copy to link to
+	}
+
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+	binfo, err := is.storeDriver.Stat(globalBlobPath)
+	if errclass.IsStorageObjectMissing(err) {
+		return "", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	if binfo.Size() == 0 {
+		return "", nil
+	}
+
+	// a local cache records paths relative to the root: compare the path it names
+	if origin, err := is.cache.GetBlob(digest); err != nil || is.cacheRecordPath(origin) != globalBlobPath {
+		if err := is.cache.SetOrigin(digest, globalBlobPath); err != nil {
+			return "", err
+		}
+	}
+
+	// After a lost cache the payload is known to the reference index only through this walk:
+	// without the record, deleting its last repo copy leaves no reclaim marker and the sweep never
+	// deletes it.
+	if err := is.lifecycle.PutBlobRef(digest, globalBlobPath); err != nil {
+		return "", err
+	}
+
+	return globalBlobPath, nil
+}
+
+/*
+promoteToGlobalBlobstore copies a copy of digest that holds its content into the global blobstore,
+records that payload as the origin and in the reference index, and returns its path, or "" when no
+copy holds the content. The walk then links every repo copy to it. Content that never went through
+the blobstore, such as a manifest pushed after the upgrade, which is written to its repo, would
+otherwise get a repo copy as its origin and the other repos' copies as placeholders of it. Deleting
+that manifest removes the origin without a hand-off, and remotely the placeholders lose their
+content. The empty digest, whose copies are all zero-size, keeps the old selection.
+*/
+func (is *ImageStore) promoteToGlobalBlobstore(digest godigest.Digest, duplicateBlobs []string) (string, error) {
+	// an invalid digest has no blobstore path, and the empty digest keeps the old selection
+	if digest.Validate() != nil || isEmptyContentDigest(digest) {
+		return "", nil //nolint:nilerr // not an error: there is nothing to promote
+	}
+
+	/* Selected, not recorded as the origin: only the payload, once promoted and verified, is.
+	Recorded before a promotion that then failed, a repo copy would stay the origin, a later push
+	would link its placeholder to it, and deleting that copy would leave the placeholder without
+	content. */
+	candidate, err := is.selectOriginalBlob(digest, duplicateBlobs)
+	if err != nil {
+		if errors.Is(err, zerr.ErrBlobNotFound) {
+			// every copy is a placeholder: the walk looks for their origin as before
+			return "", nil
+		}
+
+		return "", err
+	}
+
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+	if path.Clean(candidate) == path.Clean(globalBlobPath) {
+		return globalBlobPath, is.cache.SetOrigin(digest, globalBlobPath)
+	}
+
+	/* The candidate's repo owns the digest before the payload is recorded as present, which waits
+	out a sweep's claim on it: recording the payload alone does not keep a sweep away. A peer's sweep
+	acting on an old reclaim marker could otherwise finish while the copy is staged, dropping the
+	digest's record; the payload published after would then have owners but no record of being
+	present, and deleting the last owner would leave no reclaim marker, so it would never go. */
+	if err := is.lifecycle.PutBlobRef(digest, candidate); err != nil {
+		return "", err
+	}
+
+	// recorded as present before it is published: a sweep only ever claims a payload the index records
+	if err := is.lifecycle.PutBlobRef(digest, globalBlobPath); err != nil {
+		return "", err
+	}
+
+	if err := is.storeDriver.EnsureDir(path.Dir(globalBlobPath)); err != nil {
+		return "", err
+	}
+
+	/* The selected copy first, then every other copy with content. One whose bytes do not match
+	the digest is passed over for the next: failing instead would fail the digest, and with it the
+	walk's completion, for one corrupt copy. Should none match, errNoVerifiedCopy: the walk must
+	not record a copy it could not verify as the origin either. */
+	rejected := false
+
+	for _, copyPath := range append([]string{candidate}, duplicateBlobs...) {
+		if copyPath != candidate && path.Clean(copyPath) == path.Clean(candidate) {
+			continue
+		}
+
+		promoted, err := is.promoteRepoCopy(digest, copyPath, globalBlobPath)
+		if errors.Is(err, zerr.ErrBadBlob) {
+			is.log.Warn().Str("digest", digest.String()).Str("path", copyPath).Str("component", "dedupe").
+				Msg("repo copy does not match its digest, not promoting it")
+
+			rejected = true
+
+			continue
+		}
+
+		if err != nil || promoted {
+			if err != nil {
+				return "", err
+			}
+
+			return globalBlobPath, nil
+		}
+	}
+
+	if rejected {
+		return "", errNoVerifiedCopy
+	}
+
+	return "", nil
+}
+
+// promoteRepoCopy makes the repo copy at copyPath the global blobstore payload at globalBlobPath,
+// verified, and records it as the origin. It reports false when the copy has gone or holds no
+// content, and ErrBadBlob when its bytes do not match digest.
+func (is *ImageStore) promoteRepoCopy(digest godigest.Digest, copyPath, globalBlobPath string) (bool, error) {
+	copyInfo, err := is.storeDriver.Stat(copyPath)
+	if err != nil {
+		// deleted since it was listed, as in the loop of dedupeBlobs
+		if errclass.IsStorageObjectMissing(err) {
+			return false, nil
+		}
+
+		return false, mapStorageErr(err)
+	}
+
+	if lacksContent(digest, copyInfo.Size()) {
+		return false, nil
+	}
+
+	// a copy (a hardlink locally): the repo copy stays readable until the walk links it
+	if err := is.lifecycle.PromoteCandidate(copyPath, globalBlobPath, copyInfo.Size()); err != nil {
+		return false, err
+	}
+
+	// every copy is about to be linked to the payload, which must hold all the content first
+	globalInfo, err := is.storeDriver.Stat(globalBlobPath)
+	if err != nil {
+		return false, mapStorageErr(err)
+	}
+
+	if globalInfo.Size() != copyInfo.Size() {
+		is.log.Error().Str("src", copyPath).Str("dst", globalBlobPath).Int64("size", globalInfo.Size()).
+			Int64("expectedSize", copyInfo.Size()).Str("component", "dedupe").
+			Msg("global blobstore copy has the wrong size")
+
+		return false, zerr.ErrBadBlob
+	}
+
+	if err := is.cache.SetOrigin(digest, globalBlobPath); err != nil {
+		return false, err
+	}
+
+	is.log.Info().Str("digest", digest.String()).Str("src", copyPath).Str("component", "dedupe").
+		Msg("copied a repo origin into the global blobstore")
+
+	return true, nil
+}
+
+/*
+ownedPayload checks, once a repo copy owns digest, that originalBlob, when it is the global
+blobstore payload, still holds the content, rebuilds it if it went, and returns the origin to link
+copies to. The walk finds the payload before any copy owns it: another instance's sweep could
+delete it meanwhile, and recording the ownership would still succeed once that sweep's claim is
+gone. Once a copy owns the payload no sweep takes it, so one check, after the first ownership is
+recorded and before any copy is linked to it, is enough.
+*/
+func (is *ImageStore) ownedPayload(digest godigest.Digest, originalBlob string, duplicateBlobs []string,
+) (string, error) {
+	if digest.Validate() != nil {
+		return originalBlob, nil //nolint:nilerr // an invalid digest has no global blobstore copy
+	}
+
+	globalBlobPath := is.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+	if path.Clean(originalBlob) != path.Clean(globalBlobPath) {
+		return originalBlob, nil
+	}
+
+	binfo, err := is.storeDriver.Stat(globalBlobPath)
+	if err == nil && !lacksContent(digest, binfo.Size()) {
+		return originalBlob, nil
+	}
+
+	if err != nil && !errclass.IsStorageObjectMissing(err) {
+		return "", mapStorageErr(err)
+	}
+
+	is.log.Warn().Str("digest", digest.String()).Str("component", "dedupe").
+		Msg("global blobstore copy went before the walk owned it, rebuilding it")
+
+	rebuilt, err := is.promoteToGlobalBlobstore(digest, duplicateBlobs)
+	if err != nil {
+		return "", err
+	}
+
+	if rebuilt == "" {
+		// no copy holds the content: nothing may be linked to the payload
+		return "", zerr.ErrBlobNotFound
+	}
+
+	return rebuilt, nil
+}
+
+/*
+dedupeBlobs links every copy of digest in duplicateBlobs to its global blobstore payload, which it
+promotes from a copy first if needed. When copies hold content but none matches the digest, the
+digest is left as it is: made the origin, a corrupt copy would have every copy linked to it, and
+a later push of the right content would take its size for a match and link to it too, rather than
+publish its own. The walk goes on, so its completion is not held up by one corrupt digest.
+*/
 func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, duplicateBlobs []string) error {
+	err := is.dedupeDigestCopies(ctx, digest, duplicateBlobs)
+	if errors.Is(err, errNoVerifiedCopy) {
+		is.log.Error().Str("digest", digest.String()).Strs("paths", duplicateBlobs).Str("component", "dedupe").
+			Msg("no copy matches its digest, leaving them as they are until the blob is pushed again")
+
+		/* Left as they are, but owned as the walk owns every copy: it rebuilds the reference index,
+		and the sweep runs once it is done. A placeholder among the copies needs the payload a
+		push of the right content publishes again, and unowned, it would lose it to the sweep
+		once that push's copy is deleted. */
+		return is.ownExistingCopies(digest, duplicateBlobs)
+	}
+
+	return err
+}
+
+// ownExistingCopies records each of blobPaths that still exists as an owner of digest.
+func (is *ImageStore) ownExistingCopies(digest godigest.Digest, blobPaths []string) error {
+	for _, blobPath := range blobPaths {
+		if _, err := is.storeDriver.Stat(blobPath); err != nil {
+			// deleted since it was listed: its delete dropped any ownership
+			if errclass.IsStorageObjectMissing(err) {
+				continue
+			}
+
+			return mapStorageErr(err)
+		}
+
+		if err := is.lifecycle.PutBlobRef(digest, blobPath); err != nil {
+			is.log.Error().Err(err).Str("path", blobPath).Str("component", "dedupe").Msg("failed to own blob")
+
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (is *ImageStore) dedupeDigestCopies(ctx context.Context, digest godigest.Digest, duplicateBlobs []string,
+) error {
 	if is.isCacheNil() {
 		is.log.Error().Err(zerr.ErrDedupeRebuild).Msg("failed to dedupe blobs, no cache driver found")
 
@@ -4765,7 +5049,23 @@ func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, d
 
 	is.log.Info().Str("digest", digest.String()).Str("component", "dedupe").Msg("deduping blobs for digest")
 
-	var originalBlob string
+	originalBlob, err := is.globalBlobstoreOrigin(digest)
+	if err != nil {
+		return err
+	}
+
+	if originalBlob == "" {
+		originalBlob, err = is.promoteToGlobalBlobstore(digest, duplicateBlobs)
+		if err != nil {
+			is.log.Error().Err(err).Str("digest", digest.String()).Str("component", "dedupe").
+				Msg("failed to copy a repo origin into the global blobstore")
+
+			return err
+		}
+	}
+
+	// the payload is checked once, after the first ownership below (see ownedPayload)
+	payloadChecked := false
 
 	// rebuild from dedupe false to true
 	for _, blobPath := range duplicateBlobs {
@@ -4821,6 +5121,14 @@ func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, d
 				return err
 			}
 
+			if !payloadChecked {
+				payloadChecked = true
+
+				if originalBlob, err = is.ownedPayload(digest, originalBlob, duplicateBlobs); err != nil {
+					return err
+				}
+			}
+
 		// A copy without content that is not a placeholder is corrupt: it can be neither the
 		// origin nor skipped, so find the origin, then link it over the copy to repair it.
 		case lacksContent(digest, binfo.Size()):
@@ -4845,6 +5153,14 @@ func (is *ImageStore) dedupeBlobs(ctx context.Context, digest godigest.Digest, d
 			// owned before the copy gives up its content, as for a placeholder above
 			if err := is.lifecycle.PutBlobRef(digest, blobPath); err != nil {
 				return err
+			}
+
+			if !payloadChecked {
+				payloadChecked = true
+
+				if originalBlob, err = is.ownedPayload(digest, originalBlob, duplicateBlobs); err != nil {
+					return err
+				}
 			}
 
 			if originalBlob != "" {
