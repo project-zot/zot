@@ -78,6 +78,12 @@ func TestRestoreRemoteGlobalBlobstore(t *testing.T) {
 		So(refs, ShouldBeEmpty)
 		So(exists(markerPath(dir)), ShouldBeTrue)
 
+		// the sweep waits for the walk this test runs one digest of
+		So(sweep(store, 0), ShouldBeNil)
+		So(exists(globalBlobPath), ShouldBeTrue)
+
+		imagestore.FinishDedupeWalk(store)
+
 		So(sweep(store, 0), ShouldBeNil)
 		So(exists(globalBlobPath), ShouldBeFalse)
 
@@ -149,6 +155,7 @@ func TestRestoreRemoteGlobalBlobstore(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(refs, ShouldResemble, []string{repoPaths[1]})
 
+			imagestore.FinishDedupeWalk(store)
 			So(sweep(store, 0), ShouldBeNil)
 			So(exists(globalBlobPath), ShouldBeTrue)
 
@@ -212,6 +219,7 @@ func TestReenablingDedupeUpgradesAgain(t *testing.T) {
 			store := openStore(false)
 			So(store, ShouldNotBeNil)
 			So(store.RunDedupeForDigest(ctx, digest, false, repoPaths), ShouldBeNil)
+			imagestore.FinishDedupeWalk(store)
 			So(sweep(store, 0), ShouldBeNil)
 
 			_, err := os.Stat(path.Join(dir, storageConstants.BlobstoreMigratedMarker))
