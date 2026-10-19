@@ -67,6 +67,9 @@ type ImageStore struct {
 	// dedupeRebuildDone is set once RunDedupeBlobs has walked all blobs, i.e. the
 	// cache accounts for every pre-existing blob; see deleteBlob.
 	dedupeRebuildDone atomic.Bool
+	// upgradeInvalidated is set once a store that does not dedupe into the global blobstore has
+	// removed the migration marker, or found none; see ensureUpgradeInvalidated.
+	upgradeInvalidated atomic.Bool
 }
 
 // isCacheNil reports whether is.cache is unusable: either the interface itself is nil,
@@ -135,6 +138,11 @@ func NewImageStore(rootDir string, cacheDir string, dedupe, commit bool, log zlo
 
 			return nil
 		}
+	} else if err := imgStore.ensureUpgradeInvalidated(); err != nil {
+		// Not fatal: storage may be unreachable at startup, which a store without dedupe never
+		// required. The first write of a plain repo copy retries, and fails while it cannot.
+		log.Warn().Err(err).Str("rootDir", rootDir).
+			Msg("failed to invalidate global blobstore upgrade, retrying before the first write")
 	}
 
 	return imgStore
@@ -1111,6 +1119,12 @@ func (is *ImageStore) PutImageManifest(ctx context.Context, repo, reference, med
 	}
 
 	if needsWrite {
+		if !is.dedupe || is.isCacheNil() {
+			if err = is.ensureUpgradeInvalidated(); err != nil {
+				return "", "", err
+			}
+		}
+
 		// Prefer in-place write for digest blobs so that every copy linked to this one
 		// shares the repair (see blobLifecycle on WriteFile).
 		nbytes, writeErr := is.storeDriver.WriteFile(contentPath, body)
@@ -1969,6 +1983,10 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 			return err
 		}
 	} else {
+		if err := is.ensureUpgradeInvalidated(); err != nil {
+			return err
+		}
+
 		if err := is.storeDriver.Move(src, dst); err != nil {
 			is.log.Error().Err(err).Str("src", src).Str("dstDigest", dstDigest.String()).
 				Str("dst", dst).Msg("failed to finish blob")
@@ -2116,6 +2134,10 @@ func (is *ImageStore) FullBlobUpload(ctx context.Context, repo string, body io.R
 			return "", -1, err
 		}
 	} else {
+		if err := is.ensureUpgradeInvalidated(); err != nil {
+			return "", -1, err
+		}
+
 		if err := is.storeDriver.Move(src, dst); err != nil {
 			is.log.Error().Err(err).Str("src", src).Str("dstDigest", dstDigest.String()).
 				Str("dst", dst).Msg("failed to finish blob")
@@ -4744,6 +4766,11 @@ a placeholder that was not one when the caller looked, recreated by such a mount
 read here, under the lock. A failure to drop the ownership only leaves the payload around longer.
 */
 func (is *ImageStore) restoreRepoCopy(digest godigest.Digest, originalBlob, blobPath string, buf []byte) error {
+	// both the write and the dropped ownership leave the upgraded layout
+	if err := is.ensureUpgradeInvalidated(); err != nil {
+		return err
+	}
+
 	// the payload read from must stay put while this copy is written
 	defer is.rlockBlobstoreAndLockRepo(is.repoOfBlobPath(blobPath))()
 

@@ -246,6 +246,52 @@ func (is *ImageStore) completeBlobstoreUpgrade(markerPath string, promotedDigest
 	return nil
 }
 
+/*
+ensureUpgradeInvalidated removes the migration marker of a store that does not dedupe into the
+global blobstore, before its first write of a plain repo copy: an upload or a manifest committed
+to a repo, or a copy the restore walk gives its content back. With dedupe off the store leaves the
+upgraded layout that way, and on remote storage the sweep then reclaims the payloads no repo owns
+any more. Were the marker kept, turning dedupe back on would skip the upgrade, and the dedupe walk
+would make a repo copy the origin of any digest with no global blobstore copy, the layout of
+earlier releases. The store tries when it opens, and does not fail the open: a store without
+dedupe never needed its storage reachable to start. Until a try succeeds, every such write tries
+again first, and fails if the marker cannot be removed. Concurrent tries are harmless: each
+looks, then deletes, and a marker already gone is success.
+*/
+func (is *ImageStore) ensureUpgradeInvalidated() error {
+	if is.upgradeInvalidated.Load() {
+		return nil
+	}
+
+	if err := is.invalidateBlobstoreUpgrade(); err != nil {
+		is.log.Error().Err(err).Msg("failed to remove the global blobstore migration marker")
+
+		return err
+	}
+
+	is.upgradeInvalidated.Store(true)
+
+	return nil
+}
+
+// invalidateBlobstoreUpgrade removes the migration marker; see ensureUpgradeInvalidated.
+func (is *ImageStore) invalidateBlobstoreUpgrade() error {
+	markerPath := path.Join(is.rootDir, storageConstants.BlobstoreMigratedMarker)
+
+	// Most stores never had a marker: look before deleting so opening one writes nothing. A failed
+	// look still tries the delete, which then decides.
+	if _, err := is.storeDriver.Stat(markerPath); errclass.IsStorageObjectMissing(err) {
+		return nil
+	}
+
+	err := is.storeDriver.Delete(markerPath)
+	if err != nil && !errclass.IsStorageObjectMissing(err) {
+		return err
+	}
+
+	return nil
+}
+
 // writeBlobstoreMigrationMarker records a completed upgrade at the store root, so later starts
 // skip the scan. Failing to write it only means the next start scans again.
 func (is *ImageStore) writeBlobstoreMigrationMarker(markerPath string) {
