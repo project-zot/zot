@@ -343,6 +343,10 @@ func TestDriver(t *testing.T) {
 			storeMock.MoveFn = func(ctx context.Context, sourcePath, destPath string) error {
 				return nil
 			}
+			// a completed move has deleted its source
+			storeMock.StatFn = func(ctx context.Context, path string) (driver.FileInfo, error) {
+				return nil, driver.PathNotFoundError{Path: path, DriverName: "azure"}
+			}
 			err := azureDriver.Move("/src", "/dst")
 			So(err, ShouldBeNil)
 		})

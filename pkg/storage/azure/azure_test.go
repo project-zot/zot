@@ -140,5 +140,33 @@ func TestAzureDriverIntegration(t *testing.T) {
 
 			So(driver.Delete(obj), ShouldBeNil)
 		})
+		/* Placeholders are BlockBlobs (Link is PutContent), while WriteFile and Writer create
+		AppendBlobs: content staged with WriteFile, as a dedupe-off restore does, must still move
+		onto a placeholder. Azurite does not enforce Azure's refusal of a destination of another
+		blob type, which TestMoveOntoOtherBlobType covers. */
+		Convey("Move replaces a placeholder of another blob type", func() {
+			src := "/zot-move-type/origin"
+			placeholder := "/zot-move-type/placeholder"
+			staged := "/zot-move-type/staged"
+			payload := []byte("content moved onto a placeholder")
+
+			_, err := driver.WriteFile(src, payload)
+			So(err, ShouldBeNil)
+			So(driver.Link(src, placeholder), ShouldBeNil)
+
+			_, err = driver.WriteFile(staged, payload)
+			So(err, ShouldBeNil)
+			So(driver.Move(staged, placeholder), ShouldBeNil)
+
+			got, err := driver.ReadFile(placeholder)
+			So(err, ShouldBeNil)
+			So(got, ShouldResemble, payload)
+
+			_, err = driver.Stat(staged)
+			So(err, ShouldNotBeNil)
+
+			So(driver.Delete(src), ShouldBeNil)
+			So(driver.Delete(placeholder), ShouldBeNil)
+		})
 	})
 }

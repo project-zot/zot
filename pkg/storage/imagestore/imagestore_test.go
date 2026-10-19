@@ -861,7 +861,7 @@ func TestRemoveIdleRepositoryDriverFailures(t *testing.T) {
 
 		newMockStore := func(storeMock *mocks.StorageDriverMock) storageTypes.ImageStore {
 			return imagestore.NewImageStore(rootDir, "", false, false, log, metrics, nil,
-				gcs.New(storeMock), nil, nil, nil)
+				gcs.New(withoutMigrationMarker(storeMock)), nil, nil, nil)
 		}
 
 		dirInfo := func() driver.FileInfo {
@@ -1060,7 +1060,7 @@ func TestRemoveIdleRepositoryPruneFailures(t *testing.T) {
 
 		newMockStore := func(storeMock *mocks.StorageDriverMock) storageTypes.ImageStore {
 			return imagestore.NewImageStore(rootDir, "", false, false, log, metrics, nil,
-				gcs.New(storeMock), nil, nil, nil)
+				gcs.New(withoutMigrationMarker(storeMock)), nil, nil, nil)
 		}
 
 		dirInfo := func() driver.FileInfo {
@@ -1313,6 +1313,22 @@ func TestRemoveIdleRepositoryPruneFailures(t *testing.T) {
 			So(removed, ShouldBeFalse)
 		})
 	})
+}
+
+// withoutMigrationMarker makes a mock driver report the global blobstore migration marker missing.
+// A store opened with dedupe off removes a marker it finds, and a mock answering every Stat with an
+// object would otherwise see that delete among the ones its test counts.
+func withoutMigrationMarker(storeMock *mocks.StorageDriverMock) *mocks.StorageDriverMock {
+	original := *storeMock
+	storeMock.StatFn = func(ctx context.Context, statPath string) (driver.FileInfo, error) {
+		if path.Base(statPath) == storageConstants.BlobstoreMigratedMarker {
+			return nil, driver.PathNotFoundError{Path: statPath}
+		}
+
+		return original.Stat(ctx, statPath)
+	}
+
+	return storeMock
 }
 
 func TestRemoveIdleRepositoryLayoutEdges(t *testing.T) {
@@ -1910,7 +1926,7 @@ func TestCheckBlobWithSize(t *testing.T) {
 		}
 
 		store := imagestore.NewImageStore(rootDir, "", false, false, log, metrics, nil,
-			gcs.New(storeMock), nil, nil, nil)
+			gcs.New(withoutMigrationMarker(storeMock)), nil, nil, nil)
 		So(store, ShouldNotBeNil)
 
 		ctx := context.Background()
@@ -2348,7 +2364,7 @@ func TestGetNextRepositoriesLastRepoProbe(t *testing.T) {
 				},
 			}
 			store := imagestore.NewImageStore(rootDir, "", false, false, log, metrics, nil,
-				gcs.New(storeMock), nil, nil, nil)
+				gcs.New(withoutMigrationMarker(storeMock)), nil, nil, nil)
 
 			_, _, err := store.GetNextRepositories("../outside", 10, acceptAll)
 			So(err, ShouldBeNil)
@@ -2953,7 +2969,7 @@ func TestFullBlobUploadStagingCleanup(t *testing.T) {
 		var deleted []string
 
 		store := imagestore.NewImageStore(rootDir, "", false, false, log, metrics, nil,
-			gcs.New(&mocks.StorageDriverMock{
+			gcs.New(withoutMigrationMarker(&mocks.StorageDriverMock{
 				WriterFn: func(_ context.Context, _ string, _ bool) (driver.FileWriter, error) {
 					return &mocks.FileWriterMock{
 						WriteFn: func(_ []byte) (int, error) {
@@ -2966,7 +2982,7 @@ func TestFullBlobUploadStagingCleanup(t *testing.T) {
 
 					return nil
 				},
-			}), nil, nil, nil)
+			})), nil, nil, nil)
 
 		_, _, err := store.FullBlobUpload(context.Background(), "repo",
 			bytes.NewReader([]byte("x")), godigest.FromString("x"))
