@@ -375,7 +375,7 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 		return err
 	}
 
-	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+	if err == nil && userData.ProviderGroupsOnly && common.SameUserGroups(userData.Groups, groups) {
 		return nil
 	}
 
@@ -386,6 +386,7 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 		}
 
 		userData.Groups = groups
+		userData.ProviderGroupsOnly = true
 
 		userDataBlob, err := json.Marshal(userData)
 		if err != nil {

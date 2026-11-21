@@ -1862,11 +1862,12 @@ func (dwr DynamoDB) SetUserGroups(ctx context.Context, groups []string) error {
 		return err
 	}
 
-	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+	if err == nil && userData.ProviderGroupsOnly && common.SameUserGroups(userData.Groups, groups) {
 		return nil
 	}
 
 	userData.Groups = groups
+	userData.ProviderGroupsOnly = true
 
 	return dwr.SetUserData(ctx, userData)
 }

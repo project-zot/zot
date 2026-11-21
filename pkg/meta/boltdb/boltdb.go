@@ -1841,7 +1841,7 @@ func (bdw *BoltDB) SetUserGroups(ctx context.Context, groups []string) error {
 			return err
 		}
 
-		unchanged = err == nil && common.SameUserGroups(userData.Groups, groups)
+		unchanged = err == nil && userData.ProviderGroupsOnly && common.SameUserGroups(userData.Groups, groups)
 
 		return nil
 	})
@@ -1858,6 +1858,7 @@ func (bdw *BoltDB) SetUserGroups(ctx context.Context, groups []string) error {
 		}
 
 		userData.Groups = groups
+		userData.ProviderGroupsOnly = true
 
 		err = bdw.setUserData(userid, tx, userData)
 

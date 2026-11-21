@@ -444,6 +444,22 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				userGroups, err = metaDB.GetUserGroups(ctx)
 				So(err, ShouldBeNil)
 				So(userGroups, ShouldResemble, userProfileSrc.Groups)
+
+				// A profile saved before ProviderGroupsOnly existed gets the marker on the next
+				// login even when its groups have not changed.
+				userData, err := metaDB.GetUserData(ctx)
+				So(err, ShouldBeNil)
+				So(userData.ProviderGroupsOnly, ShouldBeTrue)
+
+				userData.ProviderGroupsOnly = false
+				So(metaDB.SetUserData(ctx, userData), ShouldBeNil)
+
+				err = metaDB.SetUserGroups(ctx, userProfileSrc.Groups)
+				So(err, ShouldBeNil)
+
+				userData, err = metaDB.GetUserData(ctx)
+				So(err, ShouldBeNil)
+				So(userData.ProviderGroupsOnly, ShouldBeTrue)
 			})
 
 			Convey("Test deleting all API keys of a user", func() {
