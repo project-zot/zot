@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/mux"
@@ -73,16 +74,9 @@ func repoQuotaMiddleware(conf *config.Config, metaDB mTypes.MetaDB, log log.Logg
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPut {
-				next.ServeHTTP(w, r)
-
-				return
-			}
-
 			vars := mux.Vars(r)
 
-			// "reference" is only set on /v2/{name}/manifests/{reference} routes.
-			if _, ok := vars["reference"]; !ok {
+			if !mayCreateRepo(r, vars) {
 				next.ServeHTTP(w, r)
 
 				return
@@ -114,42 +108,90 @@ func repoQuotaMiddleware(conf *config.Config, metaDB mTypes.MetaDB, log log.Logg
 			}
 
 			repoCountMu.Lock()
-			defer repoCountMu.Unlock()
 
-			// Re-check after acquiring the lock: another request may have created this
-			// repository while this request was waiting.
-			_, err = metaDB.GetRepoMeta(r.Context(), repoName)
-			repoExists = err == nil
-			if err != nil && !errors.Is(err, zerr.ErrRepoMetaNotFound) {
-				log.Error().Err(err).Str("repo", repoName).
-					Msg("failed to re-check repo existence for quota, allowing push")
-				next.ServeHTTP(w, r)
+			// A manifest push creates the MetaDB record CountRepos counts, so it keeps the lock
+			// until it is committed and the next new-repo check sees it. A blob upload POST
+			// creates no record: it only needs the admission check, and must not hold the
+			// registry-wide lock while its body streams.
+			if r.Method == http.MethodPost {
+				admitted := admitNewRepo(w, r, repoName, conf, metaDB, log)
+				repoCountMu.Unlock()
+
+				if admitted {
+					next.ServeHTTP(w, r)
+				}
 
 				return
 			}
 
-			if !repoExists && conf.Storage.MaxRepos > 0 {
-				count, countErr := metaDB.CountRepos(r.Context())
-				if countErr != nil {
-					log.Error().Err(countErr).Msg("failed to count repos for quota, allowing push")
-					next.ServeHTTP(w, r)
+			defer repoCountMu.Unlock()
 
-					return
-				}
-
-				if count >= conf.Storage.MaxRepos {
-					log.Warn().Str("repo", repoName).Int("current", count).
-						Int("limit", conf.Storage.MaxRepos).
-						Msg("repository quota limit reached, rejecting push")
-
-					writeQuotaExceeded(w, int64(count), int64(count+1), int64(conf.Storage.MaxRepos))
-
-					return
-				}
+			if admitNewRepo(w, r, repoName, conf, metaDB, log) {
+				next.ServeHTTP(w, r)
 			}
-
-			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// admitNewRepo runs the maxRepos check for a request that may create repoName. It must run under
+// the repository count lock. It returns false when the response has been written.
+func admitNewRepo(w http.ResponseWriter, r *http.Request, repoName string, conf *config.Config,
+	metaDB mTypes.MetaDB, log log.Logger,
+) bool {
+	// Re-check after acquiring the lock: another request may have created this
+	// repository while this request was waiting.
+	_, err := metaDB.GetRepoMeta(r.Context(), repoName)
+	if err == nil {
+		return true
+	}
+
+	if !errors.Is(err, zerr.ErrRepoMetaNotFound) {
+		log.Error().Err(err).Str("repo", repoName).
+			Msg("failed to re-check repo existence for quota, allowing push")
+
+		return true
+	}
+
+	count, countErr := metaDB.CountRepos(r.Context())
+	if countErr != nil {
+		log.Error().Err(countErr).Msg("failed to count repos for quota, allowing push")
+
+		return true
+	}
+
+	if count >= conf.Storage.MaxRepos {
+		log.Warn().Str("repo", repoName).Int("current", count).
+			Int("limit", conf.Storage.MaxRepos).
+			Msg("repository quota limit reached, rejecting push")
+
+		writeQuotaExceeded(w, int64(count), int64(count+1), int64(conf.Storage.MaxRepos))
+
+		return false
+	}
+
+	return true
+}
+
+// mayCreateRepo reports whether r can create a repository that does not exist yet: a manifest
+// push, or the POST that starts a blob upload (session, monolithic or cross-repo mount), which
+// lays the repository out on disk before any manifest arrives. The PATCH/PUT requests that
+// continue an upload session need no gate: their session could only be opened by that POST.
+//
+// Such a blob-only repository has no MetaDB record, so it is not counted by CountRepos; GC
+// removes it once its blobs pass the GC delay. Below the limit it is therefore allowed, as
+// every first push starts this way; at the limit the POST is rejected, since the manifest
+// push that follows would be rejected anyway.
+func mayCreateRepo(r *http.Request, vars map[string]string) bool {
+	switch r.Method {
+	case http.MethodPut:
+		// "reference" is only set on /v2/{name}/manifests/{reference} routes.
+		_, ok := vars["reference"]
+
+		return ok
+	case http.MethodPost:
+		return strings.HasSuffix(r.URL.Path, "/blobs/uploads/")
+	default:
+		return false
 	}
 }
 

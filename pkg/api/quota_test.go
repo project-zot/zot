@@ -3,6 +3,7 @@ package api_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -137,6 +138,127 @@ func TestQuotaEnforcement(t *testing.T) {
 			})
 		})
 	})
+}
+
+// Blob uploads create the repository layout on disk before any manifest is pushed, so at the
+// limit they must be rejected for a new repository too, or blob-only repositories would pile up
+// past maxRepos until GC reaps them.
+func TestQuotaRejectsBlobUploadToNewRepoAtLimit(t *testing.T) {
+	Convey("Given a registry at its maxRepos limit", t, func() {
+		baseURL, stop := startQuotaServer(t, 2)
+		defer stop()
+
+		So(UploadImage(CreateRandomImage(), baseURL, "repo1", "v1"), ShouldBeNil)
+		So(UploadImage(CreateRandomImage(), baseURL, "repo2", "v1"), ShouldBeNil)
+
+		blob := []byte("quota-bypass-blob")
+		digest := godigest.FromBytes(blob)
+
+		Convey("Every way of starting an upload into a new repo is rejected with 413", func() {
+			requests := map[string]*resty.Request{
+				"session": resty.R(),
+				"monolithic": resty.R().SetQueryParam("digest", digest.String()).
+					SetHeader("Content-Type", "application/octet-stream").SetBody(blob),
+				"mount": resty.R().SetQueryParam("mount", digest.String()).SetQueryParam("from", "repo1"),
+			}
+
+			for name, req := range requests {
+				resp, err := req.Post(baseURL + "/v2/bypass-" + name + "/blobs/uploads/")
+				So(err, ShouldBeNil)
+				So(resp.StatusCode(), ShouldEqual, http.StatusRequestEntityTooLarge)
+				So(string(resp.Body()), ShouldContainSubstring, `"limit":"2"`)
+			}
+
+			resp, err := resty.R().Get(baseURL + "/v2/_catalog")
+			So(err, ShouldBeNil)
+			So(string(resp.Body()), ShouldNotContainSubstring, "bypass-")
+		})
+
+		Convey("Uploads into an existing repo are still allowed", func() {
+			resp, err := resty.R().Post(baseURL + "/v2/repo1/blobs/uploads/")
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+		})
+	})
+
+	Convey("Below the limit, a new repo can start with blob uploads", t, func() {
+		baseURL, stop := startQuotaServer(t, 2)
+		defer stop()
+
+		So(UploadImage(CreateRandomImage(), baseURL, "repo1", "v1"), ShouldBeNil)
+
+		resp, err := resty.R().Post(baseURL + "/v2/repo2/blobs/uploads/")
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+		So(UploadImage(CreateRandomImage(), baseURL, "repo2", "v1"), ShouldBeNil)
+	})
+}
+
+// A blob POST into a new repo is admitted under the maxRepos lock but must not hold it while its
+// body streams: a slow monolithic upload would otherwise block every other new repo.
+func TestQuotaBlobUploadDoesNotHoldRepoCountLock(t *testing.T) {
+	baseURL, stop := startQuotaServer(t, 10)
+	defer stop()
+
+	blob := []byte("slow-monolithic-blob")
+	reader, writer := io.Pipe()
+
+	// Runs before stop: on failure the stalled upload ends, so shutdown does not wait for it.
+	defer writer.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		baseURL+"/v2/slow/blobs/uploads/?digest="+godigest.FromBytes(blob).String(), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = int64(len(blob))
+
+	slowDone := make(chan int, 1)
+
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			slowDone <- -1
+
+			return
+		}
+
+		_ = resp.Body.Close()
+		slowDone <- resp.StatusCode
+	}()
+
+	// The slow upload is admitted and streaming once its first byte is read.
+	if _, err := writer.Write(blob[:1]); err != nil {
+		t.Fatal(err)
+	}
+
+	client := resty.New().SetTimeout(5 * time.Second)
+
+	resp, err := client.R().Post(baseURL + "/v2/other/blobs/uploads/")
+	if err != nil {
+		t.Fatalf("upload start into another new repo blocked behind a streaming upload: %v", err)
+	}
+
+	if resp.StatusCode() != http.StatusAccepted {
+		t.Fatalf("unexpected status %d", resp.StatusCode())
+	}
+
+	if err := UploadImage(CreateRandomImage(), baseURL, "pushed", "v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := writer.Write(blob[1:]); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = writer.Close()
+
+	if status := <-slowDone; status != http.StatusCreated {
+		t.Fatalf("slow upload finished with %d", status)
+	}
 }
 
 func TestQuotaDisabled(t *testing.T) {
