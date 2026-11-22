@@ -4080,3 +4080,25 @@ func TestEventsFingerprint(t *testing.T) {
 		})
 	})
 }
+
+func TestIsSensitiveKey(t *testing.T) {
+	Convey("IsSensitiveKey", t, func() {
+		for _, key := range []string{
+			"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Auth-Token",
+			// credential headers set by authenticating proxies, matched by suffix
+			"X-Auth-Request-Access-Token", "X-Forwarded-Access-Token", "X-Auth-Request-Id-Token",
+			"X-Vault-Token", "X-Goog-Iap-Jwt-Assertion", "X-Csrf-Token",
+			// config keys
+			"password", "githubToken", "client_secret", "sentinelPassword",
+		} {
+			So(config.IsSensitiveKey(key), ShouldBeTrue)
+		}
+
+		for _, key := range []string{
+			"Accept", "User-Agent", "Content-Type", "Content-Length", "X-Forwarded-For",
+			"X-Auth-Request-User", "X-Auth-Request-Email", "X-Zot-Api-Client", "rootDirectory", "url",
+		} {
+			So(config.IsSensitiveKey(key), ShouldBeFalse)
+		}
+	})
+}
