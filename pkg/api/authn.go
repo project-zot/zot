@@ -1231,6 +1231,12 @@ func getUsernamePasswordBasicAuth(request *http.Request) (string, string, error)
 		return "", "", zerr.ErrParsingAuthHeader
 	}
 
+	return decodeBasicCredential(credential)
+}
+
+// decodeBasicCredential decodes the credential of a Basic authorization value into the username
+// and password.
+func decodeBasicCredential(credential string) (string, string, error) {
 	decodedStr, err := base64.StdEncoding.DecodeString(credential)
 	if err != nil {
 		return "", "", err

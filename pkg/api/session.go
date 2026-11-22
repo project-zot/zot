@@ -4,7 +4,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/didip/tollbooth/v7"
@@ -120,7 +123,9 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 			for key, value := range request.Header {
 				// Credentials (Authorization, session/OIDC cookies, proxy creds) must
 				// never reach the log. Keep the key so its presence is still visible.
-				if config.IsSensitiveKey(key) {
+				// A Zot API key or wrapped credential is masked under any header name,
+				// matching what the token exchange refuses to forward.
+				if config.IsSensitiveKey(key) || slices.ContainsFunc(value, isLocalCredentialValue) {
 					value = []string{config.RedactedValue}
 				}
 
@@ -137,7 +142,7 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 			bodySize := stwr.length
 
 			if raw != "" {
-				path = path + "?" + raw
+				path = path + "?" + redactLogQuery(raw)
 			}
 
 			if path != "/metrics" {
@@ -184,7 +189,7 @@ func SessionAuditLogger(audit *log.Logger) mux.MiddlewareFunc {
 			statusCode := statusWr.status
 
 			if raw != "" {
-				path = path + "?" + raw
+				path = path + "?" + redactLogQuery(raw)
 			}
 
 			if (method == http.MethodPost || method == http.MethodPut ||
@@ -201,4 +206,31 @@ func SessionAuditLogger(audit *log.Logger) mux.MiddlewareFunc {
 			}
 		})
 	}
+}
+
+// redactLogQuery masks the query parameters of a logged request path that carry credentials: a
+// sensitive parameter name (password, token, ...) or a Zot API key or wrapped credential as the
+// value. Parameter order and the other parameters are kept.
+func redactLogQuery(rawQuery string) string {
+	params := strings.Split(rawQuery, "&")
+
+	for idx, param := range params {
+		name, value, _ := strings.Cut(param, "=")
+
+		unescapedName, err := url.QueryUnescape(name)
+		if err != nil {
+			unescapedName = name
+		}
+
+		unescapedValue, err := url.QueryUnescape(value)
+		if err != nil {
+			unescapedValue = value
+		}
+
+		if config.IsSensitiveKey(unescapedName) || isLocalCredentialValue(unescapedValue) {
+			params[idx] = name + "=" + config.RedactedValue
+		}
+	}
+
+	return strings.Join(params, "&")
 }
