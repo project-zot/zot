@@ -1,6 +1,7 @@
 package meta_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1096,6 +1097,175 @@ func RunParseStorageTests(rootDir string, metaDB mTypes.MetaDB, log log.Logger) 
 		// - substoreRepo1, substoreRepo2 (from substore with "a/" prefix)
 		// - defaultRepo (from default store, no prefix)
 		So(len(repoMetaList), ShouldEqual, 3)
+	})
+
+	Convey("ParseStorage repairs incomplete metadata even when it is newer than the index", func() {
+		repoName := "incomplete-meta"
+		imageStore := local.NewImageStore(rootDir, false, false,
+			log, monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imageStore}
+		missing := CreateRandomImage()
+		untagged := CreateRandomImage()
+		present := CreateRandomImage()
+		signatureImage := CreateRandomImage()
+		referrer := CreateRandomImage()
+		signatureTag, err := signature.GetCosignSignatureTagForManifest(present.Manifest)
+		So(err, ShouldBeNil)
+
+		// A referrers tag is ignored by a full parse, so it must not force another sync.
+		const referrerTag = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+		So(WriteImageToFileSystem(missing, repoName, "missing", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(untagged, repoName, untagged.DigestStr(), storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(present, repoName, "present", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(signatureImage, repoName, signatureTag, storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(referrer, repoName, referrerTag, storeController), ShouldBeNil)
+
+		// Backdate the index so the timestamp comparison does not depend on filesystem precision.
+		indexPath := filepath.Join(rootDir, repoName, ispec.ImageIndexFile)
+		oldTime := time.Now().Add(-time.Hour)
+		So(os.Chtimes(indexPath, oldTime, oldTime), ShouldBeNil)
+
+		// Only the last push reached the metaDB. It still has a newer timestamp than storage.
+		So(metaDB.SetRepoReference(ctx, repoName, "present", present.AsImageMeta()), ShouldBeNil)
+		So(metaDB.UpdateStatsOnDownload(repoName, "present"), ShouldBeNil)
+		_, _, indexTime, err := imageStore.StatIndex(repoName)
+		So(err, ShouldBeNil)
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldHappenAfter, indexTime)
+
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repoName)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags["missing"].Digest, ShouldEqual, missing.DigestStr())
+		So(repoMeta.Statistics, ShouldContainKey, missing.DigestStr())
+		So(repoMeta.Statistics, ShouldContainKey, untagged.DigestStr())
+		So(repoMeta.Statistics[present.DigestStr()].DownloadCount, ShouldEqual, 1)
+		So(repoMeta.Signatures[present.DigestStr()][meta.CosignType], ShouldHaveLength, 1)
+		So(repoMeta.Tags, ShouldNotContainKey, referrerTag)
+
+		// Once the metadata covers the index, the next walk leaves it alone.
+		lastUpdated := metaDB.GetRepoLastUpdated(repoName)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldEqual, lastUpdated)
+	})
+
+	Convey("ParseStorage restores an ordinary tag of a legacy cosign blob", func() {
+		repoName := "legacy-alias"
+		imageStore := local.NewImageStore(rootDir, false, false,
+			log, monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imageStore}
+		present := CreateRandomImage()
+		signatureImage := CreateRandomImage()
+		signatureTag, err := signature.GetCosignSignatureTagForManifest(present.Manifest)
+		So(err, ShouldBeNil)
+
+		So(WriteImageToFileSystem(present, repoName, "present", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(signatureImage, repoName, signatureTag, storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(signatureImage, repoName, "alias", storeController), ShouldBeNil)
+
+		indexPath := filepath.Join(rootDir, repoName, ispec.ImageIndexFile)
+		oldTime := time.Now().Add(-time.Hour)
+		So(os.Chtimes(indexPath, oldTime, oldTime), ShouldBeNil)
+
+		// The .sig entry was recorded and the ordinary alias of the same blob was not.
+		So(metaDB.SetRepoReference(ctx, repoName, "present", present.AsImageMeta()), ShouldBeNil)
+		So(metaDB.AddManifestSignature(repoName, present.Digest(), mTypes.SignatureMetadata{
+			SignatureType:   meta.CosignType,
+			SignatureDigest: signatureImage.DigestStr(),
+			SignatureTag:    signatureTag,
+		}), ShouldBeNil)
+
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repoName)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags["alias"].Digest, ShouldEqual, signatureImage.DigestStr())
+		So(repoMeta.Statistics, ShouldContainKey, signatureImage.DigestStr())
+		So(repoMeta.Tags["present"].Digest, ShouldEqual, present.DigestStr())
+
+		lastUpdated := metaDB.GetRepoLastUpdated(repoName)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldEqual, lastUpdated)
+	})
+
+	Convey("ParseStorage leaves a subject-based signature that has no statistics", func() {
+		repoName := "subject-signature"
+		imageStore := local.NewImageStore(rootDir, false, false,
+			log, monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imageStore}
+		app := CreateRandomImage()
+		sig := CreateRandomImage()
+
+		So(WriteImageToFileSystem(app, repoName, "app", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(sig, repoName, "notation", storeController), ShouldBeNil)
+
+		indexPath := filepath.Join(rootDir, repoName, ispec.ImageIndexFile)
+		oldTime := time.Now().Add(-time.Hour)
+		So(os.Chtimes(indexPath, oldTime, oldTime), ShouldBeNil)
+
+		So(metaDB.SetRepoReference(ctx, repoName, "app", app.AsImageMeta()), ShouldBeNil)
+		So(metaDB.AddManifestSignature(repoName, app.Digest(), mTypes.SignatureMetadata{
+			SignatureType:   meta.NotationType,
+			SignatureDigest: sig.DigestStr(),
+			SignatureTag:    "notation",
+		}), ShouldBeNil)
+
+		lastUpdated := metaDB.GetRepoLastUpdated(repoName)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldEqual, lastUpdated)
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repoName)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags["app"].Digest, ShouldEqual, app.DigestStr())
+		So(repoMeta.Tags, ShouldNotContainKey, "notation")
+		So(repoMeta.Statistics, ShouldNotContainKey, sig.DigestStr())
+	})
+
+	Convey("ParseStorage does not rewrite a repo whose only gap is a missing manifest blob", func() {
+		repoName := "missing-blob"
+		imageStore := local.NewImageStore(rootDir, false, false,
+			log, monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imageStore}
+		kept := CreateRandomImage()
+		gone := CreateRandomImage()
+
+		So(WriteImageToFileSystem(kept, repoName, "kept", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(gone, repoName, "gone", storeController), ShouldBeNil)
+
+		blobPath := imageStore.BlobPath(repoName, gone.ManifestDescriptor.Digest)
+		blob, err := os.ReadFile(blobPath)
+		So(err, ShouldBeNil)
+		So(os.Remove(blobPath), ShouldBeNil)
+
+		indexPath := filepath.Join(rootDir, repoName, ispec.ImageIndexFile)
+		oldTime := time.Now().Add(-time.Hour)
+		So(os.Chtimes(indexPath, oldTime, oldTime), ShouldBeNil)
+
+		So(metaDB.SetRepoReference(ctx, repoName, "kept", kept.AsImageMeta()), ShouldBeNil)
+		_, _, indexTime, err := imageStore.StatIndex(repoName)
+		So(err, ShouldBeNil)
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldHappenAfter, indexTime)
+
+		lastUpdated := metaDB.GetRepoLastUpdated(repoName)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+		So(metaDB.GetRepoLastUpdated(repoName), ShouldEqual, lastUpdated)
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repoName)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags["kept"].Digest, ShouldEqual, kept.DigestStr())
+		So(repoMeta.Statistics, ShouldNotContainKey, gone.DigestStr())
+
+		// The blob is visible again on the next walk, so the missing tag is recovered.
+		_, _, err = imageStore.FullBlobUpload(ctx, repoName, bytes.NewReader(blob), gone.ManifestDescriptor.Digest)
+		So(err, ShouldBeNil)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil) //nolint: contextcheck
+
+		repoMeta, err = metaDB.GetRepoMeta(ctx, repoName)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags["gone"].Digest, ShouldEqual, gone.DigestStr())
+		So(repoMeta.Statistics, ShouldContainKey, gone.DigestStr())
 	})
 
 	Convey("ParseStorage should parse repos without metadata", func() {
