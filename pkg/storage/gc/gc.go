@@ -7,7 +7,6 @@ import (
 	"maps"
 	"math/rand"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -328,9 +327,9 @@ func (gc GarbageCollect) cleanRepoLocked(ctx context.Context, repo string) error
 			return err
 		}
 
-		// GC edits manifest descriptors. Removing a tag can leave the descriptor count unchanged.
+		// GC removes descriptors or their tag annotations without modifying other descriptor fields.
 		indexChanged := !slices.EqualFunc(indexBefore.Manifests, index.Manifests, func(before, after ispec.Descriptor) bool {
-			return reflect.DeepEqual(before, after)
+			return before.Digest == after.Digest && maps.Equal(before.Annotations, after.Annotations)
 		})
 
 		if indexChanged {
@@ -345,12 +344,10 @@ func (gc GarbageCollect) cleanRepoLocked(ctx context.Context, repo string) error
 
 		// Apply the MetaDB plan after any required index write succeeds.
 		if err := gc.commitMetaDBPlan(); err != nil {
-			if !indexChanged {
-				return err
-			}
-
-			if rollbackErr := gc.imgStore.PutIndexContent(repo, indexBefore); rollbackErr != nil {
-				return errors.Join(err, fmt.Errorf("failed to restore index after MetaDB commit failure: %w", rollbackErr))
+			if indexChanged {
+				if rollbackErr := gc.imgStore.PutIndexContent(repo, indexBefore); rollbackErr != nil {
+					return errors.Join(err, fmt.Errorf("failed to restore index after MetaDB commit failure: %w", rollbackErr))
+				}
 			}
 
 			return err

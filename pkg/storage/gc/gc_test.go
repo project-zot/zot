@@ -3360,6 +3360,7 @@ func TestGCPreservesUnchangedIndex(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		audit := zlog.NewAuditLogger("debug", "")
+
 		collector := gc.NewGarbageCollect(imgStore, nil, gc.Options{}, audit, log, metrics)
 		for range 2 {
 			So(collector.CleanRepo(ctx, repo), ShouldBeNil)
