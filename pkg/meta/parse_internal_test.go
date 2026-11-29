@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/distribution/distribution/v3/registry/storage/driver"
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	. "github.com/smartystreets/goconvey/convey"
@@ -308,5 +309,318 @@ func TestParseStorageParallel(t *testing.T) {
 			_, ok := parsedRepos.Load(repo)
 			So(ok, ShouldBeTrue)
 		}
+	})
+}
+
+func TestMetadataCoverageCheck(t *testing.T) {
+	logger := log.NewTestLogger()
+	indexTime := time.Now().Add(-time.Hour)
+	present := godigest.FromString("present")
+	referrerTag := "sha256-" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	manifests := []ispec.Descriptor{
+		{
+			MediaType:   ispec.MediaTypeImageManifest,
+			Digest:      present,
+			Annotations: map[string]string{ispec.AnnotationRefName: "present"},
+		},
+		{
+			MediaType:   ispec.MediaTypeImageManifest,
+			Digest:      godigest.FromString("referrer"),
+			Annotations: map[string]string{ispec.AnnotationRefName: referrerTag},
+		},
+		{
+			MediaType:   "application/vnd.example.widget",
+			Digest:      godigest.FromString("widget"),
+			Annotations: map[string]string{ispec.AnnotationRefName: "widget"},
+		},
+	}
+
+	indexBlob, err := json.Marshal(ispec.Index{MediaType: ispec.MediaTypeImageIndex, Manifests: manifests})
+	if err != nil {
+		t.Fatalf("marshal index: %v", err)
+	}
+
+	coveredMeta := mTypes.RepoMeta{
+		Tags: map[mTypes.Tag]mTypes.Descriptor{
+			"present": {Digest: present.String()},
+		},
+		Statistics: map[mTypes.ImageDigest]mTypes.DescriptorStatistics{
+			present.String(): {DownloadCount: 1},
+		},
+	}
+
+	newerStore := func(statBlob func(string, godigest.Digest) (bool, int64, time.Time, error)) mocks.MockedImageStore {
+		return mocks.MockedImageStore{
+			GetRepositoriesFn: func() ([]string, error) { return []string{"repo"}, nil },
+			StatIndexFn: func(string) (bool, int64, time.Time, error) {
+				return true, 0, indexTime, nil
+			},
+			GetIndexContentFn: func(string) ([]byte, error) { return indexBlob, nil },
+			StatBlobFn:        statBlob,
+		}
+	}
+
+	Convey("a covered repo is not rewritten when referrers and non-image descriptors are present", t, func() {
+		reset := false
+		store := storage.StoreController{DefaultStore: newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
+			return true, 0, time.Time{}, nil
+		})}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return coveredMeta, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(stats.complete(), ShouldBeTrue)
+		So(reset, ShouldBeFalse)
+	})
+
+	Convey("GetRepoMeta errors other than not-found leave the repo unparsed", t, func() {
+		reset := false
+		store := storage.StoreController{DefaultStore: newerStore(nil)}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, errParseInternal
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+			SetFastRestartStampFn: func(string) error {
+				t.Fatal("must not stamp when reading repo metadata fails")
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(stats.failedRepos, ShouldEqual, 1)
+		So(stats.partialRepos, ShouldEqual, 0)
+		So(reset, ShouldBeFalse)
+
+		err = MaybeParseStorage(metaDB, store, false, "stamp", logger)
+		So(err, ShouldBeNil)
+	})
+
+	Convey("a missing manifest blob does not rewrite a newer repo and stays partial", t, func() {
+		reset := false
+		store := storage.StoreController{DefaultStore: newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
+			return false, 0, time.Time{}, zerr.ErrBlobNotFound
+		})}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+			SetFastRestartStampFn: func(string) error {
+				t.Fatal("must not stamp when a manifest blob is missing")
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(stats.failedRepos, ShouldEqual, 0)
+		So(stats.partialRepos, ShouldEqual, 1)
+		So(reset, ShouldBeFalse)
+
+		err = MaybeParseStorage(metaDB, store, false, "stamp", logger)
+		So(err, ShouldBeNil)
+	})
+
+	Convey("a blob stat error other than not-found parses the repo", t, func() {
+		reset := false
+		imageStore := newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
+			return false, 0, time.Time{}, errParseInternal
+		})
+		imageStore.GetBlobContentFn = func(string, godigest.Digest) ([]byte, error) {
+			return nil, zerr.ErrBlobNotFound
+		}
+		store := storage.StoreController{DefaultStore: imageStore}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(reset, ShouldBeTrue)
+		So(stats.partialRepos, ShouldEqual, 1)
+	})
+
+	Convey("an empty signature digest placeholder does not change coverage", t, func() {
+		reset := false
+		metaWithPlaceholder := coveredMeta
+		metaWithPlaceholder.Signatures = map[mTypes.ImageDigest]mTypes.ManifestSignatures{
+			"signed-image": {
+				CosignType: []mTypes.SignatureInfo{
+					{SignatureManifestDigest: ""},
+					{SignatureManifestDigest: godigest.FromString("sig").String()},
+				},
+			},
+		}
+		store := storage.StoreController{DefaultStore: newerStore(nil)}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return metaWithPlaceholder, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(stats.complete(), ShouldBeTrue)
+		So(reset, ShouldBeFalse)
+	})
+
+	Convey("a tag that points at a different digest is parsed again", t, func() {
+		reset := false
+		stale := coveredMeta
+		stale.Tags = map[mTypes.Tag]mTypes.Descriptor{
+			"present": {Digest: godigest.FromString("older").String()},
+		}
+		imageStore := newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
+			return true, 0, time.Time{}, nil
+		})
+		imageStore.GetBlobContentFn = func(string, godigest.Digest) ([]byte, error) {
+			return nil, zerr.ErrBlobNotFound
+		}
+		store := storage.StoreController{DefaultStore: imageStore}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return stale, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(reset, ShouldBeTrue)
+		So(stats.partialRepos, ShouldEqual, 1)
+	})
+
+	Convey("an image index with statistics is already covered", t, func() {
+		reset := false
+		indexDigest := godigest.FromString("index")
+		indexBlob, err := json.Marshal(ispec.Index{
+			MediaType: ispec.MediaTypeImageIndex,
+			Manifests: []ispec.Descriptor{{
+				MediaType:   ispec.MediaTypeImageIndex,
+				Digest:      indexDigest,
+				Annotations: map[string]string{ispec.AnnotationRefName: "latest"},
+			}},
+		})
+		So(err, ShouldBeNil)
+		store := storage.StoreController{DefaultStore: mocks.MockedImageStore{
+			GetRepositoriesFn: func() ([]string, error) { return []string{"repo"}, nil },
+			StatIndexFn: func(string) (bool, int64, time.Time, error) {
+				return true, 0, indexTime, nil
+			},
+			GetIndexContentFn: func(string) ([]byte, error) { return indexBlob, nil },
+		}}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{
+					Tags:       map[mTypes.Tag]mTypes.Descriptor{"latest": {Digest: indexDigest.String()}},
+					Statistics: map[mTypes.ImageDigest]mTypes.DescriptorStatistics{indexDigest.String(): {}},
+				}, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(stats.complete(), ShouldBeTrue)
+		So(reset, ShouldBeFalse)
+	})
+
+	Convey("repo metadata that disappeared is parsed", t, func() {
+		reset := false
+		imageStore := newerStore(nil)
+		imageStore.GetBlobContentFn = func(string, godigest.Digest) ([]byte, error) {
+			return nil, zerr.ErrBlobNotFound
+		}
+		store := storage.StoreController{DefaultStore: imageStore}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, zerr.ErrRepoMetaNotFound
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(reset, ShouldBeTrue)
+		So(stats.partialRepos, ShouldEqual, 1)
+		So(stats.failedRepos, ShouldEqual, 0)
+	})
+
+	Convey("a path-not-found stat is a missing blob", t, func() {
+		reset := false
+		store := storage.StoreController{DefaultStore: newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
+			return false, 0, time.Time{}, driver.PathNotFoundError{Path: "blobs/missing"}
+		})}
+		metaDB := mocks.MetaDBMock{
+			GetRepoLastUpdatedFn: func(string) time.Time { return time.Now() },
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, nil
+			},
+			ResetRepoReferencesFn: func(string, map[string]bool) error {
+				reset = true
+
+				return nil
+			},
+		}
+
+		stats, err := parseStorage(metaDB, store, logger)
+		So(err, ShouldBeNil)
+		So(reset, ShouldBeFalse)
+		So(stats.partialRepos, ShouldEqual, 1)
+		So(stats.failedRepos, ShouldEqual, 0)
 	})
 }

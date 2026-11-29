@@ -119,8 +119,9 @@ func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 	return stats, nil
 }
 
-// parseStorageRepo parses repo into the metaDB unless the metaDB is already newer than its
-// index.json. Errors are logged here, and partial is reported the same way parseRepo does.
+// parseStorageRepo parses repo into the metaDB unless its metadata is newer than its
+// index.json and already records every descriptor a full parse would write.
+// Errors are logged here, and partial is reported the same way parseRepo does.
 func parseStorageRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger,
 ) (bool, error) {
 	imgStore := storeController.GetImageStore(repo)
@@ -134,14 +135,11 @@ func parseStorageRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.
 	}
 
 	metaLastUpdated := metaDB.GetRepoLastUpdated(repo)
+	// A zero meta time means the repo has no metadata yet, so it is always parsed.
+	// A newer meta time only means a meta write happened after the index write.
+	checkMetadata := !metaLastUpdated.IsZero() && storageLastUpdated.Before(metaLastUpdated)
 
-	// If repo metadata doesn't exist (zero time), always parse it
-	// Otherwise, only parse if storage is newer than metadata
-	if !metaLastUpdated.IsZero() && storageLastUpdated.Before(metaLastUpdated) {
-		return false, nil
-	}
-
-	partial, err := parseRepo(repo, metaDB, storeController, log)
+	partial, err := parseRepo(repo, metaDB, storeController, log, checkMetadata)
 	if err != nil {
 		log.Error().Err(err).Str("repo", repo).Str("rootDir", imgStore.RootDir()).Msg("failed to sync repo")
 
@@ -243,15 +241,17 @@ func getReposToBeDeleted(allStorageRepos []string, allMetaDBRepos []string) []st
 
 // ParseRepo reads the contents of a repo and syncs all images and signatures found.
 func ParseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger) error {
-	_, err := parseRepo(repo, metaDB, storeController, log)
+	_, err := parseRepo(repo, metaDB, storeController, log, false)
 
 	return err
 }
 
-// parseRepo syncs all images and signatures in a repo. It returns partial=true
-// when a manifest was skipped because its blob is missing, so the caller knows
-// the metaDB is incomplete even though no error was returned.
+// parseRepo syncs images and signatures in a repo. With checkMetadata set, it skips the
+// sync when the metaDB already records every descriptor a full parse would write.
+// It returns partial=true when a manifest blob was missing, including when that blob
+// was the only gap in an otherwise newer metaDB.
 func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger,
+	checkMetadata bool,
 ) (bool, error) {
 	imageStore := storeController.GetImageStore(repo)
 
@@ -272,6 +272,25 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 			log.Error().Err(err).Str("repository", repo).Msg("failed to unmarshal index.json for repo")
 
 			return err
+		}
+
+		if checkMetadata {
+			repoMeta, err := metaDB.GetRepoMeta(context.Background(), repo)
+			if err != nil && !errors.Is(err, zerr.ErrRepoMetaNotFound) {
+				return err
+			}
+
+			if err == nil {
+				covered, blobMissing := checkRepoMetaCoverage(repo, repoMeta, indexContent.Manifests, imageStore)
+				if covered {
+					partial = blobMissing
+
+					return nil
+				}
+
+				log.Info().Str("repository", repo).
+					Msg("repository metadata is newer than the index and does not cover it, syncing")
+			}
 		}
 
 		// Collect tags that exist in storage to preserve them
@@ -350,6 +369,173 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 	})
 
 	return partial, err
+}
+
+// checkRepoMetaCoverage decides whether the startup walk can skip this repo.
+// A newer RepoLastUpdated only means some meta write happened after index.json was
+// written. One later push refreshes that timestamp while older tags, untagged
+// manifests, and signatures are still missing, and those missing rows are what
+// search and retention then ignore. Skip only when every index descriptor a full
+// parse would record is already in repoMeta.
+//
+// The second result is true when a descriptor's manifest blob is gone. The parse
+// body logs that and writes nothing, so the gap must not send the repo through
+// ResetRepoReferences on every start. The caller holds the repo lock, which
+// StatBlob requires.
+func checkRepoMetaCoverage(repo string, repoMeta mTypes.RepoMeta, manifests []ispec.Descriptor,
+	imageStore stypes.ImageStore,
+) (bool, bool) {
+	signatures := collectSignatureManifestDigests(repoMeta)
+	legacyCosign := collectLegacyCosignDigests(manifests)
+
+	var missingBlob bool
+
+	for _, manifest := range manifests {
+		if parseSkipsDescriptor(manifest) {
+			continue
+		}
+
+		digest := manifest.Digest.String()
+		tag := manifest.Annotations[ispec.AnnotationRefName]
+
+		if _, signed := signatures[digest]; signed && isSignatureRecord(tag, digest, legacyCosign) {
+			continue
+		}
+
+		if descriptorIsIndexed(repoMeta, tag, digest) {
+			continue
+		}
+
+		absent, statFailed := statManifestBlob(imageStore, repo, manifest.Digest)
+		if statFailed {
+			return false, false
+		}
+
+		if absent {
+			missingBlob = true
+
+			continue
+		}
+
+		return false, false
+	}
+
+	return true, missingBlob
+}
+
+// collectSignatureManifestDigests collects signature-manifest digests already stored for
+// the repo. AddManifestSignature records them under the signed image, not as tags
+// or statistics, so a coverage check that only looked at Tags and Statistics would
+// treat every signature as missing and reparse signed repositories on every start.
+// Empty digests are placeholders that reserve the legacy cosign slot. They are not
+// manifests in the index.
+func collectSignatureManifestDigests(repoMeta mTypes.RepoMeta) map[string]struct{} {
+	signatures := make(map[string]struct{})
+
+	for _, byType := range repoMeta.Signatures {
+		for _, entries := range byType {
+			for _, signature := range entries {
+				if signature.SignatureManifestDigest == "" {
+					continue
+				}
+
+				signatures[signature.SignatureManifestDigest] = struct{}{}
+			}
+		}
+	}
+
+	return signatures
+}
+
+// collectLegacyCosignDigests collects index digests that appear under a
+// sha256-<hex>.sig tag. That tag is the only reference isSignature treats as a
+// legacy cosign signature. The same blob can also be pushed under an ordinary tag,
+// and that alias is stored as an image, with a tag and statistics. The set exists
+// so the .sig entry can be ignored once it is in Signatures, while the alias still
+// has to be present.
+func collectLegacyCosignDigests(manifests []ispec.Descriptor) map[string]struct{} {
+	digests := make(map[string]struct{})
+
+	for _, manifest := range manifests {
+		tag := manifest.Annotations[ispec.AnnotationRefName]
+		if zcommon.IsCosignSignature(tag) {
+			digests[manifest.Digest.String()] = struct{}{}
+		}
+	}
+
+	return digests
+}
+
+// parseSkipsDescriptor reports whether a full parse skips this index entry.
+// Referrers tags are not image tags, and SetImageMetaFromInput returns without
+// writing anything for a media type that is neither an image manifest nor an index.
+// Counting either as missing would reparse the repo on every start.
+func parseSkipsDescriptor(manifest ispec.Descriptor) bool {
+	tag := manifest.Annotations[ispec.AnnotationRefName]
+	if zcommon.IsReferrersTag(tag) {
+		return true
+	}
+
+	return !compat.IsImageManifestMediaType(manifest.MediaType) && !compat.IsImageIndexMediaType(manifest.MediaType)
+}
+
+// isSignatureRecord reports whether this descriptor is the signature record itself.
+// AddManifestSignature stores that record and returns before SetRepoReference, so the
+// descriptor never gets a tag mapping or statistics. Requiring either would make the
+// repo look incomplete forever.
+//
+// The sha256-<hex>.sig tag is that record for a legacy cosign blob. Any other tag of
+// a digest that also appears in legacyCosign is an ordinary alias of the same blob.
+// isSignature does not treat the alias as a signature, so the alias still needs a tag
+// and statistics. A digest that has no .sig tag is a subject-based signature, such as
+// notation or cosign with a subject. Those have no statistics either, and they stay
+// exempt so a signed repository is not reparsed on every start.
+func isSignatureRecord(tag, digest string, legacyCosign map[string]struct{}) bool {
+	if zcommon.IsCosignSignature(tag) {
+		return true
+	}
+
+	_, legacy := legacyCosign[digest]
+
+	return !legacy
+}
+
+// descriptorIsIndexed reports whether this image descriptor is already indexed.
+// An untagged manifest only needs a statistics row, because the parse stores it
+// under the digest rather than a tag. A tagged manifest also needs Tags[tag] to
+// point at this digest. A lost tag, or a tag that still names an older digest,
+// has to be parsed again or search keeps listing the wrong image.
+func descriptorIsIndexed(repoMeta mTypes.RepoMeta, tag, digest string) bool {
+	if _, hasStats := repoMeta.Statistics[digest]; !hasStats {
+		return false
+	}
+
+	if tag == "" {
+		return true
+	}
+
+	return repoMeta.Tags[tag].Digest == digest
+}
+
+// statManifestBlob looks up a manifest whose meta row is missing. It is called only
+// for those descriptors, so a repo that is already covered does not stat every blob.
+//
+// The first result is true when the blob is gone. The parse body writes nothing in
+// that case, so the descriptor is not a reason to sync. The second result is true
+// for any other stat failure. The caller then parses, because a storage error is
+// not proof that the blob is absent.
+func statManifestBlob(imageStore stypes.ImageStore, repo string, digest godigest.Digest) (bool, bool) {
+	found, _, _, err := imageStore.StatBlob(repo, digest)
+	if found && err == nil {
+		return false, false
+	}
+
+	var pathNotFoundErr driver.PathNotFoundError
+	if !found && (errors.Is(err, zerr.ErrBlobNotFound) || errors.As(err, &pathNotFoundErr)) {
+		return true, false
+	}
+
+	return false, true
 }
 
 func getAllRepos(storeController stypes.StoreController, log log.Logger) ([]string, error) {
