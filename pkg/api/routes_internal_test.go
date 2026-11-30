@@ -207,6 +207,13 @@ func TestParseRangeHeader(t *testing.T) {
 				{start: 6, end: 9},
 			},
 		},
+		{
+			name:   "unsatisfiable range in a set is skipped",
+			header: "bytes=0-1,20-",
+			size:   10,
+			want:   []httpRange{{start: 0, end: 1}},
+		},
+		{name: "every range unsatisfiable", header: "bytes=10-,20-30", size: 10, wantErr: true},
 		{name: "zero size", header: "bytes=0-", wantErr: true},
 		{name: "wrong unit", header: "byte=0-1", size: 10, wantErr: true},
 		{name: "empty range set", header: "bytes=", size: 10, wantErr: true},

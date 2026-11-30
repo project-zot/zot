@@ -1451,8 +1451,8 @@ func parseRangeHeader(contentRange string, size int64) ([]httpRange, error) {
 			}
 		}
 
-		if start >= size || start > end {
-			return nil, zerr.ErrParsingHTTPHeader
+		if start >= size {
+			continue
 		}
 
 		ranges = append(ranges, httpRange{start: start, end: end})
