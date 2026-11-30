@@ -327,6 +327,10 @@ func TestDeleteManifestRestoresSignatureAfterMetaDBFailure(t *testing.T) {
 	require.NoError(t, image.WriteImageToFileSystem(signature, "repo", signatureTag, storeController))
 	require.NoError(t, meta.OnUpdateManifest(ctx, "repo", signatureTag, ispec.MediaTypeImageManifest,
 		signature.Digest(), signature.ManifestDescriptor.Data, storeController, metaDB, logger))
+	signatureTag2 := "signature-tag-2"
+	require.NoError(t, image.WriteImageToFileSystem(signature, "repo", signatureTag2, storeController))
+	require.NoError(t, meta.OnUpdateManifest(ctx, "repo", signatureTag2, ispec.MediaTypeImageManifest,
+		signature.Digest(), signature.ManifestDescriptor.Data, storeController, metaDB, logger))
 
 	failingMetaDB := &failOnceSignatureDeleteMetaDB{
 		MetaDB:    metaDB,
@@ -347,6 +351,9 @@ func TestDeleteManifestRestoresSignatureAfterMetaDBFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, signature.Digest(), storedDigest)
 	_, restoredTagDigest, _, err := imgStore.GetImageManifest("repo", signatureTag)
+	require.NoError(t, err)
+	require.Equal(t, signature.Digest(), restoredTagDigest)
+	_, restoredTagDigest, _, err = imgStore.GetImageManifest("repo", signatureTag2)
 	require.NoError(t, err)
 	require.Equal(t, signature.Digest(), restoredTagDigest)
 
