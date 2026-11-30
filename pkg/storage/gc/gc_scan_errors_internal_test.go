@@ -485,12 +485,16 @@ func TestGCCommitStopsWhenCancelledBeforeBlobDeletion(t *testing.T) {
 	defer cancel()
 
 	store := &lockTrackingStore{}
-	store.GetIndexContentFn = func(string) ([]byte, error) { return indexJSON(t), nil }
+	stale := godigest.FromString("stale-manifest")
+	store.GetIndexContentFn = func(string) ([]byte, error) { return staleIndexJSON(stale), nil }
 	store.GetAllBlobsFn = func(string) ([]godigest.Digest, error) {
 		return []godigest.Digest{godigest.FromString("orphan")}, nil
 	}
 	store.StatBlobEntryFn = func(string, godigest.Digest) (bool, int64, time.Time, error) {
 		return true, 0, time.Now().Add(-time.Hour), nil
+	}
+	store.StatBlobFn = func(string, godigest.Digest) (bool, int64, time.Time, error) {
+		return false, 0, time.Time{}, zerr.ErrBlobNotFound
 	}
 	store.PutIndexContentFn = func(string, ispec.Index) error {
 		cancel()
@@ -503,7 +507,7 @@ func TestGCCommitStopsWhenCancelledBeforeBlobDeletion(t *testing.T) {
 		return 0, nil
 	}
 
-	collector := newMockCollector(store, nil, Options{})
+	collector := newMockCollector(store, nil, keepUntaggedOpts())
 	require.ErrorIs(t, collector.CleanRepo(ctx, "repo"), context.Canceled)
 }
 

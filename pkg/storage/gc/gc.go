@@ -405,9 +405,7 @@ func (gc GarbageCollect) cleanRepoLocked(ctx context.Context, repo string) error
 		}
 
 		// GC removes descriptors or their tag annotations without modifying other descriptor fields.
-		indexChanged := !slices.EqualFunc(indexBefore.Manifests, index.Manifests, func(before, after ispec.Descriptor) bool {
-			return before.Digest == after.Digest && maps.Equal(before.Annotations, after.Annotations)
-		})
+		indexChanged := gcIndexChanged(indexBefore, index)
 
 		if indexChanged {
 			if err := gc.imgStore.PutIndexContent(repo, index); err != nil {
@@ -448,6 +446,14 @@ func (gc GarbageCollect) cleanRepoLocked(ctx context.Context, repo string) error
 	}
 
 	return nil
+}
+
+// gcIndexChanged reports whether GC altered the index. GC removes descriptors or their tag
+// annotations without modifying other descriptor fields.
+func gcIndexChanged(before, after ispec.Index) bool {
+	return !slices.EqualFunc(before.Manifests, after.Manifests, func(b, a ispec.Descriptor) bool {
+		return b.Digest == a.Digest && maps.Equal(b.Annotations, a.Annotations)
+	})
 }
 
 func cloneGCIndex(index ispec.Index) ispec.Index {

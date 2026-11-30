@@ -586,21 +586,27 @@ func (gc GarbageCollect) commitRepo(ctx context.Context, repo string, plan *repo
 		return false, ctx.Err()
 	}
 
-	if err := gc.imgStore.PutIndexContent(repo, plan.index); err != nil {
+	var before ispec.Index
+	if err := json.Unmarshal(plan.indexBefore, &before); err != nil {
 		return false, err
+	}
+
+	indexChanged := gcIndexChanged(before, plan.index)
+
+	if indexChanged {
+		if err := gc.imgStore.PutIndexContent(repo, plan.index); err != nil {
+			return false, err
+		}
 	}
 
 	// The recorded metaDB writes are applied once the index they describe is committed, as
 	// cleanRepoLocked does. A failed write restores the index so storage and metaDB stay aligned.
 	for _, action := range plan.metaActions {
 		if err := gc.applyMetaAction(action); err != nil {
-			var before ispec.Index
-			if unmarshalErr := json.Unmarshal(plan.indexBefore, &before); unmarshalErr != nil {
-				return false, errors.Join(err, unmarshalErr)
-			}
-
-			if rollbackErr := gc.imgStore.PutIndexContent(repo, before); rollbackErr != nil {
-				return false, errors.Join(err, fmt.Errorf("failed to restore index after metaDB commit failure: %w", rollbackErr))
+			if indexChanged {
+				if rollbackErr := gc.imgStore.PutIndexContent(repo, before); rollbackErr != nil {
+					return false, errors.Join(err, fmt.Errorf("failed to restore index after metaDB commit failure: %w", rollbackErr))
+				}
 			}
 
 			return false, err

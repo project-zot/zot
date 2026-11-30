@@ -637,7 +637,8 @@ func TestGCCommitSkipsMetaDBReplayWhenCancelled(t *testing.T) {
 }
 
 // An age-based removal whose commit-time stat fails is a conflict, not a confirmation. The scan
-// reruns, and the locked pass skips the row for the same stat failure instead of removing it.
+// reruns, and the locked pass skips the row for the same stat failure instead of removing it, so the
+// index is left unwritten.
 func TestGCAgeRevalidationFailsClosedOnStatError(t *testing.T) {
 	store := &lockTrackingStore{}
 	untagged := godigest.FromBytes(manifestJSON())
@@ -655,10 +656,8 @@ func TestGCAgeRevalidationFailsClosedOnStatError(t *testing.T) {
 
 		return true, 0, time.Now().Add(-2 * time.Hour), nil
 	}
-	store.PutIndexContentFn = func(_ string, index ispec.Index) error {
+	store.PutIndexContentFn = func(string, ispec.Index) error {
 		puts++
-
-		require.Len(t, index.Manifests, 1)
 
 		return nil
 	}
@@ -671,7 +670,7 @@ func TestGCAgeRevalidationFailsClosedOnStatError(t *testing.T) {
 
 	collector := NewGarbageCollect(store, nil, opts, nil, zlog.NewTestLogger(), monitoring.NewNopMetricServer())
 	require.NoError(t, collector.CleanRepo(context.Background(), "repo"))
-	require.Equal(t, 1, puts)
+	require.Equal(t, 0, puts)
 	require.Equal(t, maxOptimisticGCAttempts+1, store.locks)
 	require.False(t, store.locked)
 }
