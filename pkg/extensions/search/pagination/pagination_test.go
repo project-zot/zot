@@ -3,6 +3,7 @@
 package pagination_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -247,6 +248,20 @@ func TestPagination(t *testing.T) {
 			So(page, ShouldBeEmpty)
 			So(pageInfo.ItemCount, ShouldEqual, 0)
 			So(pageInfo.TotalCount, ShouldEqual, 3)
+		})
+
+		Convey("Limit that overflows the page end", func() {
+			imgSum1 := gql_generated.ImageSummary{RepoName: ref("repo1"), Tag: ref("1")}
+			imgSum2 := gql_generated.ImageSummary{RepoName: ref("repo2"), Tag: ref("1")}
+
+			imagePageFinder, err := pagination.NewImgSumPageFinder(math.MaxInt, 1, pagination.AlphabeticAsc)
+			So(err, ShouldBeNil)
+			imagePageFinder.Add(&imgSum1)
+			imagePageFinder.Add(&imgSum2)
+			page, pageInfo := imagePageFinder.Page()
+			So(page, ShouldEqual, []*gql_generated.ImageSummary{&imgSum2})
+			So(pageInfo.ItemCount, ShouldEqual, 1)
+			So(pageInfo.TotalCount, ShouldEqual, 2)
 		})
 
 		Convey("ImgSortByUpdateTime with nil LastUpdated in pagination", func() {
@@ -684,6 +699,20 @@ func TestPagination(t *testing.T) {
 			So(page, ShouldBeEmpty)
 			So(pageInfo.ItemCount, ShouldEqual, 0)
 			So(pageInfo.TotalCount, ShouldEqual, 3)
+		})
+
+		Convey("Repo page finder limit that overflows the page end", func() {
+			repoSum1 := gql_generated.RepoSummary{Name: ref("repo1")}
+			repoSum2 := gql_generated.RepoSummary{Name: ref("repo2")}
+
+			repoPageFinder, err := pagination.NewRepoSumPageFinder(math.MaxInt, 1, pagination.AlphabeticAsc)
+			So(err, ShouldBeNil)
+			repoPageFinder.Add(&repoSum1)
+			repoPageFinder.Add(&repoSum2)
+			page, pageInfo := repoPageFinder.Page()
+			So(page, ShouldEqual, []*gql_generated.RepoSummary{&repoSum2})
+			So(pageInfo.ItemCount, ShouldEqual, 1)
+			So(pageInfo.TotalCount, ShouldEqual, 2)
 		})
 
 		Convey("RepoSortByUpdateTime with nil LastUpdated in pagination", func() {

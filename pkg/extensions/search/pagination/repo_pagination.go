@@ -78,21 +78,17 @@ func (pf *RepoSummariesPageFinder) Page() ([]*gql_gen.RepoSummary, zcommon.PageI
 
 	// the offset and limit are calculated in terms of repos counted
 	start := pf.offset
-	end := pf.offset + pf.limit
+	end := len(pf.pageBuffer)
 
 	// a limit of 0 means no limit, return everything after the offset
-	if pf.limit == 0 {
-		end = len(pf.pageBuffer)
+	if pf.limit != 0 && pf.limit < end-start {
+		end = start + pf.limit
 	}
 
 	// we'll return an empty array when the offset is greater than the number of elements
 	if start >= len(pf.pageBuffer) {
 		start = len(pf.pageBuffer)
 		end = start
-	}
-
-	if end >= len(pf.pageBuffer) {
-		end = len(pf.pageBuffer)
 	}
 
 	page := pf.pageBuffer[start:end]
