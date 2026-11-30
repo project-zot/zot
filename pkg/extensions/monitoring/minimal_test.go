@@ -224,3 +224,28 @@ func TestStorageOperationTimeHistogram(t *testing.T) {
 			ShouldEqual, 0)
 	})
 }
+
+func TestMetaParseProgressIsForceSent(t *testing.T) {
+	Convey("Startup parse progress is recorded even before a scrape enables metrics", t, func() {
+		metricsServer := monitoring.NewMetricsServer(false, log.NewTestLogger())
+		defer metricsServer.Stop()
+
+		So(metricsServer.IsEnabled(), ShouldBeFalse)
+
+		monitoring.SetMetaParseProgress(metricsServer, 0, 10, 4, 1)
+
+		for measure, want := range map[string]float64{
+			"complete": 0, "repositories": 10, "processed": 4, "failed": 1,
+		} {
+			got, found := minimalGauge(metricsServer, "zot.meta.parse.progress", []string{measure})
+			So(found, ShouldBeTrue)
+			So(got, ShouldEqual, want)
+		}
+
+		monitoring.SetMetaParseComplete(metricsServer)
+
+		got, found := minimalGauge(metricsServer, "zot.meta.parse.progress", []string{"complete"})
+		So(found, ShouldBeTrue)
+		So(got, ShouldEqual, 1)
+	})
+}

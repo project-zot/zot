@@ -1010,3 +1010,22 @@ func setupMetricsBearerAuthServerCerts(t *testing.T) (string, string) {
 
 	return serverCertPath, serverKeyPath
 }
+
+func TestMetaParseProgressIsForceSent(t *testing.T) {
+	Convey("Startup parse progress is exported even before a scrape enables metrics", t, func() {
+		metricsServer := monitoring.NewMetricsServer(false, log.NewTestLogger())
+		So(metricsServer.IsEnabled(), ShouldBeFalse)
+
+		monitoring.SetMetaParseProgress(metricsServer, 0, 10, 4, 1)
+
+		for measure, want := range map[string]float64{
+			"complete": 0, "repositories": 10, "processed": 4, "failed": 1,
+		} {
+			So(prometheusGauge("zot_meta_parse_progress", map[string]string{"measure": measure}), ShouldEqual, want)
+		}
+
+		monitoring.SetMetaParseComplete(metricsServer)
+
+		So(prometheusGauge("zot_meta_parse_progress", map[string]string{"measure": "complete"}), ShouldEqual, 1)
+	})
+}

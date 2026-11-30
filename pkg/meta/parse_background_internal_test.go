@@ -429,3 +429,180 @@ func TestBackgroundParseRepairsTagOverwrittenByConcurrentWriter(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// recordingMetrics counts force-sent metrics, whatever the build's metric payload type.
+type recordingMetrics struct {
+	forceSent atomic.Int32
+}
+
+func (m *recordingMetrics) SendMetric(any)      {}
+func (m *recordingMetrics) ForceSendMetric(any) { m.forceSent.Add(1) }
+func (m *recordingMetrics) ReceiveMetrics() any { return nil }
+func (m *recordingMetrics) IsEnabled() bool     { return false }
+func (m *recordingMetrics) Stop()               {}
+
+// parseProgressMeasures is the number of zot_meta_parse_progress measures one progress update sends.
+const parseProgressMeasures = 4
+
+func TestBackgroundParsePublishesProgress(t *testing.T) {
+	t.Run("a full walk publishes start, per-repo and final progress", func(t *testing.T) {
+		store, digest := imageRepoStore(t, []string{"repo"}, nil)
+
+		metaDB := mocks.MetaDBMock{
+			GetRepoMetaFn: func(_ context.Context, repo string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{Name: repo, Tags: map[mTypes.Tag]mTypes.Descriptor{
+					"tag1": {Digest: digest.String()},
+				}}, nil
+			},
+		}
+
+		metrics := &recordingMetrics{}
+
+		status := StartBackgroundParseStorage(context.Background(), metaDB,
+			storage.StoreController{DefaultStore: store}, false, "", log.NewTestLogger(), metrics)
+		<-status.Done()
+		require.NoError(t, status.Err())
+
+		// Background start, walk start, the last repo and completion.
+		require.Equal(t, int32(4*parseProgressMeasures), metrics.forceSent.Load())
+	})
+
+	t.Run("a matching fast-restart stamp only marks the parse complete", func(t *testing.T) {
+		metaDB := mocks.MetaDBMock{
+			GetFastRestartStampFn: func() (string, error) { return "v1", nil },
+			GetAllRepoNamesFn: func() ([]string, error) {
+				t.Error("a matching stamp must skip the walk")
+
+				return nil, nil
+			},
+		}
+
+		metrics := &recordingMetrics{}
+
+		status := StartBackgroundParseStorage(context.Background(), metaDB,
+			storage.StoreController{DefaultStore: mocks.MockedImageStore{}}, true, "v1", log.NewTestLogger(), metrics)
+		<-status.Done()
+		require.NoError(t, status.Err())
+		require.True(t, status.Ready())
+
+		// Background start, then the single "complete" measure.
+		require.Equal(t, int32(parseProgressMeasures+1), metrics.forceSent.Load())
+	})
+}
+
+func TestHeldRepoReadLockStoreDoesNotRelock(t *testing.T) {
+	lock := &sync.RWMutex{}
+	lock.Lock() // any real lock acquisition would now block
+
+	defer lock.Unlock()
+
+	store := heldRepoReadLockStore{ImageStore: rwLockStore{
+		MockedImageStore: mocks.MockedImageStore{},
+		lock:             lock,
+		once:             &sync.Once{},
+		onFirstRLock:     func() {},
+	}}
+
+	var calls int
+
+	run := func() error {
+		calls++
+
+		return errParseInternal
+	}
+
+	require.ErrorIs(t, store.WithRepoReadLock("repo", run), errParseInternal)
+	require.ErrorIs(t, store.WithBlobstoreReadLock(run), errParseInternal)
+	store.RLock(nil)
+	store.RUnlock(nil)
+	require.Equal(t, 2, calls)
+}
+
+// repairTags gives up, marking the repo partial, when it cannot re-read RepoMeta or re-apply a lost tag.
+func TestBackgroundParseRepairTagsFailures(t *testing.T) {
+	lostTagMeta := func(_ context.Context, repo string) (mTypes.RepoMeta, error) {
+		return mTypes.RepoMeta{Name: repo, Tags: map[mTypes.Tag]mTypes.Descriptor{}}, nil
+	}
+
+	t.Run("RepoMeta cannot be re-read", func(t *testing.T) {
+		store, _ := imageRepoStore(t, []string{"repo"}, nil)
+
+		metaDB := mocks.MetaDBMock{
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, errParseInternal
+			},
+		}
+
+		partial, err := parseRepoWith(context.Background(), "repo", metaDB,
+			storage.StoreController{DefaultStore: store}, log.NewTestLogger(), false, parseOptions{background: true})
+		require.NoError(t, err)
+		require.True(t, partial)
+	})
+
+	t.Run("manifest blob cannot be re-read", func(t *testing.T) {
+		store, digest := imageRepoStore(t, []string{"repo"}, nil)
+
+		var manifestReads atomic.Int32
+
+		getBlob := store.GetBlobContentFn
+		store.GetBlobContentFn = func(repo string, blobDigest godigest.Digest) ([]byte, error) {
+			if blobDigest == digest && manifestReads.Add(1) > 1 {
+				return nil, errParseInternal
+			}
+
+			return getBlob(repo, blobDigest)
+		}
+
+		partial, err := parseRepoWith(context.Background(), "repo", mocks.MetaDBMock{GetRepoMetaFn: lostTagMeta},
+			storage.StoreController{DefaultStore: store}, log.NewTestLogger(), false, parseOptions{background: true})
+		require.NoError(t, err)
+		require.True(t, partial)
+		require.Equal(t, int32(2), manifestReads.Load())
+	})
+
+	t.Run("lost tag cannot be re-applied", func(t *testing.T) {
+		store, _ := imageRepoStore(t, []string{"repo"}, nil)
+
+		var sets atomic.Int32
+
+		metaDB := mocks.MetaDBMock{
+			GetRepoMetaFn: lostTagMeta,
+			SetRepoReferenceFn: func(context.Context, string, string, mTypes.ImageMeta) error {
+				if sets.Add(1) > 1 {
+					return errParseInternal
+				}
+
+				return nil
+			},
+		}
+
+		partial, err := parseRepoWith(context.Background(), "repo", metaDB,
+			storage.StoreController{DefaultStore: store}, log.NewTestLogger(), false, parseOptions{background: true})
+		require.NoError(t, err)
+		require.True(t, partial)
+		require.Equal(t, int32(2), sets.Load())
+	})
+}
+
+func TestSetImageMetaFromInputRecorded(t *testing.T) {
+	t.Run("unsupported media type is not recorded", func(t *testing.T) {
+		recorded, err := setImageMetaFromInput(context.Background(), "repo", "tag", "application/vnd.unknown",
+			godigest.FromString("blob"), []byte("{}"), mocks.MockedImageStore{}, mocks.MetaDBMock{},
+			log.NewTestLogger())
+		require.NoError(t, err)
+		require.False(t, recorded)
+	})
+
+	t.Run("signature meta write failure is returned", func(t *testing.T) {
+		metaDB := mocks.MetaDBMock{
+			AddManifestSignatureFn: func(string, godigest.Digest, mTypes.SignatureMetadata) error {
+				return errParseInternal
+			},
+		}
+
+		_, err := parseRepoWith(context.Background(), "repo", metaDB,
+			storage.StoreController{DefaultStore: cosignSignedRepoStore(t)}, log.NewTestLogger(), false,
+			parseOptions{background: true})
+		require.ErrorIs(t, err, errParseInternal)
+	})
+}
