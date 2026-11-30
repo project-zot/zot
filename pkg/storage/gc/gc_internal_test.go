@@ -4550,16 +4550,11 @@ func TestGCTaskGeneratorStorageErrClasses(t *testing.T) {
 				visited := map[string]int{}
 				err := runGCGenerator(ctx, gen, visited)
 
-				if backend.WalkAbortsOnNestedMissing {
-					So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
-					So(errors.Is(err, zerr.ErrStorageMissing), ShouldBeFalse)
-					So(gen.IsDone(), ShouldBeFalse)
-					So(visited, ShouldNotContainKey, "c/repo")
-				} else {
-					So(err, ShouldBeNil)
-					So(gen.IsDone(), ShouldBeTrue)
-					So(visited, ShouldContainKey, "c/repo")
-				}
+				// A one-shot nested deletion is recovered by the bounded read retry,
+				// including on backends whose first walk aborts on nested Missing.
+				So(err, ShouldBeNil)
+				So(gen.IsDone(), ShouldBeTrue)
+				So(visited, ShouldContainKey, "c/repo")
 
 				gen.Reset()
 

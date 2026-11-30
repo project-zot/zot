@@ -28,7 +28,7 @@ import (
 func New(config *config.Config, linter common.Lint, metrics monitoring.MetricServer,
 	log log.Logger, recorder events.Recorder,
 ) (StoreController, error) {
-	storeController := StoreController{}
+	storeController := StoreController{log: log}
 
 	if config.Storage.RootDirectory == "" {
 		// we can't proceed without global storage

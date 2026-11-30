@@ -29,6 +29,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/scheduler"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 	"zotregistry.dev/zot/v2/pkg/storage/errclass"
+	"zotregistry.dev/zot/v2/pkg/storage/retryread"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
@@ -1213,7 +1214,8 @@ type DedupeTaskGenerator struct {
 	// of any later Reset(). It is an atomic.Pointer because checkCompletion() compares
 	// a captured run against the current one from task executor goroutines, while
 	// Next()/Reset() update it from the scheduler goroutine.
-	run atomic.Pointer[restoreRunState]
+	run         atomic.Pointer[restoreRunState]
+	nextRetryAt time.Time
 }
 
 func (gen *DedupeTaskGenerator) Name() string {
@@ -1308,10 +1310,14 @@ func (gen *DedupeTaskGenerator) Next() (scheduler.Task, error) {
 	/* at first run get from storage currently found repositories so that we skip the ones that gets synced/uploaded
 	while this generator runs, there are deduped/restored inline, no need to run dedupe/restore again */
 	if len(gen.repos) == 0 {
-		gen.repos, err = gen.ImgStore.GetRepositories()
+		readStore := retryread.NewStore(context.Background(), gen.ImgStore, gen.Log, "dedupe-generator")
+		gen.repos, err = readStore.GetRepositories()
 		if err != nil {
 			//nolint: dupword
 			gen.Log.Error().Err(err).Str("component", "dedupe").Msg("failed to get list of repositories")
+			if retryread.IsTransient(err) {
+				gen.nextRetryAt = time.Now().Add(retryread.ExhaustedCooldown)
+			}
 
 			return nil, err
 		}
@@ -1330,12 +1336,18 @@ func (gen *DedupeTaskGenerator) Next() (scheduler.Task, error) {
 
 	// group every blob path by digest, once per run rather than once per digest
 	if gen.blobPaths == nil {
-		digests, blobPaths, listErr := BlobPathsByDigest(gen.ImgStore, gen.repos, gen.Log)
+		readStore := retryread.NewStore(context.Background(), gen.ImgStore, gen.Log, "dedupe-generator")
+		digests, blobPaths, listErr := BlobPathsByDigest(readStore, gen.repos, gen.Log)
 		if listErr != nil {
 			gen.Log.Error().Err(listErr).Str("component", "dedupe").Msg("failed to get blob paths by digest")
+			if retryread.IsTransient(listErr) {
+				gen.nextRetryAt = time.Now().Add(retryread.ExhaustedCooldown)
+			}
 
 			return nil, listErr
 		}
+
+		gen.nextRetryAt = time.Time{}
 
 		/* assign only once the listing has completed: keeping a partial snapshot would make
 		the scheduler's next call treat it as the whole of storage, so the run would report
@@ -1386,7 +1398,7 @@ func (gen *DedupeTaskGenerator) IsDone() bool {
 }
 
 func (gen *DedupeTaskGenerator) IsReady() bool {
-	return true
+	return time.Now().After(gen.nextRetryAt)
 }
 
 func (gen *DedupeTaskGenerator) Reset() {
@@ -1407,6 +1419,7 @@ func (gen *DedupeTaskGenerator) Reset() {
 	gen.digests = nil
 	gen.blobPaths = nil
 	gen.nextIndex = 0
+	gen.nextRetryAt = time.Time{}
 }
 
 type dedupeTask struct {
@@ -1484,6 +1497,7 @@ type StorageMetricsInitGenerator struct {
 	rand           *rand.Rand
 	Log            zlog.Logger
 	MaxDelay       int
+	nextRetryAt    time.Time
 }
 
 func (gen *StorageMetricsInitGenerator) Name() string {
@@ -1499,10 +1513,17 @@ func (gen *StorageMetricsInitGenerator) Next() (scheduler.Task, error) {
 
 	gen.nextRun = time.Now().Add(time.Duration(delay) * time.Second)
 
-	repo, err := gen.ImgStore.GetNextRepository(gen.processedRepos)
+	readStore := retryread.NewStore(context.Background(), gen.ImgStore, gen.Log, "storage-metrics-generator")
+	repo, err := readStore.GetNextRepository(gen.processedRepos)
 	if err != nil {
+		if retryread.IsTransient(err) {
+			gen.nextRetryAt = time.Now().Add(retryread.ExhaustedCooldown)
+		}
+
 		return nil, err
 	}
+
+	gen.nextRetryAt = time.Time{}
 
 	gen.Log.Debug().Str("repo", repo).Int("randomDelay", delay).Msg("generate task for storage metrics")
 
@@ -1522,13 +1543,16 @@ func (gen *StorageMetricsInitGenerator) IsDone() bool {
 }
 
 func (gen *StorageMetricsInitGenerator) IsReady() bool {
-	return time.Now().After(gen.nextRun)
+	now := time.Now()
+
+	return now.After(gen.nextRun) && now.After(gen.nextRetryAt)
 }
 
 func (gen *StorageMetricsInitGenerator) Reset() {
 	gen.processedRepos = make(map[string]struct{})
 	gen.done = false
 	gen.nextRun = time.Time{}
+	gen.nextRetryAt = time.Time{}
 }
 
 type smTask struct {

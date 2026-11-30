@@ -16,7 +16,9 @@ import (
 	zerr "zotregistry.dev/zot/v2/errors"
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/compat"
+	zlog "zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/storage/errclass"
+	"zotregistry.dev/zot/v2/pkg/storage/retryread"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
@@ -62,7 +64,7 @@ func (sc StoreController) CheckAllBlobsIntegrity(ctx context.Context) (ScrubResu
 	imageStoreList[""] = sc.DefaultStore
 
 	for _, imgStore := range imageStoreList {
-		imgStoreResults, err := CheckImageStoreBlobsIntegrity(ctx, imgStore)
+		imgStoreResults, err := checkImageStoreBlobsIntegrity(ctx, imgStore, sc.log)
 		if err != nil {
 			return results, err
 		}
@@ -74,15 +76,22 @@ func (sc StoreController) CheckAllBlobsIntegrity(ctx context.Context) (ScrubResu
 }
 
 func CheckImageStoreBlobsIntegrity(ctx context.Context, imgStore storageTypes.ImageStore) ([]ScrubImageResult, error) {
+	return checkImageStoreBlobsIntegrity(ctx, imgStore, zlog.Logger{})
+}
+
+func checkImageStoreBlobsIntegrity(ctx context.Context, imgStore storageTypes.ImageStore,
+	log zlog.Logger,
+) ([]ScrubImageResult, error) {
 	results := []ScrubImageResult{}
 
-	repos, err := imgStore.GetRepositories()
+	readStore := retryread.NewStore(ctx, imgStore, log, "scrub-enumerator")
+	repos, err := readStore.GetRepositories()
 	if err != nil {
 		return results, err
 	}
 
 	for _, repo := range repos {
-		imageResults, err := CheckRepo(ctx, repo, imgStore)
+		imageResults, err := checkRepo(ctx, repo, imgStore, log)
 		if err != nil {
 			return results, err
 		}
@@ -96,10 +105,25 @@ func CheckImageStoreBlobsIntegrity(ctx context.Context, imgStore storageTypes.Im
 // CheckRepo is the main entry point for the scrub task
 // We aim for eventual consistency (locks, etc) since this task contends with data path.
 func CheckRepo(ctx context.Context, imageName string, imgStore storageTypes.ImageStore) ([]ScrubImageResult, error) {
+	return checkRepo(ctx, imageName, imgStore, zlog.Logger{})
+}
+
+// CheckRepoWithLogger is the logger-aware entry point used by the scheduled
+// scrub task so retry outcomes remain visible in the normal scrub log stream.
+func CheckRepoWithLogger(ctx context.Context, imageName string, imgStore storageTypes.ImageStore,
+	log zlog.Logger,
+) ([]ScrubImageResult, error) {
+	return checkRepo(ctx, imageName, imgStore, log)
+}
+
+func checkRepo(ctx context.Context, imageName string, imgStore storageTypes.ImageStore,
+	log zlog.Logger,
+) ([]ScrubImageResult, error) {
 	results := []ScrubImageResult{}
+	readStore := retryread.NewStore(ctx, imgStore, log, "scrub")
 
 	// getIndex holds the lock
-	indexContent, err := getIndex(imageName, imgStore)
+	indexContent, err := getIndex(imageName, readStore)
 	if err != nil {
 		return results, err
 	}
@@ -119,7 +143,7 @@ func CheckRepo(ctx context.Context, imageName string, imgStore storageTypes.Imag
 		tag := manifest.Annotations[ispec.AnnotationRefName]
 
 		// checkImage holds the lock
-		layers, err := checkImage(manifest, imgStore, imageName, tag, scrubbedManifests)
+		layers, err := checkImage(manifest, readStore, imageName, tag, scrubbedManifests)
 		if err == nil && len(layers) > 0 {
 			// CheckLayers doesn't use locks
 			// Only update result if current status is not "affected" to preserve subject/blob issues

@@ -32,6 +32,7 @@ import (
 	common "zotregistry.dev/zot/v2/pkg/storage/common"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 	"zotregistry.dev/zot/v2/pkg/storage/errclass"
+	"zotregistry.dev/zot/v2/pkg/storage/retryread"
 	"zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
@@ -132,6 +133,12 @@ func NewGarbageCollect(imgStore types.ImageStore, metaDB mTypes.MetaDB, opts Opt
 		log:       log,
 		metrics:   metrics,
 	}
+}
+
+func (gc GarbageCollect) withImageStore(imgStore types.ImageStore) GarbageCollect {
+	gc.imgStore = imgStore
+
+	return gc
 }
 
 /*
@@ -1543,7 +1550,8 @@ type GCTaskGenerator struct {
 	// sweep tracks the status of the current or last sweep.
 	sweep sweepState
 	// forceSweep lets the next sweep start outside the time window, when requested on demand.
-	forceSweep atomic.Bool
+	forceSweep  atomic.Bool
+	nextRetryAt time.Time
 }
 
 func (gen *GCTaskGenerator) getRandomDelay() time.Duration {
@@ -1588,9 +1596,14 @@ func (gen *GCTaskGenerator) Next() (scheduler.Task, error) {
 	if err != nil {
 		// the scheduler retries the generator later, so the sweep keeps running
 		gen.sweep.setError(err)
+		if retryread.IsTransient(err) {
+			gen.nextRetryAt = time.Now().Add(retryread.ExhaustedCooldown)
+		}
 
 		return nil, err
 	}
+
+	gen.nextRetryAt = time.Time{}
 
 	if repo == "" {
 		gen.done = true
@@ -1624,8 +1637,10 @@ func (gen *GCTaskGenerator) Next() (scheduler.Task, error) {
 // or an empty name when there is none left. Repositories owned by other members are marked
 // as processed, so the sweep still ends once every repository has been seen.
 func (gen *GCTaskGenerator) getNextOwnedRepository() (string, error) {
+	store := retryread.NewStore(context.Background(), gen.imgStore, gen.gc.log, "gc-generator")
+
 	for {
-		repo, err := gen.imgStore.GetNextRepository(gen.processedRepos)
+		repo, err := store.GetNextRepository(gen.processedRepos)
 		if err != nil || repo == "" {
 			return repo, err
 		}
@@ -1667,7 +1682,7 @@ func (gen *GCTaskGenerator) IsDone() bool {
 func (gen *GCTaskGenerator) IsReady() bool {
 	now := time.Now()
 
-	if !now.After(gen.nextRun) {
+	if !now.After(gen.nextRun) || !now.After(gen.nextRetryAt) {
 		return false
 	}
 
@@ -1705,6 +1720,7 @@ func (gen *GCTaskGenerator) Reset() {
 	gen.done = false
 	gen.nextRun = time.Time{}
 	gen.nextRepo, gen.nextRepoErr, gen.nextRepoKnown = "", nil, false
+	gen.nextRetryAt = time.Time{}
 }
 
 type gcTask struct {
@@ -1721,8 +1737,8 @@ func NewGCTask(imgStore types.ImageStore, gc GarbageCollect, repo string,
 }
 
 func (gct *gcTask) DoWork(ctx context.Context) error {
-	// run task
-	err := gct.gc.CleanRepo(ctx, gct.repo) //nolint: contextcheck
+	store := retryread.NewStore(ctx, gct.imgStore, gct.gc.log, "gc")
+	err := gct.gc.withImageStore(store).CleanRepo(ctx, gct.repo) //nolint: contextcheck
 
 	if gct.onDone != nil {
 		gct.onDone(err)
