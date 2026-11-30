@@ -65,6 +65,8 @@ type MetaDBMock struct {
 
 	GetImageMetaFn func(digest godigest.Digest) (mTypes.ImageMeta, error)
 
+	GetUnexpandedImageMetaFn func(digest godigest.Digest) (mTypes.ImageMeta, error)
+
 	GetMultipleRepoMetaFn func(ctx context.Context, filter func(repoMeta mTypes.RepoMeta) bool,
 	) ([]mTypes.RepoMeta, error)
 
@@ -84,7 +86,8 @@ type MetaDBMock struct {
 
 	UpdateStatsOnDownloadFn func(repo string, reference string) error
 
-	UpdateSignaturesValidityFn func(ctx context.Context, crepo string, manifestDigest godigest.Digest) error
+	SetSignaturesValidityFn func(ctx context.Context, repo string, manifestDigest godigest.Digest,
+		results []mTypes.SignatureLayerValidity) error
 
 	AddManifestSignatureFn func(repo string, signedManifestDigest godigest.Digest, sygMeta mTypes.SignatureMetadata,
 	) error
@@ -407,6 +410,14 @@ func (sdm MetaDBMock) GetImageMeta(digest godigest.Digest) (mTypes.ImageMeta, er
 	return mTypes.ImageMeta{}, nil
 }
 
+func (sdm MetaDBMock) GetUnexpandedImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error) {
+	if sdm.GetUnexpandedImageMetaFn != nil {
+		return sdm.GetUnexpandedImageMetaFn(digest)
+	}
+
+	return mTypes.ImageMeta{}, nil
+}
+
 func (sdm MetaDBMock) GetMultipleRepoMeta(ctx context.Context, filter func(repoMeta mTypes.RepoMeta) bool,
 ) ([]mTypes.RepoMeta, error) {
 	if sdm.GetMultipleRepoMetaFn != nil {
@@ -468,9 +479,11 @@ func (sdm MetaDBMock) UpdateStatsOnDownload(repo string, reference string) error
 	return nil
 }
 
-func (sdm MetaDBMock) UpdateSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest) error {
-	if sdm.UpdateSignaturesValidityFn != nil {
-		return sdm.UpdateSignaturesValidityFn(ctx, repo, manifestDigest)
+func (sdm MetaDBMock) SetSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest,
+	results []mTypes.SignatureLayerValidity,
+) error {
+	if sdm.SetSignaturesValidityFn != nil {
+		return sdm.SetSignaturesValidityFn(ctx, repo, manifestDigest, results)
 	}
 
 	return nil

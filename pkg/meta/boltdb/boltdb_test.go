@@ -19,6 +19,7 @@ import (
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
+	"zotregistry.dev/zot/v2/pkg/meta"
 	"zotregistry.dev/zot/v2/pkg/meta/boltdb"
 	proto_go "zotregistry.dev/zot/v2/pkg/meta/proto/gen"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
@@ -108,7 +109,7 @@ func TestWrapperErrors(t *testing.T) {
 			})
 		})
 
-		Convey("UpdateSignaturesValidity", func() {
+		Convey("RefreshSignaturesValidity", func() {
 			boltdbWrapper.SetImageTrustStore(imgTrustStore{})
 
 			digest := image.Digest()
@@ -116,7 +117,7 @@ func TestWrapperErrors(t *testing.T) {
 			ctx := context.Background()
 
 			Convey("image meta blob not found", func() {
-				err := boltdbWrapper.UpdateSignaturesValidity(ctx, "repo", digest)
+				err := meta.RefreshSignaturesValidity(ctx, boltdbWrapper, "repo", digest, log)
 				So(err, ShouldBeNil)
 			})
 
@@ -124,7 +125,7 @@ func TestWrapperErrors(t *testing.T) {
 				err := setImageMeta(digest, badProtoBlob, boltdbWrapper.DB)
 				So(err, ShouldBeNil)
 
-				err = boltdbWrapper.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, boltdbWrapper, "repo", digest, log)
 				So(err, ShouldNotBeNil)
 			})
 
@@ -132,7 +133,7 @@ func TestWrapperErrors(t *testing.T) {
 				err := boltdbWrapper.SetImageMeta(digest, imageMeta)
 				So(err, ShouldBeNil)
 
-				err = boltdbWrapper.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, boltdbWrapper, "repo", digest, log)
 				So(err, ShouldNotBeNil)
 			})
 
@@ -143,7 +144,67 @@ func TestWrapperErrors(t *testing.T) {
 				err = setRepoMeta("repo", badProtoBlob, boltdbWrapper.DB)
 				So(err, ShouldBeNil)
 
-				err = boltdbWrapper.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, boltdbWrapper, "repo", digest, log)
+				So(err, ShouldNotBeNil)
+			})
+		})
+
+		Convey("SetSignaturesValidity", func() {
+			digest := image.Digest()
+			ctx := context.Background()
+			results := []mTypes.SignatureLayerValidity{{
+				SignatureType:           "cosign",
+				SignatureManifestDigest: "sig",
+				LayerDigest:             "layer",
+				SignatureKey:            "key",
+				Signer:                  "signer",
+				Date:                    time.Unix(10, 0).UTC(),
+			}}
+
+			Convey("missing repo is a no-op", func() {
+				err := boltdbWrapper.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+			})
+
+			Convey("missing signature map is a no-op", func() {
+				err := boltdbWrapper.SetRepoMeta("repo", mTypes.RepoMeta{Name: "repo"})
+				So(err, ShouldBeNil)
+
+				err = boltdbWrapper.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+			})
+
+			Convey("cancelled context", func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				err := boltdbWrapper.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldNotBeNil)
+			})
+
+			Convey("writes the signer onto the stored layer", func() {
+				err := boltdbWrapper.AddManifestSignature("repo", digest, mTypes.SignatureMetadata{
+					SignatureType:   "cosign",
+					SignatureDigest: "sig",
+					LayersInfo:      []mTypes.LayerInfo{{LayerDigest: "layer", SignatureKey: "key"}},
+				})
+				So(err, ShouldBeNil)
+
+				err = boltdbWrapper.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+
+				repoMeta, err := boltdbWrapper.GetRepoMeta(ctx, "repo")
+				So(err, ShouldBeNil)
+				layer := repoMeta.Signatures[digest.String()]["cosign"][0].LayersInfo[0]
+				So(layer.Signer, ShouldEqual, "signer")
+				So(layer.Date.Unix(), ShouldEqual, time.Unix(10, 0).Unix())
+			})
+
+			Convey("corrupt repo blob", func() {
+				err := setRepoMeta("repo", badProtoBlob, boltdbWrapper.DB)
+				So(err, ShouldBeNil)
+
+				err = boltdbWrapper.SetSignaturesValidity(ctx, "repo", digest, results)
 				So(err, ShouldNotBeNil)
 			})
 		})

@@ -1383,6 +1383,17 @@ func (rc *RedisDB) GetImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error
 	return imageMeta, nil
 }
 
+// GetUnexpandedImageMeta returns the image metadata stored for the digest.
+// An image index is not expanded to the manifests it contains.
+func (rc *RedisDB) GetUnexpandedImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error) {
+	protoImageMeta, err := rc.getProtoImageMeta(context.Background(), digest.String())
+	if err != nil {
+		return mTypes.ImageMeta{}, err
+	}
+
+	return mConvert.GetImageMeta(protoImageMeta), nil
+}
+
 // GetMultipleRepoMeta returns a list of all repos that match the given filter function.
 func (rc *RedisDB) GetMultipleRepoMeta(ctx context.Context, filter func(repoMeta mTypes.RepoMeta) bool) (
 	[]mTypes.RepoMeta, error,
@@ -1595,48 +1606,23 @@ func (rc *RedisDB) DeleteSignature(repo string, signedManifestDigest godigest.Di
 	return err
 }
 
-// UpdateSignaturesValidity checks and updates signatures validity of a given manifest.
-func (rc *RedisDB) UpdateSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest) error {
-	imgTrustStore := rc.ImageTrustStore()
+// SetSignaturesValidity writes verification results onto the signatures of one manifest.
+func (rc *RedisDB) SetSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest,
+	results []mTypes.SignatureLayerValidity,
+) error {
+	if zcommon.IsContextDone(ctx) {
+		return ctx.Err()
+	}
 
-	if imgTrustStore == nil {
+	if len(results) == 0 {
 		return nil
 	}
 
-	// Read the signatures, verify them without holding the repo lock, then write the results back.
-	// get ManifestData of signed manifest
-	protoImageMeta, err := rc.getProtoImageMeta(ctx, manifestDigest.String())
-	if err != nil {
-		if errors.Is(err, zerr.ErrImageMetaNotFound) {
-			// manifest meta not found, updating signatures with details about validity and author will not be performed
-			return nil
-		}
-
-		return err
-	}
-
-	verifyImageMeta := mConvert.GetImageMeta(protoImageMeta)
-
-	protoRepoMeta, err := rc.getProtoRepoMeta(ctx, repo)
-	if err != nil {
-		return err
-	}
-
-	signatures := protoRepoMeta.Signatures[manifestDigest.String()]
-	if signatures == nil {
-		return nil
-	}
-
-	validity, err := common.VerifyManifestSignatures(ctx, imgTrustStore, repo, manifestDigest, verifyImageMeta,
-		signatures, rc.Log)
-	if err != nil {
-		return err
-	}
+	validity := common.SignaturesValidityFrom(results)
 
 	return rc.withRSLocks(ctx, []string{rc.getRepoLockKey(repo)}, func() error {
 		repoMetaBlob, err := rc.Client.HGet(ctx, rc.RepoMetaKey, repo).Bytes()
 		if errors.Is(err, redis.Nil) {
-			// the repo was removed while its signatures were verified
 			return nil
 		}
 
@@ -1650,6 +1636,10 @@ func (rc *RedisDB) UpdateSignaturesValidity(ctx context.Context, repo string, ma
 		protoRepoMeta, err := unmarshalProtoRepoMeta(repo, repoMetaBlob)
 		if err != nil {
 			return err
+		}
+
+		if protoRepoMeta.Signatures[manifestDigest.String()] == nil {
+			return nil
 		}
 
 		common.ApplySignaturesValidity(protoRepoMeta.Signatures[manifestDigest.String()], validity)

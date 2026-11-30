@@ -15,6 +15,7 @@ import (
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/compat"
 	"zotregistry.dev/zot/v2/pkg/log"
+	"zotregistry.dev/zot/v2/pkg/meta/common"
 	"zotregistry.dev/zot/v2/pkg/meta/convert"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	stypes "zotregistry.dev/zot/v2/pkg/storage/types"
@@ -257,6 +258,8 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 
 	var partial bool
 
+	signedManifests := map[godigest.Digest]struct{}{}
+
 	err := imageStore.WithRepoReadLock(repo, func() error {
 		indexBlob, err := imageStore.GetIndexContent(repo)
 		if err != nil {
@@ -355,20 +358,39 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 				setOpts = append(setOpts, mTypes.WithPushTimestamp(modTime))
 			}
 
-			err = SetImageMetaFromInput(context.Background(), repo, reference, manifest.MediaType, manifest.Digest, manifestBlob,
-				imageStore, metaDB, log, setOpts...)
+			signedManifestDigest, err := setImageMetaFromInput(context.Background(), repo, reference, manifest.MediaType,
+				manifest.Digest, manifestBlob, imageStore, metaDB, log, signatureLayersInfo, setOpts...)
 			if err != nil {
 				log.Error().Err(err).Str("repository", repo).Str("tag", tag).
 					Msg("failed to set metadata for image")
 
 				return err
 			}
+
+			if signedManifestDigest != "" {
+				signedManifests[signedManifestDigest] = struct{}{}
+			}
 		}
 
 		return nil
 	})
+	if err != nil {
+		return partial, err
+	}
 
-	return partial, err
+	// Verification reads signature layers from the store. The parse read lock is released first,
+	// so that read is not nested inside the lock this walk already held.
+	for manifestDigest := range signedManifests {
+		err = RefreshSignaturesValidity(context.Background(), metaDB, repo, manifestDigest, log)
+		if err != nil {
+			log.Error().Err(err).Str("repository", repo).Str("digest", manifestDigest.String()).
+				Msg("failed to verify signature validity for signed image")
+
+			return partial, err
+		}
+	}
+
+	return partial, nil
 }
 
 // checkRepoMetaCoverage decides whether the startup walk can skip this repo.
@@ -581,7 +603,29 @@ func getAllRepos(storeController stypes.StoreController, log log.Logger) ([]stri
 	return allRepos, nil
 }
 
+// readSignatureLayers reads the layers of one signature manifest.
+type readSignatureLayers func(repo, tag, manifestDigest, signatureType string, manifestBlob []byte,
+	imageStore stypes.ImageStore, log log.Logger) ([]mTypes.LayerInfo, error)
+
+// GetSignatureLayersInfo takes the store read lock and reads the signature layers.
 func GetSignatureLayersInfo(repo, tag, manifestDigest, signatureType string, manifestBlob []byte,
+	imageStore stypes.ImageStore, log log.Logger,
+) ([]mTypes.LayerInfo, error) {
+	var layers []mTypes.LayerInfo
+
+	err := imageStore.WithRepoReadLock(repo, func() error {
+		var readErr error
+
+		layers, readErr = signatureLayersInfo(repo, tag, manifestDigest, signatureType, manifestBlob, imageStore, log)
+
+		return readErr
+	})
+
+	return layers, err
+}
+
+// signatureLayersInfo reads signature layers. The caller already holds the store read lock.
+func signatureLayersInfo(repo, tag, manifestDigest, signatureType string, manifestBlob []byte,
 	imageStore stypes.ImageStore, log log.Logger,
 ) ([]mTypes.LayerInfo, error) {
 	switch signatureType {
@@ -607,35 +651,31 @@ func getCosignSignatureLayersInfo(
 		return layers, err
 	}
 
-	err := imageStore.WithRepoReadLock(repo, func() error {
-		for _, layer := range manifestContent.Layers {
-			// the layer is loaded from storage when the signature is verified, it only has to be there
-			if _, _, _, err := imageStore.StatBlob(repo, layer.Digest); err != nil {
-				log.Error().Err(err).Str("repository", repo).Str("reference", tag).Str("layerDigest", layer.Digest.String()).Msg(
-					"failed to get cosign signature layer")
+	for _, layer := range manifestContent.Layers {
+		// the layer is loaded from storage when the signature is verified, it only has to be there
+		if _, _, _, err := imageStore.StatBlob(repo, layer.Digest); err != nil {
+			log.Error().Err(err).Str("repository", repo).Str("reference", tag).Str("layerDigest", layer.Digest.String()).Msg(
+				"failed to get cosign signature layer")
 
-				return err
-			}
-
-			// The legacy cosign annotation is absent on sigstore-bundle referrers (and any other
-			// non-legacy cosign format) by design. SignatureKey is simply left
-			// empty below in that case.
-			layerSigKey, ok := layer.Annotations[zcommon.CosignSigKey]
-			if !ok {
-				log.Debug().Str("repository", repo).Str("reference", tag).Str("layerDigest", layer.Digest.String()).Msg(
-					"cosign signature layer has no legacy signature-key annotation")
-			}
-
-			layers = append(layers, mTypes.LayerInfo{
-				LayerDigest:  layer.Digest.String(),
-				SignatureKey: layerSigKey,
-			})
+			return layers, err
 		}
 
-		return nil
-	})
+		// The legacy cosign annotation is absent on sigstore-bundle referrers (and any other
+		// non-legacy cosign format) by design. SignatureKey is simply left
+		// empty below in that case.
+		layerSigKey, ok := layer.Annotations[zcommon.CosignSigKey]
+		if !ok {
+			log.Debug().Str("repository", repo).Str("reference", tag).Str("layerDigest", layer.Digest.String()).Msg(
+				"cosign signature layer has no legacy signature-key annotation")
+		}
 
-	return layers, err
+		layers = append(layers, mTypes.LayerInfo{
+			LayerDigest:  layer.Digest.String(),
+			SignatureKey: layerSigKey,
+		})
+	}
+
+	return layers, nil
 }
 
 func getNotationSignatureLayersInfo(
@@ -665,33 +705,84 @@ func getNotationSignatureLayersInfo(
 
 	layer := manifestContent.Layers[0].Digest
 
-	err := imageStore.WithRepoReadLock(repo, func() error {
-		// the layer is loaded from storage when the signature is verified, it only has to be there
-		if _, _, _, err := imageStore.StatBlob(repo, layer); err != nil {
-			log.Error().Err(err).Str("repository", repo).Str("reference", manifestDigest).Str("layerDigest", layer.String()).Msg(
-				"failed to get notation signature blob")
+	// the layer is loaded from storage when the signature is verified, it only has to be there
+	if _, _, _, err := imageStore.StatBlob(repo, layer); err != nil {
+		log.Error().Err(err).Str("repository", repo).Str("reference", manifestDigest).Str("layerDigest", layer.String()).Msg(
+			"failed to get notation signature blob")
 
-			return err
-		}
+		return layers, err
+	}
 
-		layerSigKey := manifestContent.Layers[0].MediaType
-
-		layers = append(layers, mTypes.LayerInfo{
-			LayerDigest:  layer.String(),
-			SignatureKey: layerSigKey,
-		})
-
-		return nil
+	layers = append(layers, mTypes.LayerInfo{
+		LayerDigest:  layer.String(),
+		SignatureKey: manifestContent.Layers[0].MediaType,
 	})
 
-	return layers, err
+	return layers, nil
 }
 
-// SetImageMetaFromInput tries to set manifest metadata and update repo metadata by adding the current tag
-// (in case the reference is a tag). The function expects image manifests and indexes (multi arch images).
+// RefreshSignaturesValidity verifies the signature layers of one manifest and writes the results.
+// It loads each layer through the trust store, which reads the image store, so the caller must not
+// already hold a store lock. A nil trust store, a missing image row, or a manifest with no signatures
+// leaves the database unchanged.
+func RefreshSignaturesValidity(ctx context.Context, metaDB mTypes.MetaDB, repo string,
+	manifestDigest godigest.Digest, log log.Logger,
+) error {
+	if metaDB.ImageTrustStore() == nil {
+		return nil
+	}
+
+	if zcommon.IsContextDone(ctx) {
+		return ctx.Err()
+	}
+
+	imageMeta, err := metaDB.GetUnexpandedImageMeta(manifestDigest)
+	if err != nil {
+		if errors.Is(err, zerr.ErrImageMetaNotFound) {
+			return nil
+		}
+
+		return err
+	}
+
+	repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+	if err != nil {
+		return err
+	}
+
+	signatures := repoMeta.Signatures[manifestDigest.String()]
+	if len(signatures) == 0 {
+		return nil
+	}
+
+	protoSignatures := convert.GetProtoSignatures(map[string]mTypes.ManifestSignatures{
+		manifestDigest.String(): signatures,
+	})
+
+	validity, err := common.VerifyManifestSignatures(ctx, metaDB.ImageTrustStore(), repo, manifestDigest, imageMeta,
+		protoSignatures[manifestDigest.String()], log)
+	if err != nil {
+		return err
+	}
+
+	return metaDB.SetSignaturesValidity(ctx, repo, manifestDigest, validity.Results())
+}
+
+// SetImageMetaFromInput records manifest metadata and, when the manifest is a signature, the signature
+// itself. It expects image manifests and indexes. It returns the signed subject digest when it recorded a
+// signature, and an empty digest otherwise. The caller verifies that signature after it has released any
+// store lock it holds.
 func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest, blob []byte,
 	imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger, setOpts ...mTypes.SetRepoReferenceOption,
-) error {
+) (godigest.Digest, error) {
+	return setImageMetaFromInput(ctx, repo, reference, mediaType, digest, blob, imageStore, metaDB, log,
+		GetSignatureLayersInfo, setOpts...)
+}
+
+func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest, blob []byte,
+	imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger, readLayers readSignatureLayers,
+	setOpts ...mTypes.SetRepoReferenceOption,
+) (godigest.Digest, error) {
 	var imageMeta mTypes.ImageMeta
 
 	if compat.IsImageManifestMediaType(mediaType) { //nolint:gocritic // not converting to switch-case
@@ -702,27 +793,26 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 		if err != nil {
 			log.Error().Err(err).Str("component", "metadb").Msg("failed to unmarshal image manifest")
 
-			return err
+			return "", err
 		}
 
 		if manifestContent.Config.MediaType == ispec.MediaTypeImageConfig ||
 			compat.IsCompatibleConfigMediaType(manifestContent.Config.MediaType) {
 			configBlob, err := imageStore.GetBlobContent(repo, manifestContent.Config.Digest)
 			if err != nil {
-				return err
+				return "", err
 			}
 
 			err = json.Unmarshal(configBlob, &configContent)
 			if err != nil {
-				return err
+				return "", err
 			}
 		}
 
 		if isSig, sigType, signedManifestDigest := isSignature(reference, manifestContent); isSig {
-			layers, err := GetSignatureLayersInfo(repo, reference, digest.String(), sigType,
-				blob, imageStore, log)
+			layers, err := readLayers(repo, reference, digest.String(), sigType, blob, imageStore, log)
 			if err != nil {
-				return err
+				return "", err
 			}
 
 			err = metaDB.AddManifestSignature(repo, signedManifestDigest,
@@ -737,18 +827,10 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 					Str("manifestDigest", signedManifestDigest.String()).
 					Msg("failed set signature meta for signed image")
 
-				return err
+				return "", err
 			}
 
-			err = metaDB.UpdateSignaturesValidity(ctx, repo, signedManifestDigest)
-			if err != nil {
-				log.Error().Err(err).Str("repository", repo).Str("reference", reference).Str("digest",
-					signedManifestDigest.String()).Msg("failed to verify signature validity for signed image")
-
-				return err
-			}
-
-			return nil
+			return signedManifestDigest, nil
 		}
 
 		imageMeta = convert.GetImageManifestMeta(manifestContent, configContent, int64(len(blob)), digest, mediaType)
@@ -757,22 +839,22 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 
 		err := json.Unmarshal(blob, &indexContent)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 		imageMeta = convert.GetImageIndexMeta(indexContent, int64(len(blob)), digest, mediaType)
 	} else {
-		return nil
+		return "", nil
 	}
 
 	err := metaDB.SetRepoReference(ctx, repo, reference, imageMeta, setOpts...)
 	if err != nil {
 		log.Error().Err(err).Str("component", "metadb").Msg("failed to set repo meta")
 
-		return err
+		return "", err
 	}
 
-	return nil
+	return "", nil
 }
 
 func isSignature(reference string, manifestContent ispec.Manifest) (bool, string, godigest.Digest) {

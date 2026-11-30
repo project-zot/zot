@@ -14,6 +14,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	dockerList "github.com/distribution/distribution/v3/manifest/manifestlist"
 	docker "github.com/distribution/distribution/v3/manifest/schema2"
 	guuid "github.com/gofrs/uuid"
@@ -23,6 +27,7 @@ import (
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	. "github.com/smartystreets/goconvey/convey"
+	"go.etcd.io/bbolt"
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/api/config"
@@ -204,7 +209,10 @@ func TestRedisDB(t *testing.T) {
 	})
 }
 
-var errStorageUnavailable = errors.New("storage unavailable")
+var (
+	errStorageUnavailable    = errors.New("storage unavailable")
+	errCannotReplaceImageRow = errors.New("cannot replace an image row")
+)
 
 // trustStoreFunc is an ImageTrustStore that answers every verification by calling itself.
 type trustStoreFunc func() (mTypes.Author, mTypes.ExpiryDate, mTypes.Validity, error)
@@ -213,6 +221,42 @@ func (verify trustStoreFunc) VerifySignatureLayer(signatureType string, layerDig
 	manifestDigest godigest.Digest, imageMeta mTypes.ImageMeta, repo string,
 ) (mTypes.Author, mTypes.ExpiryDate, mTypes.Validity, error) {
 	return verify()
+}
+
+// corruptStoredImageMeta replaces one image row with bytes that do not unmarshal.
+// An expanded index read fails on that child. A read of the index row itself does not.
+func corruptStoredImageMeta(metaDB mTypes.MetaDB, digest godigest.Digest) error {
+	blob := []byte("not-a-protobuf")
+
+	switch driver := metaDB.(type) {
+	case *boltdb.BoltDB:
+		return driver.DB.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket([]byte(boltdb.ImageMetaBuck)).Put([]byte(digest.String()), blob)
+		})
+	case *redis.RedisDB:
+		return driver.Client.HSet(context.Background(), driver.ImageMetaKey, digest.String(), blob).Err()
+	case *mdynamodb.DynamoDB:
+		value, err := attributevalue.Marshal(blob)
+		if err != nil {
+			return err
+		}
+
+		_, err = driver.Client.UpdateItem(context.Background(), &dynamodb.UpdateItemInput{
+			ExpressionAttributeNames: map[string]string{"#IM": "ImageMeta"},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":ImageMeta": value,
+			},
+			Key: map[string]types.AttributeValue{
+				"TableKey": &types.AttributeValueMemberS{Value: digest.String()},
+			},
+			TableName:        aws.String(driver.ImageMetaTablename),
+			UpdateExpression: aws.String("SET #IM = :ImageMeta"),
+		})
+
+		return err
+	default:
+		return fmt.Errorf("%w: %T", errCannotReplaceImageRow, metaDB)
+	}
 }
 
 func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func() error) { //nolint: thelper,gocyclo
@@ -655,6 +699,19 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			retrievedImgMultiData, err := metaDB.GetImageMeta(imgMulti.Digest())
 			So(err, ShouldBeNil)
 			So(imgMulti.AsImageMeta(), ShouldEqual, retrievedImgMultiData)
+
+			unexpandedImage, err := metaDB.GetUnexpandedImageMeta(imgData.Digest)
+			So(err, ShouldBeNil)
+			So(unexpandedImage, ShouldResemble, retrievedImgData)
+
+			unexpandedIndex, err := metaDB.GetUnexpandedImageMeta(imgMulti.Digest())
+			So(err, ShouldBeNil)
+			So(unexpandedIndex.MediaType, ShouldEqual, retrievedImgMultiData.MediaType)
+			So(unexpandedIndex.Digest, ShouldEqual, retrievedImgMultiData.Digest)
+			So(unexpandedIndex.Size, ShouldEqual, retrievedImgMultiData.Size)
+			So(unexpandedIndex.Index, ShouldResemble, retrievedImgMultiData.Index)
+			So(len(unexpandedIndex.Manifests), ShouldEqual, 0)
+			So(len(retrievedImgMultiData.Manifests), ShouldBeGreaterThan, 0)
 
 			dockerImage := CreateRandomImage().AsDockerImage()
 			err = metaDB.SetImageMeta(dockerImage.Digest(), dockerImage.AsImageMeta())
@@ -1943,7 +2000,51 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			So(fullImageMeta.Signatures["cosign"][1].LayersInfo[0].LayerDigest, ShouldResemble, "layer-digest")
 		})
 
-		Convey("Test UpdateSignaturesValidity", func() {
+		Convey("Test RefreshSignaturesValidity", func() {
+			Convey("a signed index is verified when a child row is corrupt", func() {
+				repo := "repo1"
+				index := CreateRandomMultiarch()
+
+				for i := range index.Images {
+					err := metaDB.SetImageMeta(index.Images[i].Digest(), index.Images[i].AsImageMeta())
+					So(err, ShouldBeNil)
+				}
+
+				err := metaDB.SetImageMeta(index.Digest(), index.AsImageMeta())
+				So(err, ShouldBeNil)
+				err = metaDB.SetRepoReference(ctx, repo, "tag", index.AsImageMeta())
+				So(err, ShouldBeNil)
+
+				err = corruptStoredImageMeta(metaDB, index.Images[0].Digest())
+				So(err, ShouldBeNil)
+
+				// The expanded read fails on the child, so refresh would fail too if it used that read.
+				_, err = metaDB.GetImageMeta(index.Digest())
+				So(err, ShouldNotBeNil)
+
+				err = metaDB.AddManifestSignature(repo, index.Digest(), mTypes.SignatureMetadata{
+					SignatureType:   "cosign",
+					SignatureTag:    fmt.Sprintf("sha256-%s.sig", index.Digest().Encoded()),
+					SignatureDigest: godigest.FromString("signature").String(),
+					LayersInfo:      []mTypes.LayerInfo{{LayerDigest: godigest.FromString("layer").String()}},
+				})
+				So(err, ShouldBeNil)
+
+				originalTrustStore := metaDB.ImageTrustStore()
+				defer metaDB.SetImageTrustStore(originalTrustStore)
+
+				metaDB.SetImageTrustStore(trustStoreFunc(func() (mTypes.Author, mTypes.ExpiryDate, mTypes.Validity, error) {
+					return "test signer", time.Time{}, true, nil
+				}))
+
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, repo, index.Digest(), log.NewTestLogger())
+				So(err, ShouldBeNil)
+
+				repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Signatures[index.DigestStr()]["cosign"][0].LayersInfo[0].Signer, ShouldEqual, "test signer")
+			})
+
 			Convey("the MetaDB stays writable while signatures are verified", func() {
 				var (
 					repo1     = "repo1"
@@ -1979,12 +2080,14 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 
 				done := make(chan error, 1)
 
-				go func() { done <- metaDB.UpdateSignaturesValidity(ctx, repo1, image1.Digest()) }()
+				go func() {
+					done <- meta.RefreshSignaturesValidity(ctx, metaDB, repo1, image1.Digest(), log.NewTestLogger())
+				}()
 
 				select {
 				case err = <-done:
 				case <-time.After(30 * time.Second):
-					So("UpdateSignaturesValidity blocked a MetaDB write made during verification", ShouldBeEmpty)
+					So("signature verification blocked a MetaDB write made during verification", ShouldBeEmpty)
 				}
 
 				So(err, ShouldBeNil)
@@ -2030,7 +2133,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 					return "author", time.Time{}, true, nil
 				}))
 
-				err = metaDB.UpdateSignaturesValidity(verifyCtx, repo1, image1.Digest())
+				err = meta.RefreshSignaturesValidity(verifyCtx, metaDB, repo1, image1.Digest(), log.NewTestLogger())
 				So(err, ShouldEqual, context.Canceled)
 
 				repoMeta, err := metaDB.GetRepoMeta(ctx, repo1)
@@ -2065,7 +2168,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				})
 				So(err, ShouldBeNil)
 
-				err = metaDB.UpdateSignaturesValidity(ctx, repo1, image1.Digest())
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, repo1, image1.Digest(), log.NewTestLogger())
 				So(err, ShouldBeNil)
 
 				repoData, err := metaDB.GetRepoMeta(ctx, repo1)
@@ -2079,7 +2182,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 					ctx, cancel := context.WithCancel(context.Background())
 					cancel()
 
-					err = metaDB.UpdateSignaturesValidity(ctx, repo1, image1.Digest())
+					err = meta.RefreshSignaturesValidity(ctx, metaDB, repo1, image1.Digest(), log.NewTestLogger())
 					So(err, ShouldNotBeNil)
 				})
 			})
@@ -2176,7 +2279,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				err = imagetrust.UploadCertificate(imgTrustStore.NotationStorage, certificateContent, "ca")
 				So(err, ShouldBeNil)
 
-				err = metaDB.UpdateSignaturesValidity(ctx, repo, image1.Digest()) //nolint:contextcheck
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, repo, image1.Digest(), log.NewTestLogger()) //nolint:contextcheck
 				So(err, ShouldBeNil)
 
 				repoData, err := metaDB.GetRepoMeta(ctx, repo)
@@ -2192,7 +2295,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 						return nil, zerr.ErrBlobNotFound
 					}
 
-					err = metaDB.UpdateSignaturesValidity(ctx, repo, image1.Digest()) //nolint:contextcheck
+					err = meta.RefreshSignaturesValidity(ctx, metaDB, repo, image1.Digest(), log.NewTestLogger()) //nolint:contextcheck
 					So(err, ShouldBeNil)
 
 					repoData, err := metaDB.GetRepoMeta(ctx, repo)
@@ -2205,7 +2308,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 						return nil, errStorageUnavailable
 					}
 
-					err = metaDB.UpdateSignaturesValidity(ctx, repo, image1.Digest()) //nolint:contextcheck
+					err = meta.RefreshSignaturesValidity(ctx, metaDB, repo, image1.Digest(), log.NewTestLogger()) //nolint:contextcheck
 					So(err, ShouldBeNil)
 
 					repoData, err := metaDB.GetRepoMeta(ctx, repo)
