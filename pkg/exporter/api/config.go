@@ -2,7 +2,14 @@
 
 package api
 
-import "time"
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	zerr "zotregistry.dev/zot/v2/errors"
+)
 
 // LogConfig and the other types below are exported so the cli package can read them from configuration file.
 type LogConfig struct {
@@ -22,6 +29,16 @@ type ServerConfig struct {
 	// the zot server's TLS certificate.  Required when the server uses a
 	// self-signed or private CA.  Leave empty to use the system cert pool.
 	CACert string
+	// CredentialsFile is an optional path to a JSON file with the username and
+	// password used for basic authentication against the zot server.  Needed
+	// when the server requires authentication for its metrics endpoint.
+	CredentialsFile string
+}
+
+// serverCredentials is the content of ServerConfig.CredentialsFile.
+type serverCredentials struct {
+	Username string
+	Password string
 }
 
 type ExporterConfig struct {
@@ -51,4 +68,22 @@ func DefaultConfig() *Config {
 			Metrics:      &MetricsConfig{Path: "/metrics"},
 		},
 	}
+}
+
+func readServerCredentials(path string) (*serverCredentials, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", zerr.ErrBadConfig, err)
+	}
+
+	creds := &serverCredentials{}
+	if err := json.Unmarshal(data, creds); err != nil {
+		return nil, fmt.Errorf("%w: %w", zerr.ErrBadConfig, err)
+	}
+
+	if creds.Username == "" || creds.Password == "" {
+		return nil, fmt.Errorf("%w: username and password are required", zerr.ErrBadConfig)
+	}
+
+	return creds, nil
 }

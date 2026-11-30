@@ -163,6 +163,17 @@ func GetCollector(c *Controller) *Collector {
 		c.Config.Server.Host, c.Config.Server.Port)
 	cfg := &monitoring.MetricsConfig{Address: serverAddr, CACert: c.Config.Server.CACert}
 
+	if c.Config.Server.CredentialsFile != "" {
+		creds, err := readServerCredentials(c.Config.Server.CredentialsFile)
+		if err != nil {
+			c.Log.Panic().Err(err).Str("path", c.Config.Server.CredentialsFile).
+				Msg("failed to load zot server credentials")
+		}
+
+		cfg.Username = creds.Username
+		cfg.Password = creds.Password
+	}
+
 	return &Collector{
 		Client:       monitoring.NewMetricsClient(cfg, c.Log),
 		MetricsDesc:  MetricsDesc,

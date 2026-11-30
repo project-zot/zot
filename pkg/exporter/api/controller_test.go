@@ -5,6 +5,8 @@ package api_test
 import (
 	"crypto/rand"
 	"math/big"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -547,6 +549,85 @@ func TestNewExporter(t *testing.T) {
 				time.Sleep(monitoring.GetMaxIdleScrapeInterval())
 				So(serverController.Metrics.IsEnabled(), ShouldEqual, false)
 			})
+		})
+	})
+}
+
+func collectMetrics(collector *api.Collector) []prometheus.Metric {
+	chMetric := make(chan prometheus.Metric)
+
+	go func() {
+		collector.Collect(chMetric)
+		close(chMetric)
+	}()
+
+	metrics := []prometheus.Metric{}
+	for pmMetric := range chMetric {
+		metrics = append(metrics, pmMetric)
+	}
+
+	return metrics
+}
+
+func TestExporterServerAuth(t *testing.T) {
+	Convey("Scrape a zot server that restricts access to its metrics", t, func() {
+		const (
+			username = "metrics"
+			password = "secret"
+		)
+
+		serverConfig := zotcfg.New()
+		serverConfig.HTTP.Port = "0"
+		serverConfig.BinaryType = "minimal"
+		serverConfig.Storage.Dedupe = false
+		serverConfig.Storage.GC = false
+		serverConfig.Storage.RootDirectory = t.TempDir()
+		serverConfig.HTTP.Auth = &zotcfg.AuthConfig{
+			HTPasswd: zotcfg.AuthHTPasswd{
+				Path: MakeHtpasswdFileFromString(t, GetBcryptCredString(username, password)),
+			},
+		}
+		serverConfig.HTTP.AccessControl = &zotcfg.AccessControlConfig{
+			Metrics: zotcfg.Metrics{Users: []string{username}},
+		}
+
+		scm := NewControllerManager(zotapi.NewController(serverConfig))
+		scm.StartAndWait()
+
+		defer scm.StopServer()
+
+		exporterConfig := api.DefaultConfig()
+		exporterConfig.Server.Port = strconv.Itoa(scm.Port())
+
+		zotUp := func() (float64, int) {
+			collector := api.GetCollector(api.NewController(exporterConfig))
+			metrics := collectMetrics(collector)
+			So(metrics, ShouldNotBeEmpty)
+			So(metrics[0].Desc().String(), ShouldEqual, collector.MetricsDesc["zot_up"].String())
+
+			var metric dto.Metric
+
+			So(metrics[0].Write(&metric), ShouldBeNil)
+
+			return *metric.Gauge.Value, len(metrics)
+		}
+
+		Convey("without credentials", func() {
+			up, count := zotUp()
+			So(up, ShouldEqual, 0)
+			So(count, ShouldEqual, 1)
+		})
+
+		Convey("with valid credentials", func() {
+			credsPath := filepath.Join(t.TempDir(), "credentials.json")
+			err := os.WriteFile(credsPath, []byte(`{"username": "metrics", "password": "secret"}`), 0o600)
+			So(err, ShouldBeNil)
+
+			exporterConfig.Server.CredentialsFile = credsPath
+
+			up, count := zotUp()
+			So(up, ShouldEqual, 1)
+			So(count, ShouldBeGreaterThan, 1)
 		})
 	})
 }

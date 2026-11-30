@@ -13,6 +13,7 @@ import (
 	"os"
 	"time"
 
+	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
 )
 
@@ -32,6 +33,11 @@ type MetricsConfig struct {
 	// verify the zot server's TLS certificate.  When empty the system cert pool
 	// is used.  Set this when the zot server uses a self-signed or private CA.
 	CACert string
+
+	// Username and Password are sent as basic auth credentials when Username
+	// is set.  Needed when the zot server restricts access to its metrics.
+	Username string
+	Password string
 
 	// Transport to use for the http client.
 	Transport *http.Transport
@@ -123,12 +129,20 @@ func (mc *MetricsClient) makeGETRequest(url string, resultsPtr any) (http.Header
 		return nil, fmt.Errorf("metric scraping failed: %w", err)
 	}
 
+	if mc.config.Username != "" {
+		req.SetBasicAuth(mc.config.Username, mc.config.Password)
+	}
+
 	resp, err := mc.config.HTTPClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("metric scraping failed: %w", err)
 	}
 
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("metric scraping failed: %w: %d", zerr.ErrBadHTTPStatusCode, resp.StatusCode)
+	}
 
 	if err := json.NewDecoder(resp.Body).Decode(resultsPtr); err != nil {
 		return nil, fmt.Errorf("metric scraping failed: %w", err)

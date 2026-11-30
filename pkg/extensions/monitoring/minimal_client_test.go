@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
 )
 
@@ -140,6 +142,86 @@ func TestNewMetricsClientFallbackKeepsTLSHardening(t *testing.T) {
 
 	if transport.TLSClientConfig.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("expected fallback MinVersion TLS1.2, got: %d", transport.TLSClientConfig.MinVersion)
+	}
+}
+
+func TestMetricsClientBasicAuth(t *testing.T) {
+	t.Parallel()
+
+	const (
+		username = "metrics"
+		password = "secret"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+
+		switch {
+		case !ok || pass != password:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"UNAUTHORIZED"}]}`))
+		case user != username:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":[{"code":"DENIED"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	testCases := []struct {
+		name     string
+		username string
+		password string
+		wantErr  bool
+	}{
+		{name: "valid credentials", username: username, password: password},
+		{name: "wrong password", username: username, password: "wrong", wantErr: true},
+		{name: "user not allowed", username: "other", password: password, wantErr: true},
+		{name: "no credentials", wantErr: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &MetricsConfig{Address: srv.URL, Username: testCase.username, Password: testCase.password}
+			mc := NewMetricsClient(cfg, log.NewLogger("debug", ""))
+
+			_, err := mc.GetMetrics()
+			if !testCase.wantErr {
+				if err != nil {
+					t.Fatalf("expected no error, got: %v", err)
+				}
+
+				return
+			}
+
+			if !errors.Is(err, zerr.ErrBadHTTPStatusCode) {
+				t.Fatalf("expected %v, got: %v", zerr.ErrBadHTTPStatusCode, err)
+			}
+		})
+	}
+}
+
+func TestMetricsClientNoCredentials(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	mc := NewMetricsClient(&MetricsConfig{Address: srv.URL}, log.NewLogger("debug", ""))
+
+	if _, err := mc.GetMetrics(); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
 	}
 }
 
