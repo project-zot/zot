@@ -71,6 +71,41 @@ func TestReadServerCredentials(t *testing.T) {
 	})
 }
 
+func TestGetCollectorPlaintextCredentialsWarning(t *testing.T) {
+	Convey("collector warns when credentials are sent over plain http", t, func() {
+		tempDir := t.TempDir()
+		credsPath := filepath.Join(tempDir, "credentials.json")
+		logPath := filepath.Join(tempDir, "zxp.log")
+
+		err := os.WriteFile(credsPath, []byte(`{"username": "metrics", "password": "secret"}`), 0o600)
+		So(err, ShouldBeNil)
+
+		config := DefaultConfig()
+		config.Exporter.Log.Output = logPath
+		config.Server.CredentialsFile = credsPath
+
+		const warning = "zot server credentials are sent over plaintext HTTP"
+
+		Convey("http", func() {
+			config.Server.Protocol = "http"
+			So(GetCollector(NewController(config)), ShouldNotBeNil)
+
+			logs, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+			So(string(logs), ShouldContainSubstring, warning)
+		})
+
+		Convey("https", func() {
+			config.Server.Protocol = "https"
+			So(GetCollector(NewController(config)), ShouldNotBeNil)
+
+			logs, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+			So(string(logs), ShouldNotContainSubstring, warning)
+		})
+	})
+}
+
 func TestGetCollectorBadCredentialsFile(t *testing.T) {
 	Convey("collector panics when the credentials file cannot be loaded", t, func() {
 		config := DefaultConfig()

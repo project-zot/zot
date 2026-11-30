@@ -1137,7 +1137,9 @@ The file holds the username and password that `zxp` sends as basic auth:
 
 When `accessControl` is configured on the zot server, that user must be listed in `metrics.users`. Without `accessControl`, any authenticated user can scrape.
 
-The file is read when `zxp` starts, so restart it after changing the credentials. `zxp` serves the metrics it collects without authentication, so restrict access to its port. See [metrics/exporter/config-auth.json](metrics/exporter/config-auth.json) for a complete example.
+The file is read when `zxp` starts, so restart it after changing the credentials. Keep it readable only by the user running `zxp`, and use `https` for the connection to zot unless both run on the same host; `zxp` logs a warning when the credentials go over plain `http`.
+
+`zxp` serves the metrics it collects, which include repository names, without authentication, so restrict access to its port. See [metrics/exporter/config-auth.json](metrics/exporter/config-auth.json) for a complete example.
 
 ##### Disabling anonymous catalog listing
 

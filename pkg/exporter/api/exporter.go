@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -172,6 +173,10 @@ func GetCollector(c *Controller) *Collector {
 
 		cfg.Username = creds.Username
 		cfg.Password = creds.Password
+
+		if !strings.EqualFold(c.Config.Server.Protocol, "https") {
+			c.Log.Warn().Msg("zot server credentials are sent over plaintext HTTP")
+		}
 	}
 
 	return &Collector{
