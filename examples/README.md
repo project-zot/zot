@@ -1115,6 +1115,32 @@ When authentication is configured and repositories have non-anonymous policies, 
 
 See [config-metrics-authn-anonymous-access.json](config-metrics-authn-anonymous-access.json) for a complete example.
 
+When a dist-spec-only zot is scraped through the `zxp` exporter and its metrics endpoint requires authentication, give `zxp` its own credentials with `credentialsFile` in the `Server` section of the exporter config:
+
+```
+"Server": {
+    "protocol": "http",
+    "host": "127.0.0.1",
+    "port": "8080",
+    "credentialsFile": "examples/metrics/exporter/config-auth-credentials.json"
+}
+```
+
+The file holds the username and password that `zxp` sends as basic auth:
+
+```
+{
+    "username": "metrics",
+    "password": "password"
+}
+```
+
+When `accessControl` is configured on the zot server, that user must be listed in `metrics.users`. Without `accessControl`, any authenticated user can scrape.
+
+The file is read when `zxp` starts, so restart it after changing the credentials. Keep it readable only by the user running `zxp`, and use `https` for the connection to zot unless both run on the same host; `zxp` logs a warning when the credentials go over plain `http`.
+
+`zxp` serves the metrics it collects, which include repository names, without authentication, so restrict access to its port. See [metrics/exporter/config-auth.json](metrics/exporter/config-auth.json) for a complete example.
+
 ##### Disabling anonymous catalog listing
 
 By default, an `anonymousPolicy` with `read` also lets unauthenticated users list repositories through `GET /v2/_catalog` (filtered to the repositories they can read). Set `disableAnonymousCatalog` to `true` in `accessControl` to reject anonymous catalog requests with `401 Unauthorized`:

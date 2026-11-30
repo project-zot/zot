@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -162,6 +163,21 @@ func GetCollector(c *Controller) *Collector {
 	serverAddr := fmt.Sprintf("%s://%s:%s", c.Config.Server.Protocol,
 		c.Config.Server.Host, c.Config.Server.Port)
 	cfg := &monitoring.MetricsConfig{Address: serverAddr, CACert: c.Config.Server.CACert}
+
+	if c.Config.Server.CredentialsFile != "" {
+		creds, err := readServerCredentials(c.Config.Server.CredentialsFile)
+		if err != nil {
+			c.Log.Panic().Err(err).Str("path", c.Config.Server.CredentialsFile).
+				Msg("failed to load zot server credentials")
+		}
+
+		cfg.Username = creds.Username
+		cfg.Password = creds.Password
+
+		if !strings.EqualFold(c.Config.Server.Protocol, "https") {
+			c.Log.Warn().Msg("zot server credentials are sent over plaintext HTTP")
+		}
+	}
 
 	return &Collector{
 		Client:       monitoring.NewMetricsClient(cfg, c.Log),
