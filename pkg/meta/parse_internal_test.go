@@ -1094,6 +1094,91 @@ func TestParseRepoReadBoundSharedAcrossRepos(t *testing.T) {
 	})
 }
 
+func TestParseRepoSequentialReadsTakeReadSlot(t *testing.T) {
+	logger := log.NewTestLogger()
+	fixture := newParseFixture(t)
+
+	Convey("a store that is not ConcurrentReadSafe reads one blob at a time and only with a free read slot", t, func() {
+		entries := numberedEntries(fixture, "sequential", 3)
+		manifests := map[godigest.Digest]struct{}{}
+
+		for _, entry := range entries {
+			manifests[entry.digest] = struct{}{}
+		}
+
+		var (
+			slotsHeldByTest atomic.Int32
+			inFlight        atomic.Int32
+			maxInFlight     atomic.Int32
+			readStarted     = make(chan struct{})
+			startOnce       sync.Once
+			done            = make(chan error, 1)
+		)
+
+		controller := storage.StoreController{DefaultStore: mocks.MockedImageStore{
+			GetIndexContentFn: func(string) ([]byte, error) { return indexBlobOf(entries), nil },
+			GetBlobContentFn: func(_ string, digest godigest.Digest) ([]byte, error) {
+				if _, ok := manifests[digest]; ok {
+					startOnce.Do(func() { close(readStarted) })
+
+					current := inFlight.Add(1)
+					defer inFlight.Add(-1)
+
+					for seen := maxInFlight.Load(); current > seen && !maxInFlight.CompareAndSwap(seen, current); {
+						seen = maxInFlight.Load()
+					}
+				}
+
+				return fixture.blob(digest)
+			},
+		}}
+
+		for range parseReadParallelism {
+			parseReadSlots <- struct{}{}
+			slotsHeldByTest.Add(1)
+		}
+
+		releaseSlot := func() {
+			<-parseReadSlots
+			slotsHeldByTest.Add(-1)
+		}
+
+		recorder := &batchRecorder{}
+
+		go func() {
+			_, err := parseRepo("repo", recorder.metaDB(), controller, logger, false)
+			done <- err
+		}()
+
+		defer func() {
+			for slotsHeldByTest.Load() > 0 {
+				releaseSlot()
+			}
+
+			<-done
+		}()
+
+		select {
+		case <-readStarted:
+			t.Fatal("a manifest was read while every read slot was held")
+		case <-time.After(probeSettle):
+		}
+
+		releaseSlot()
+
+		select {
+		case err := <-done:
+			So(err, ShouldBeNil)
+			done <- err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the parse did not finish with one free read slot")
+		}
+
+		So(maxInFlight.Load(), ShouldEqual, 1)
+		So(len(recorder.flat()), ShouldEqual, len(entries))
+	})
+}
+
 func TestParseRepoWritesInChunks(t *testing.T) {
 	logger := log.NewTestLogger()
 	fixture := newParseFixture(t)

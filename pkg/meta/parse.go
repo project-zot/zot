@@ -832,6 +832,16 @@ func blobKeyOf(descriptor ispec.Descriptor) (blobKey, bool) {
 	return blobKey{digest: descriptor.Digest, mediaType: descriptor.MediaType}, true
 }
 
+// workWithSlot runs work(i) holding a slot of parseReadSlots, so that a sequential read counts against the
+// same bound as the concurrent ones.
+func workWithSlot(i int, work func(i int) (failed bool)) bool {
+	parseReadSlots <- struct{}{}
+
+	defer func() { <-parseReadSlots }()
+
+	return work(i)
+}
+
 // forEachBounded runs work for every index below count, concurrently when the store allows it. It stops
 // scheduling after work reports a failure and waits for the work already started, so the indexes before the
 // first failing one have all run.
@@ -839,7 +849,7 @@ func forEachBounded(imageStore stypes.ImageStore, count int, work func(i int) (f
 	reader, isConcurrentReader := imageStore.(concurrentReader)
 	if !isConcurrentReader || !reader.ConcurrentReadSafe() {
 		for i := range count {
-			if work(i) {
+			if workWithSlot(i, work) {
 				return
 			}
 		}

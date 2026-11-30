@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -1789,6 +1790,69 @@ func TestParseRepoAppliesSignatureListedBeforeItsSubject(t *testing.T) {
 		repoMeta, err := db.metaDB.GetRepoMeta(context.Background(), repo)
 		So(err, ShouldBeNil)
 		So(repoMeta.Signatures[subject.DigestStr()][zcommon.CosignSignature], ShouldHaveLength, 1)
+	})
+}
+
+// recordingTrustStore is an image trust store that trusts every signature layer and records what it is asked to verify.
+type recordingTrustStore struct {
+	mu       sync.Mutex
+	verified []verifiedLayer
+	author   mTypes.Author
+	expiry   mTypes.ExpiryDate
+}
+
+type verifiedLayer struct {
+	manifestDigest godigest.Digest
+	imageMeta      mTypes.ImageMeta
+}
+
+func (s *recordingTrustStore) VerifySignatureLayer(_ string, _ godigest.Digest, _ string,
+	manifestDigest godigest.Digest, imageMeta mTypes.ImageMeta, _ string,
+) (mTypes.Author, mTypes.ExpiryDate, mTypes.Validity, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.verified = append(s.verified, verifiedLayer{manifestDigest: manifestDigest, imageMeta: imageMeta})
+
+	return s.author, s.expiry, true, nil
+}
+
+func TestParseRepoVerifiesSignatureListedBeforeItsSubject(t *testing.T) {
+	Convey("a signature listed before its subject is verified against the subject's image meta", t, func() {
+		imageStore := local.NewImageStore(t.TempDir(), false, false,
+			log.NewTestLogger(), monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		controller := storage.StoreController{DefaultStore: imageStore}
+
+		subject := CreateRandomImage()
+		signatureTag, err := signature.GetCosignSignatureTagForManifest(subject.Manifest)
+		So(err, ShouldBeNil)
+
+		So(WriteImageToFileSystem(CreateRandomImage(), repo, signatureTag, controller), ShouldBeNil)
+		So(WriteImageToFileSystem(subject, repo, "subject", controller), ShouldBeNil)
+
+		trustStore := &recordingTrustStore{
+			author: "signer@example.com",
+			expiry: time.Now().Add(24 * time.Hour).Truncate(time.Second).UTC(),
+		}
+		trustedDB := newBoltParseTestDB(t, t.TempDir())
+		trustedDB.metaDB.SetImageTrustStore(trustStore)
+
+		So(meta.ParseRepo(repo, trustedDB.metaDB, controller, log.NewTestLogger()), ShouldBeNil)
+
+		So(trustStore.verified, ShouldHaveLength, 1)
+		So(trustStore.verified[0].manifestDigest, ShouldEqual, subject.Digest())
+		So(trustStore.verified[0].imageMeta.Digest, ShouldEqual, subject.Digest())
+		So(trustStore.verified[0].imageMeta.Manifests, ShouldHaveLength, 1)
+		So(trustStore.verified[0].imageMeta.Manifests[0].Manifest.Layers, ShouldResemble, subject.Manifest.Layers)
+
+		repoMeta, err := trustedDB.metaDB.GetRepoMeta(context.Background(), repo)
+		So(err, ShouldBeNil)
+
+		signatures := repoMeta.Signatures[subject.DigestStr()][zcommon.CosignSignature]
+		So(signatures, ShouldHaveLength, 1)
+		So(signatures[0].LayersInfo, ShouldHaveLength, len(trustStore.verified))
+		So(signatures[0].LayersInfo[0].Signer, ShouldEqual, trustStore.author)
+		So(signatures[0].LayersInfo[0].Date.UTC(), ShouldEqual, trustStore.expiry)
 	})
 }
 
