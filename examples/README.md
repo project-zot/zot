@@ -270,6 +270,34 @@ inconsistencies between the metaDB and storage. To enable it:
 
 You can also force a full reparse with the `--force-reparse` flag to `zot serve`.
 
+### Background startup parse
+
+When the walk does run, zot by default finishes it before opening its port
+(`"metaDBStartupParse": "blocking"`). On a large remote-storage backend that
+can take hours, during which the registry serves nothing. With `background`,
+zot opens its port right away and parses storage into metaDB in the
+background:
+
+```json
+    "storage": {
+        "rootDirectory": "/var/lib/registry",
+        "metaDBStartupParse": "background"
+    }
+```
+
+While the background parse runs:
+
+- pushes, pulls, deletes and sync work as usual and update metaDB as they go;
+- search results and other metaDB-backed views can miss repos not parsed yet;
+- tag retention and `keepUntagged` retention keep everything (logged once per GC sweep); the rest of GC
+  (orphan blobs, delay-based untagged cleanup, uploads, referrers with a missing subject) keeps running;
+- progress is exported as `zot_meta_parse_progress{measure="complete|repositories|processed|failed"}`.
+
+The fast-restart stamp is written only after a complete walk, as in blocking
+mode. If the background parse fails, retention stays held until the next
+restart. `metaDBStartupParse` is a top-level storage setting; it is not honored
+under `subPaths` and does not invalidate the fast-restart stamp.
+
 ## Retention
 
 You can define tag retention rules that govern how many tags of a given repository to retain, or for how long to retain certain tags.

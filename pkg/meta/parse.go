@@ -14,6 +14,7 @@ import (
 	zerr "zotregistry.dev/zot/v2/errors"
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/compat"
+	"zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/meta/convert"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
@@ -49,26 +50,50 @@ func ParseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 	return err
 }
 
-// parseStorage runs the storage walk, returning per-repo outcomes in parseStats.
+// parseOptions selects how a storage walk behaves around concurrent writers.
+type parseOptions struct {
+	// background is set when the walk runs while the server is already serving
+	// (storage.metaDBStartupParse: background). Pushes, deletes, syncs and pull
+	// stats then write RepoMeta concurrently with the walk, so the walk:
+	//   - treats a repo deleted mid-walk as gone rather than failed;
+	//   - re-reads RepoMeta after each repo parse and re-applies any tag a
+	//     concurrent read-modify-write overwrote (see repairTags).
+	background bool
+}
+
+func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger) (parseStats, error) {
+	return parseStorageWith(context.Background(), metaDB, storeController, log, nil, parseOptions{})
+}
+
+// parseStorageWith runs the storage walk, returning per-repo outcomes in parseStats.
 // Repos are parsed in parallel, at most parseStorageWorkers at a time.
 // Per-repo failures are logged and skipped. Only enumeration or deletion errors
 // abort the walk and return a non-nil error.
-func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger) (parseStats, error) {
-	log.Info().Str("component", "metadb").Msg("parsing storage and initializing")
+//
+// ctx cancels the walk between repos (repos already being parsed finish); a
+// cancelled walk returns ctx.Err(). metrics may be nil.
+func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController stypes.StoreController,
+	log log.Logger, metrics monitoring.MetricServer, opts parseOptions,
+) (parseStats, error) {
+	log.Info().Str("component", "metadb").Bool("background", opts.background).
+		Msg("parsing storage and initializing")
 
 	var stats parseStats
 
-	allStorageRepos, err := getAllRepos(storeController, log)
-	if err != nil {
-		return parseStats{}, err
-	}
-
+	// List metaDB before storage: a repo first pushed between the two listings
+	// is then absent from the metaDB list and cannot be mistaken for one
+	// deleted from storage. Without concurrent writers the order is irrelevant.
 	allMetaDBRepos, err := metaDB.GetAllRepoNames()
 	if err != nil {
 		rootDir := storeController.GetDefaultImageStore().RootDir()
 		log.Error().Err(err).Str("component", "metadb").Str("rootDir", rootDir).
 			Msg("failed to get all repo names present under rootDir")
 
+		return parseStats{}, err
+	}
+
+	allStorageRepos, err := getAllRepos(storeController, log)
+	if err != nil {
 		return parseStats{}, err
 	}
 
@@ -87,11 +112,20 @@ func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 		wg      sync.WaitGroup
 	)
 
+	progress := newParseProgress(metrics, len(allStorageRepos))
+
 	// Take a slot before spawning, so that at most parseStorageWorkers goroutines exist at a time.
 	sem := make(chan struct{}, parseStorageWorkers)
 
 	for i, repo := range allStorageRepos {
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+
+		if ctx.Err() != nil {
+			break
+		}
 
 		wg.Go(func() {
 			defer func() { <-sem }()
@@ -99,7 +133,9 @@ func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 			log.Info().Int("total", len(allStorageRepos)).Int("progress", i).Str("current-repo", repo).
 				Msgf("parsing next repo '%s'", repo)
 
-			partial, err := parseStorageRepo(repo, metaDB, storeController, log)
+			partial, err := parseStorageRepo(ctx, repo, metaDB, storeController, log, opts)
+
+			progress.repoDone(err != nil)
 
 			statsMu.Lock()
 			defer statsMu.Unlock()
@@ -114,6 +150,14 @@ func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		log.Warn().Err(err).Str("component", "metadb").Msg("storage parse cancelled")
+
+		return stats, err
+	}
+
+	progress.finish()
+
 	log.Info().Str("component", "metadb").Msg("successfully initialized")
 
 	return stats, nil
@@ -122,12 +166,22 @@ func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, 
 // parseStorageRepo parses repo into the metaDB unless its metadata is newer than its
 // index.json and already records every descriptor a full parse would write.
 // Errors are logged here, and partial is reported the same way parseRepo does.
-func parseStorageRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger,
+func parseStorageRepo(ctx context.Context, repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController,
+	log log.Logger, opts parseOptions,
 ) (bool, error) {
 	imgStore := storeController.GetImageStore(repo)
 
 	_, _, storageLastUpdated, err := imgStore.StatIndex(repo)
 	if err != nil {
+		if opts.background && errors.Is(err, zerr.ErrRepoNotFound) {
+			// Deleted through the API after the storage listing; the delete
+			// path removes its RepoMeta.
+			log.Info().Str("component", "metadb").Str("repo", repo).
+				Msg("repo was deleted during the background storage parse, skipping it")
+
+			return false, nil
+		}
+
 		log.Error().Err(err).Str("rootDir", imgStore.RootDir()).
 			Str("repo", repo).Msg("failed to sync repo")
 
@@ -139,7 +193,7 @@ func parseStorageRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.
 	// A newer meta time only means a meta write happened after the index write.
 	checkMetadata := !metaLastUpdated.IsZero() && storageLastUpdated.Before(metaLastUpdated)
 
-	partial, err := parseRepo(repo, metaDB, storeController, log, checkMetadata)
+	partial, err := parseRepoWith(ctx, repo, metaDB, storeController, log, checkMetadata, opts)
 	if err != nil {
 		log.Error().Err(err).Str("repo", repo).Str("rootDir", imgStore.RootDir()).Msg("failed to sync repo")
 
@@ -166,6 +220,13 @@ func FastRestartStamp(binaryVersion, storageFingerprint string) string {
 func MaybeParseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController,
 	fastRestart bool, fastRestartStamp string, log log.Logger,
 ) error {
+	return maybeParseStorage(context.Background(), metaDB, storeController, fastRestart, fastRestartStamp, log, nil,
+		parseOptions{})
+}
+
+func maybeParseStorage(ctx context.Context, metaDB mTypes.MetaDB, storeController stypes.StoreController,
+	fastRestart bool, fastRestartStamp string, log log.Logger, metrics monitoring.MetricServer, opts parseOptions,
+) error {
 	if fastRestart {
 		if fastRestartStamp == "" {
 			log.Info().Str("component", "metadb").
@@ -180,6 +241,8 @@ func MaybeParseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreControl
 				log.Info().Str("component", "metadb").Str("fastRestartStamp", storedStamp).
 					Msg("metaDB fast-restart stamp matches, skipping full storage parse")
 
+				setMetaParseComplete(metrics)
+
 				return nil
 			case storedStamp == "":
 				log.Info().Str("component", "metadb").
@@ -192,7 +255,7 @@ func MaybeParseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreControl
 		}
 	}
 
-	stats, err := parseStorage(metaDB, storeController, log)
+	stats, err := parseStorageWith(ctx, metaDB, storeController, log, metrics, opts)
 	if err != nil {
 		return err
 	}
@@ -253,11 +316,53 @@ func ParseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger,
 	checkMetadata bool,
 ) (bool, error) {
-	imageStore := storeController.GetImageStore(repo)
+	return parseRepoWith(context.Background(), repo, metaDB, storeController, log, checkMetadata, parseOptions{})
+}
+
+// heldRepoReadLockStore is the view parseRepoWith parses through once it holds
+// the repo read lock: taking a read lock again is a no-op, so the Cosign and
+// Notation signature-layer helpers don't re-acquire it. Go's RWMutex blocks new
+// readers once a writer is waiting, so with a writer queued behind the first
+// read lock (any push, once the server is live) a second acquisition blocks
+// behind the writer, and the writer waits on the first read lock forever.
+// Every data method still runs against the real store.
+type heldRepoReadLockStore struct {
+	stypes.ImageStore
+}
+
+func (heldRepoReadLockStore) WithRepoReadLock(_ string, wrappedFunc func() error) error {
+	return wrappedFunc()
+}
+
+func (heldRepoReadLockStore) WithBlobstoreReadLock(wrappedFunc func() error) error {
+	return wrappedFunc()
+}
+
+func (heldRepoReadLockStore) RLock(*time.Time)   {}
+func (heldRepoReadLockStore) RUnlock(*time.Time) {}
+
+// taggedRef is a tag parseRepoWith recorded in RepoMeta, kept so the
+// background walk can verify it survived concurrent RepoMeta writers.
+type taggedRef struct {
+	tag     string
+	desc    ispec.Descriptor
+	setOpts []mTypes.SetRepoReferenceOption
+}
+
+func parseRepoWith(ctx context.Context, repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController,
+	log log.Logger, checkMetadata bool, opts parseOptions,
+) (bool, error) {
+	lockedStore := storeController.GetImageStore(repo)
 
 	var partial bool
 
-	err := imageStore.WithRepoReadLock(repo, func() error {
+	// Take the repo read lock exactly once, then parse through a view that never
+	// re-acquires it (see heldRepoReadLockStore). Holding it for the whole parse
+	// also keeps index.json fixed: a push or delete of this repo waits until the
+	// parse is done, so its metaDB hook lands after our writes.
+	err := lockedStore.WithRepoReadLock(repo, func() error {
+		imageStore := stypes.ImageStore(heldRepoReadLockStore{ImageStore: lockedStore})
+
 		indexBlob, err := imageStore.GetIndexContent(repo)
 		if err != nil {
 			log.Error().Err(err).Str("repository", repo).Msg("failed to read index.json for repo")
@@ -314,6 +419,8 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 		// pull-retention window, using the same timestamp for every image in the repo.
 		initialPullTimestamp := mTypes.WithInitialPullTimestamp(time.Now())
 
+		var tagged []taggedRef
+
 		for _, manifest := range indexContent.Manifests {
 			tag := manifest.Annotations[ispec.AnnotationRefName]
 
@@ -355,20 +462,96 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 				setOpts = append(setOpts, mTypes.WithPushTimestamp(modTime))
 			}
 
-			err = SetImageMetaFromInput(context.Background(), repo, reference, manifest.MediaType, manifest.Digest, manifestBlob,
-				imageStore, metaDB, log, setOpts...)
+			recorded, err := setImageMetaFromInput(ctx, repo, reference, manifest.MediaType, manifest.Digest,
+				manifestBlob, imageStore, metaDB, log, setOpts...)
 			if err != nil {
 				log.Error().Err(err).Str("repository", repo).Str("tag", tag).
 					Msg("failed to set metadata for image")
 
 				return err
 			}
+
+			if recorded && tag != "" {
+				tagged = append(tagged, taggedRef{tag: tag, desc: manifest, setOpts: setOpts})
+			}
+		}
+
+		if opts.background && len(tagged) > 0 && !repairTags(ctx, repo, metaDB, imageStore, tagged, log) {
+			partial = true
 		}
 
 		return nil
 	})
 
 	return partial, err
+}
+
+// repairTagsRounds bounds how often repairTags re-reads RepoMeta and re-applies
+// overwritten tags before giving up and marking the repo partial.
+const repairTagsRounds = 2
+
+// repairTags re-reads RepoMeta after a background repo parse and re-applies any
+// tag that is missing or points at another digest than the one parsed.
+//
+// The metaDB drivers update RepoMeta as a read-modify-write of the whole record.
+// BoltDB serializes those in transactions and Redis under a per-repo lock, but
+// DynamoDB does not, so a pull-stats update (UpdateStatsOnDownload) or a
+// push/sync hook that read RepoMeta before one of our SetRepoReference writes
+// and wrote after it puts back a copy without our tag. index.json cannot change
+// while we hold the repo read lock, so the tags parsed are still the truth:
+// whatever a concurrent writer added on top (stats, signatures, its own tags) is
+// kept and only our tags are re-applied. A lost download-count increment from
+// the same race is not recovered; that race exists between any two concurrent
+// RepoMeta writers on DynamoDB, with or without the walk.
+//
+// Returns false when tags are still wrong after repairTagsRounds, so the walk
+// counts the repo as partial and skips the fast-restart stamp.
+func repairTags(ctx context.Context, repo string, metaDB mTypes.MetaDB, imageStore stypes.ImageStore,
+	tagged []taggedRef, log log.Logger,
+) bool {
+	for round := 0; ; round++ {
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+		if err != nil {
+			log.Warn().Err(err).Str("component", "metadb").Str("repository", repo).
+				Msg("failed to re-read repo meta after background parse")
+
+			return false
+		}
+
+		var lost []taggedRef
+
+		for _, ref := range tagged {
+			if desc, ok := repoMeta.Tags[ref.tag]; !ok || desc.Digest != ref.desc.Digest.String() {
+				lost = append(lost, ref)
+			}
+		}
+
+		if len(lost) == 0 {
+			return true
+		}
+
+		if round >= repairTagsRounds {
+			log.Warn().Str("component", "metadb").Str("repository", repo).Int("tags", len(lost)).
+				Msg("tags keep getting overwritten by concurrent metaDB writers; the next parse retries")
+
+			return false
+		}
+
+		log.Warn().Str("component", "metadb").Str("repository", repo).Int("tags", len(lost)).
+			Msg("a concurrent metaDB write overwrote parsed tags, re-applying them")
+
+		for _, ref := range lost {
+			blob, err := imageStore.GetBlobContent(repo, ref.desc.Digest)
+			if err != nil {
+				return false
+			}
+
+			if _, err := setImageMetaFromInput(ctx, repo, ref.tag, ref.desc.MediaType, ref.desc.Digest, blob,
+				imageStore, metaDB, log, ref.setOpts...); err != nil {
+				return false
+			}
+		}
+	}
 }
 
 // checkRepoMetaCoverage decides whether the startup walk can skip this repo.
@@ -692,6 +875,19 @@ func getNotationSignatureLayersInfo(
 func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest, blob []byte,
 	imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger, setOpts ...mTypes.SetRepoReferenceOption,
 ) error {
+	_, err := setImageMetaFromInput(ctx, repo, reference, mediaType, digest, blob, imageStore, metaDB, log,
+		setOpts...)
+
+	return err
+}
+
+// setImageMetaFromInput is SetImageMetaFromInput, also reporting whether the
+// reference was recorded through SetRepoReference (false for signatures, which
+// are stored as signature meta, and for unsupported media types).
+func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest,
+	blob []byte, imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger,
+	setOpts ...mTypes.SetRepoReferenceOption,
+) (bool, error) {
 	var imageMeta mTypes.ImageMeta
 
 	if compat.IsImageManifestMediaType(mediaType) { //nolint:gocritic // not converting to switch-case
@@ -702,19 +898,19 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 		if err != nil {
 			log.Error().Err(err).Str("component", "metadb").Msg("failed to unmarshal image manifest")
 
-			return err
+			return false, err
 		}
 
 		if manifestContent.Config.MediaType == ispec.MediaTypeImageConfig ||
 			compat.IsCompatibleConfigMediaType(manifestContent.Config.MediaType) {
 			configBlob, err := imageStore.GetBlobContent(repo, manifestContent.Config.Digest)
 			if err != nil {
-				return err
+				return false, err
 			}
 
 			err = json.Unmarshal(configBlob, &configContent)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 
@@ -722,7 +918,7 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 			layers, err := GetSignatureLayersInfo(repo, reference, digest.String(), sigType,
 				blob, imageStore, log)
 			if err != nil {
-				return err
+				return false, err
 			}
 
 			err = metaDB.AddManifestSignature(repo, signedManifestDigest,
@@ -737,7 +933,7 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 					Str("manifestDigest", signedManifestDigest.String()).
 					Msg("failed set signature meta for signed image")
 
-				return err
+				return false, err
 			}
 
 			err = metaDB.UpdateSignaturesValidity(ctx, repo, signedManifestDigest)
@@ -745,10 +941,10 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 				log.Error().Err(err).Str("repository", repo).Str("reference", reference).Str("digest",
 					signedManifestDigest.String()).Msg("failed to verify signature validity for signed image")
 
-				return err
+				return false, err
 			}
 
-			return nil
+			return false, nil
 		}
 
 		imageMeta = convert.GetImageManifestMeta(manifestContent, configContent, int64(len(blob)), digest, mediaType)
@@ -757,22 +953,22 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 
 		err := json.Unmarshal(blob, &indexContent)
 		if err != nil {
-			return err
+			return false, err
 		}
 
 		imageMeta = convert.GetImageIndexMeta(indexContent, int64(len(blob)), digest, mediaType)
 	} else {
-		return nil
+		return false, nil
 	}
 
 	err := metaDB.SetRepoReference(ctx, repo, reference, imageMeta, setOpts...)
 	if err != nil {
 		log.Error().Err(err).Str("component", "metadb").Msg("failed to set repo meta")
 
-		return err
+		return false, err
 	}
 
-	return nil
+	return true, nil
 }
 
 func isSignature(reference string, manifestContent ispec.Manifest) (bool, string, godigest.Digest) {

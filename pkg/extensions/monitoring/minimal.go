@@ -29,6 +29,7 @@ const (
 	schedulerWorkers          = metricsNamespace + ".scheduler.workers"
 	schedulerGeneratorsStatus = metricsNamespace + ".scheduler.generators.status"
 	schedulerTasksQueue       = metricsNamespace + ".scheduler.tasksqueue.length"
+	metaParseProgress         = metricsNamespace + ".meta.parse.progress"
 	// Summary.
 	httpRepoLatencySeconds = metricsNamespace + ".http.repo.latency.seconds"
 	// Histogram.
@@ -247,6 +248,7 @@ func GetGauges() map[string][]string {
 		schedulerGeneratorsStatus: {"priority", "state"},
 		schedulerTasksQueue:       {"priority"},
 		schedulerWorkers:          {"state"},
+		metaParseProgress:         {"measure"},
 	}
 }
 
@@ -563,6 +565,34 @@ func SetSchedulerNumWorkers(ms MetricServer, workers int) {
 		Value: float64(workers),
 	}
 	ms.ForceSendMetric(numWorkers)
+}
+
+// SetMetaParseProgress publishes the startup storage->metaDB parse progress:
+// complete (1 once the walk finished), repositories (found in storage),
+// processed (repos handled so far) and failed (repos that failed to sync).
+// Force-sent: the parse starts before any scrape has enabled metrics.
+func SetMetaParseProgress(ms MetricServer, complete, repositories, processed, failed int64) {
+	for measure, value := range map[string]int64{
+		"complete": complete, "repositories": repositories, "processed": processed, "failed": failed,
+	} {
+		ms.ForceSendMetric(GaugeValue{
+			Name:        metaParseProgress,
+			Value:       float64(value),
+			LabelNames:  []string{"measure"},
+			LabelValues: []string{measure},
+		})
+	}
+}
+
+// SetMetaParseComplete marks the startup parse complete without a walk (the
+// fast-restart stamp matched).
+func SetMetaParseComplete(ms MetricServer) {
+	ms.ForceSendMetric(GaugeValue{
+		Name:        metaParseProgress,
+		Value:       1,
+		LabelNames:  []string{"measure"},
+		LabelValues: []string{"complete"},
+	})
 }
 
 func IncSchedulerGenerators(ms MetricServer) {

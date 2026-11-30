@@ -65,6 +65,12 @@ type Options struct {
 	// serves and writes them, so members sharing storage don't collect a repository at
 	// the same time. Populated by RunGCTasks.
 	Cluster *config.ClusterConfig
+
+	// MetaDBReady reports whether the metaDB holds every repo in storage. While
+	// a background startup parse is still populating it (false), tag and
+	// keepUntagged retention keep everything; the rest of GC proceeds. Nil means
+	// always ready.
+	MetaDBReady func() bool
 }
 
 type GarbageCollect struct {
@@ -81,6 +87,9 @@ type GarbageCollect struct {
 	// Passes over one repository never overlap (the repository is locked), and
 	// the map is shared by the value-receiver copies of this struct.
 	memos *sync.Map
+	// retentionHeldLogged makes the "retention held" notice log once per sweep;
+	// shared by every copy of this GarbageCollect, reset by the task generator.
+	retentionHeldLogged *atomic.Bool
 }
 
 // gcMetaDBPlan delays metadata changes until the pruned index has been committed.
@@ -131,7 +140,27 @@ func NewGarbageCollect(imgStore types.ImageStore, metaDB mTypes.MetaDB, opts Opt
 		auditLog:  auditLog,
 		log:       log,
 		metrics:   metrics,
+
+		retentionHeldLogged: &atomic.Bool{},
 	}
+}
+
+// retentionHeld reports whether metaDB-driven retention must keep everything
+// because a background startup parse has not finished populating the metaDB:
+// a repo not parsed yet has no RepoMeta, or one a concurrent push or the
+// parse itself is still rewriting, so its retention decisions would rest on
+// partial data.
+func (gc GarbageCollect) retentionHeld() bool {
+	if gc.metaDB == nil || gc.opts.MetaDBReady == nil || gc.opts.MetaDBReady() {
+		return false
+	}
+
+	if gc.retentionHeldLogged == nil || gc.retentionHeldLogged.CompareAndSwap(false, true) {
+		gc.log.Info().Str("module", "gc").
+			Msg("metaDB startup parse still running; tag and keepUntagged retention keep everything this sweep")
+	}
+
+	return true
 }
 
 /*
@@ -1027,6 +1056,10 @@ func (gc GarbageCollect) removeTagsPerRetentionPolicy(ctx context.Context, repo 
 		return nil
 	}
 
+	if gc.retentionHeld() {
+		return nil
+	}
+
 	var retainTags []string
 
 	if gc.metaDB == nil {
@@ -1191,6 +1224,12 @@ func (gc GarbageCollect) removeUntaggedManifests(ctx context.Context, repo strin
 
 	retainUntagged := make(map[string]bool)
 	if gc.policyMgr.HasUntaggedRetention(repo) {
+		// keepUntagged picks survivors from RepoMeta; until the background parse
+		// has filled it, delay-based removal would also take the ones to keep.
+		if gc.retentionHeld() {
+			return false, nil
+		}
+
 		if gc.metaDB != nil {
 			repoMeta, getErr := gc.metaDB.GetRepoMeta(ctx, repo)
 			if getErr != nil {
@@ -1701,6 +1740,10 @@ func (gen *GCTaskGenerator) IsReady() bool {
 }
 
 func (gen *GCTaskGenerator) Reset() {
+	if gen.gc.retentionHeldLogged != nil {
+		gen.gc.retentionHeldLogged.Store(false)
+	}
+
 	gen.processedRepos = make(map[string]struct{})
 	gen.done = false
 	gen.nextRun = time.Time{}
