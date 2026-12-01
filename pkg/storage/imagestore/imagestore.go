@@ -1594,10 +1594,15 @@ func (is *ImageStore) PutBlobChunkStreamed(ctx context.Context, repo, uuid strin
 		}
 
 		fsize := file.Size()
-		n, copyErr := io.Copy(file, body)
+		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
 
-		return closeAfterWrite(file, copyErr)
+		err = closeAfterWrite(file, copyErr)
+		if err != nil {
+			session.dropHash()
+		}
+
+		return err
 	})
 	if errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1641,10 +1646,15 @@ func (is *ImageStore) PutBlobChunk(ctx context.Context, repo, uuid string, from,
 			return zerr.ErrBadUploadRange
 		}
 
-		n, copyErr := io.Copy(file, body)
+		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
 
-		return closeAfterWrite(file, copyErr)
+		err = closeAfterWrite(file, copyErr)
+		if err != nil {
+			session.dropHash()
+		}
+
+		return err
 	})
 	if errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1692,7 +1702,7 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 	session := is.uploads.get(src)
 
 	err := session.finalize(func() error {
-		return is.finishBlobUpload(repo, src, dstDigest)
+		return is.finishBlobUpload(repo, src, dstDigest, session)
 	})
 	if err == nil || errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1701,7 +1711,7 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 	return err
 }
 
-func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest) error {
+func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession) error {
 	// complete multiUploadPart
 	fileWriter, err := is.storeDriver.Writer(src, true)
 	if err != nil {
@@ -1713,6 +1723,8 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 
 		return err
 	}
+
+	uploadSize := fileWriter.Size()
 
 	if err := fileWriter.Commit(context.Background()); err != nil {
 		is.log.Error().Err(err).Msg("failed to commit file")
@@ -1730,11 +1742,16 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 		return err
 	}
 
-	srcDigest, err := getBlobDigest(is, src, dstDigest.Algorithm())
-	if err != nil {
-		is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
+	// Use the digest of the bytes this instance wrote when it covers the whole
+	// upload; otherwise read the upload back from storage to hash it.
+	srcDigest, ok := session.writtenDigest(uploadSize, dstDigest.Algorithm())
+	if !ok {
+		srcDigest, err = getBlobDigest(is, src, dstDigest.Algorithm())
+		if err != nil {
+			is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
 
-		return err
+			return err
+		}
 	}
 
 	if srcDigest != dstDigest {

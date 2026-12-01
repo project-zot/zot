@@ -114,6 +114,25 @@ func (b *blockedUploadBody) unblock() {
 	b.releaseOnce.Do(func() { close(b.release) })
 }
 
+// writeUploadOutsideStore appends data to an upload directly through the
+// storage driver, as another zot instance sharing the storage would.
+func writeUploadOutsideStore(t *testing.T, driver storageTypes.Driver, uploadPath string, data []byte) {
+	t.Helper()
+
+	writer, err := driver.Writer(uploadPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newUploadHashGateStore(t *testing.T) (storageTypes.ImageStore, *uploadHashGateDriver, string) {
 	t.Helper()
 
@@ -143,10 +162,10 @@ func TestFinalizeSealsUploadBeforeDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutBlobChunkStreamed(ctx, repo, uuid, bytes.NewReader(verified)); err != nil {
-		t.Fatal(err)
-	}
 	driver.path = path.Join(root, repo, storageConstants.BlobUploadDir, uuid)
+	// Written outside the store so the session has no digest of it and
+	// finalization reads the upload back, which is where the gate blocks.
+	writeUploadOutsideStore(t, driver, driver.path, verified)
 
 	finishErr := make(chan error, 1)
 	go func() {
@@ -211,10 +230,10 @@ func TestFinalizeWaitsForActiveUploadWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutBlobChunkStreamed(ctx, repo, uuid, bytes.NewReader(verified)); err != nil {
-		t.Fatal(err)
-	}
 	driver.path = path.Join(root, repo, storageConstants.BlobUploadDir, uuid)
+	// Written outside the store so the session has no digest of it and
+	// finalization reads the upload back, which is where the gate blocks.
+	writeUploadOutsideStore(t, driver, driver.path, verified)
 
 	body := &blockedUploadBody{
 		data:    appended,
