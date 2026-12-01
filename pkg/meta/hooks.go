@@ -190,8 +190,12 @@ func onUpdateManifest(ctx context.Context, repo, reference, mediaType string, di
 		}
 	}
 
-	err := SetImageMetaFromInput(ctx, repo, reference, mediaType, digest, body,
+	signedManifestDigest, err := SetImageMetaFromInput(ctx, repo, reference, mediaType, digest, body,
 		imgStore, metaDB, log)
+	if err == nil && signedManifestDigest != "" {
+		err = RefreshSignaturesValidity(ctx, metaDB, repo, signedManifestDigest, log)
+	}
+
 	if err != nil {
 		log.Info().Str("tag", reference).Str("repository", repo).Msg("uploading image meta was unsuccessful for tag in repo")
 

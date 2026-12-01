@@ -21,6 +21,7 @@ import (
 	zerr "zotregistry.dev/zot/v2/errors"
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/log"
+	"zotregistry.dev/zot/v2/pkg/meta"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/scheduler"
 )
@@ -302,7 +303,8 @@ func (validityT *validityTask) DoWork(ctx context.Context) error {
 		}
 
 		if len(sigs[zcommon.CosignSignature]) != 0 || len(sigs[zcommon.NotationSignature]) != 0 {
-			err := validityT.metaDB.UpdateSignaturesValidity(ctx, validityT.repo.Name, godigest.Digest(signedManifest))
+			err := meta.RefreshSignaturesValidity(ctx, validityT.metaDB, validityT.repo.Name,
+				godigest.Digest(signedManifest), validityT.log)
 			if err != nil {
 				validityT.log.Info().Msg("failed to verify signatures")
 

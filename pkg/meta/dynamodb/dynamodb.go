@@ -1095,6 +1095,17 @@ func (dwr *DynamoDB) GetImageMeta(digest godigest.Digest) (mTypes.ImageMeta, err
 	return mConvert.GetImageMeta(protoImageMeta), nil
 }
 
+// GetUnexpandedImageMeta returns the image metadata stored for the digest.
+// An image index is not expanded to the manifests it contains.
+func (dwr *DynamoDB) GetUnexpandedImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error) {
+	protoImageMeta, err := dwr.GetProtoImageMeta(context.Background(), digest)
+	if err != nil {
+		return mTypes.ImageMeta{}, err
+	}
+
+	return mConvert.GetImageMeta(protoImageMeta), nil
+}
+
 func (dwr *DynamoDB) GetMultipleRepoMeta(ctx context.Context, filter func(repoMeta mTypes.RepoMeta) bool,
 ) ([]mTypes.RepoMeta, error) {
 	var (
@@ -1335,45 +1346,31 @@ func (dwr *DynamoDB) UpdateStatsOnDownload(repo string, reference string) error 
 	return dwr.setProtoRepoMeta(repo, repoMeta)
 }
 
-func (dwr *DynamoDB) UpdateSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest) error {
-	imgTrustStore := dwr.ImageTrustStore()
+func (dwr *DynamoDB) SetSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest,
+	results []mTypes.SignatureLayerValidity,
+) error {
+	if zcommon.IsContextDone(ctx) {
+		return ctx.Err()
+	}
 
-	if imgTrustStore == nil {
+	if len(results) == 0 {
 		return nil
 	}
 
-	protoImageMeta, err := dwr.GetProtoImageMeta(ctx, manifestDigest)
-	if err != nil {
-		return err
-	}
-
-	verifyImageMeta := mConvert.GetImageMeta(protoImageMeta)
-
-	protoRepoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
-	if err != nil {
-		return err
-	}
-
-	signatures := protoRepoMeta.Signatures[manifestDigest.String()]
-	if signatures == nil {
-		return nil
-	}
-
-	validity, err := common.VerifyManifestSignatures(ctx, imgTrustStore, repo, manifestDigest, verifyImageMeta, signatures,
-		dwr.Log)
-	if err != nil {
-		return err
-	}
+	validity := common.SignaturesValidityFrom(results)
 
 	// re-read, so that changes made while the signatures were verified are not overwritten
-	protoRepoMeta, err = dwr.getProtoRepoMeta(ctx, repo)
+	protoRepoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
 	if err != nil {
+		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
+			return nil
+		}
+
 		return err
 	}
 
 	currentSignatures := protoRepoMeta.Signatures[manifestDigest.String()]
 	if currentSignatures == nil {
-		// the signatures, or the whole repo, were removed while they were verified
 		return nil
 	}
 

@@ -305,7 +305,7 @@ func TestParseStorageErrors(t *testing.T) {
 					return []byte{}, errMetaTestInjected
 				}
 
-				err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageManifest, image.Digest(),
+				_, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageManifest, image.Digest(),
 					image.ManifestDescriptor.Data, mockImageStore, mockedMetaDB, log)
 				So(err, ShouldNotBeNil)
 			})
@@ -314,7 +314,7 @@ func TestParseStorageErrors(t *testing.T) {
 					return []byte("bad-blob"), nil
 				}
 
-				err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageManifest, image.Digest(),
+				_, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageManifest, image.Digest(),
 					image.ManifestDescriptor.Data, mockImageStore, mockedMetaDB, log)
 				So(err, ShouldNotBeNil)
 			})
@@ -327,25 +327,21 @@ func TestParseStorageErrors(t *testing.T) {
 				goodNotationSignature := CreateMockNotationSignature(image.DescriptorRef())
 
 				Convey("GetSignatureLayersInfo errors", func() {
-					err := meta.SetImageMetaFromInput(ctx, "repo", "tag", mediaType, badNotationSignature.Digest(),
+					_, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", mediaType, badNotationSignature.Digest(),
 						badNotationSignature.ManifestDescriptor.Data, mockImageStore, mockedMetaDB, log)
 					So(err, ShouldNotBeNil)
 				})
-				Convey("UpdateSignaturesValidity errors", func() {
-					mockedMetaDB.UpdateSignaturesValidityFn = func(ctx context.Context, repo string,
-						manifestDigest godigest.Digest,
-					) error {
-						return errMetaTestInjected
-					}
-					err := meta.SetImageMetaFromInput(ctx, "repo", "tag", mediaType, goodNotationSignature.Digest(),
+				Convey("records a signature without verifying it", func() {
+					signed, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", mediaType, goodNotationSignature.Digest(),
 						goodNotationSignature.ManifestDescriptor.Data, mockImageStore, mockedMetaDB, log)
-					So(err, ShouldNotBeNil)
+					So(err, ShouldBeNil)
+					So(signed, ShouldEqual, image.Digest())
 				})
 			})
 		})
 		Convey("Image Index errors", func() {
 			Convey("Unmarshal error", func() {
-				err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageIndex, "",
+				_, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", ispec.MediaTypeImageIndex, "",
 					[]byte("bad-json"), mockImageStore, mockedMetaDB, log)
 				So(err, ShouldNotBeNil)
 			})
@@ -377,7 +373,7 @@ func TestSetImageMetaFromInputPreservesDescriptorMediaType(t *testing.T) {
 			},
 		}
 
-		err = meta.SetImageMetaFromInput(ctx, "repo", "tag", docker.MediaTypeManifest, image.Digest(),
+		_, err = meta.SetImageMetaFromInput(ctx, "repo", "tag", docker.MediaTypeManifest, image.Digest(),
 			image.ManifestDescriptor.Data, imageStore, metaDB, logger)
 		So(err, ShouldBeNil)
 		So(storedImageMeta.MediaType, ShouldEqual, docker.MediaTypeManifest)
@@ -396,11 +392,79 @@ func TestSetImageMetaFromInputPreservesDescriptorMediaType(t *testing.T) {
 			},
 		}
 
-		err := meta.SetImageMetaFromInput(ctx, "repo", "tag", dockerList.MediaTypeManifestList,
+		_, err := meta.SetImageMetaFromInput(ctx, "repo", "tag", dockerList.MediaTypeManifestList,
 			multiarch.Digest(), multiarch.IndexDescriptor.Data, mocks.MockedImageStore{}, metaDB, logger)
 		So(err, ShouldBeNil)
 		So(storedImageMeta.MediaType, ShouldEqual, dockerList.MediaTypeManifestList)
 		So(storedImageMeta.Index.MediaType, ShouldEqual, dockerList.MediaTypeManifestList)
+	})
+}
+
+type refreshTrustStore struct{}
+
+func (refreshTrustStore) VerifySignatureLayer(
+	_ string, _ godigest.Digest, _ string, _ godigest.Digest, _ mTypes.ImageMeta, _ string,
+) (mTypes.Author, mTypes.ExpiryDate, mTypes.Validity, error) {
+	return "signer", time.Time{}, true, nil
+}
+
+func TestRefreshSignaturesValidity(t *testing.T) {
+	digest := godigest.FromString("image")
+
+	Convey("RefreshSignaturesValidity", t, func() {
+		Convey("nil trust store leaves the database alone", func() {
+			called := false
+			metaDB := mocks.MetaDBMock{
+				SetSignaturesValidityFn: func(context.Context, string, godigest.Digest, []mTypes.SignatureLayerValidity) error {
+					called = true
+
+					return nil
+				},
+			}
+
+			err := meta.RefreshSignaturesValidity(context.Background(), metaDB, repo, digest, log.NewTestLogger())
+			So(err, ShouldBeNil)
+			So(called, ShouldBeFalse)
+		})
+
+		Convey("a missing image is a no-op", func() {
+			metaDB := mocks.MetaDBMock{
+				ImageTrustStoreFn: func() mTypes.ImageTrustStore { return refreshTrustStore{} },
+				GetUnexpandedImageMetaFn: func(godigest.Digest) (mTypes.ImageMeta, error) {
+					return mTypes.ImageMeta{}, zerr.ErrImageMetaNotFound
+				},
+			}
+
+			err := meta.RefreshSignaturesValidity(context.Background(), metaDB, repo, digest, log.NewTestLogger())
+			So(err, ShouldBeNil)
+		})
+
+		Convey("a write error is returned", func() {
+			metaDB := mocks.MetaDBMock{
+				ImageTrustStoreFn: func() mTypes.ImageTrustStore { return refreshTrustStore{} },
+				GetUnexpandedImageMetaFn: func(godigest.Digest) (mTypes.ImageMeta, error) {
+					return mTypes.ImageMeta{Digest: digest}, nil
+				},
+				GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+					return mTypes.RepoMeta{
+						Signatures: map[mTypes.ImageDigest]mTypes.ManifestSignatures{
+							digest.String(): {
+								"cosign": {{
+									SignatureManifestDigest: "sig",
+									LayersInfo:              []mTypes.LayerInfo{{LayerDigest: "layer"}},
+								}},
+							},
+						},
+					}, nil
+				},
+				SetSignaturesValidityFn: func(context.Context, string, godigest.Digest, []mTypes.SignatureLayerValidity) error {
+					return errMetaTestInjected
+				},
+			}
+
+			err := meta.RefreshSignaturesValidity(context.Background(), metaDB, repo, digest, log.NewTestLogger())
+			So(err, ShouldEqual, errMetaTestInjected)
+		})
 	})
 }
 
@@ -1320,7 +1384,7 @@ func RunParseStorageTests(rootDir string, metaDB mTypes.MetaDB, log log.Logger) 
 func TestGetSignatureLayersInfo(t *testing.T) {
 	Convey("wrong signature type", t, func() {
 		layers, err := meta.GetSignatureLayersInfo("repo", "tag", "123", "wrong signature type", []byte{},
-			nil, log.NewTestLogger())
+			mocks.MockedImageStore{}, log.NewTestLogger())
 		So(err, ShouldBeNil)
 		So(layers, ShouldBeEmpty)
 	})
@@ -1333,7 +1397,7 @@ func TestGetSignatureLayersInfo(t *testing.T) {
 		notationIndexBlob, err := json.Marshal(notationIndex)
 		So(err, ShouldBeNil)
 		layers, err := meta.GetSignatureLayersInfo("repo", "tag", "123", zcommon.NotationSignature, notationIndexBlob,
-			nil, log.NewTestLogger())
+			mocks.MockedImageStore{}, log.NewTestLogger())
 		So(err, ShouldBeNil)
 		So(layers, ShouldBeEmpty)
 	})
@@ -1391,11 +1455,11 @@ func TestGetSignatureLayersInfo(t *testing.T) {
 
 	Convey("error while unmarshaling manifest content", t, func() {
 		_, err := meta.GetSignatureLayersInfo("repo", "tag", "123", zcommon.CosignSignature, []byte("bad manifest"),
-			nil, log.NewTestLogger())
+			mocks.MockedImageStore{}, log.NewTestLogger())
 		So(err, ShouldNotBeNil)
 
 		_, err = meta.GetSignatureLayersInfo("repo", "tag", "123", zcommon.NotationSignature, []byte("bad manifest"),
-			nil, log.NewTestLogger())
+			mocks.MockedImageStore{}, log.NewTestLogger())
 		So(err, ShouldNotBeNil)
 	})
 }

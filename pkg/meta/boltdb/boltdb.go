@@ -967,6 +967,27 @@ func (bdw *BoltDB) GetImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error
 	return imageMeta, err
 }
 
+// GetUnexpandedImageMeta returns the image metadata stored for the digest.
+// An image index is not expanded to the manifests it contains.
+func (bdw *BoltDB) GetUnexpandedImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error) {
+	imageMeta := mTypes.ImageMeta{}
+
+	err := bdw.DB.View(func(tx *bbolt.Tx) error {
+		imageBuck := tx.Bucket([]byte(ImageMetaBuck))
+
+		protoImageMeta, err := getProtoImageMeta(imageBuck, digest.String())
+		if err != nil {
+			return err
+		}
+
+		imageMeta = mConvert.GetImageMeta(protoImageMeta)
+
+		return nil
+	})
+
+	return imageMeta, err
+}
+
 func (bdw *BoltDB) GetMultipleRepoMeta(ctx context.Context, filter func(repoMeta mTypes.RepoMeta) bool,
 ) ([]mTypes.RepoMeta, error) {
 	foundRepos := []mTypes.RepoMeta{}
@@ -1400,76 +1421,34 @@ func (bdw *BoltDB) UpdateStatsOnDownload(repo string, reference string) error {
 	return err
 }
 
-func (bdw *BoltDB) UpdateSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest) error {
-	imgTrustStore := bdw.ImageTrustStore()
+func (bdw *BoltDB) SetSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest,
+	results []mTypes.SignatureLayerValidity,
+) error {
+	if zcommon.IsContextDone(ctx) {
+		return ctx.Err()
+	}
 
-	if imgTrustStore == nil {
+	if len(results) == 0 {
 		return nil
 	}
 
-	var (
-		verifyImageMeta mTypes.ImageMeta
-		signatures      *proto_go.ManifestSignatures
-	)
-
-	// Read the signatures, verify them without holding bbolt's writer lock, then write the results back.
-	err := bdw.DB.View(func(transaction *bbolt.Tx) error {
-		// get ManifestData of signed manifest
-		imageMetaBuck := transaction.Bucket([]byte(ImageMetaBuck))
-		idBlob := imageMetaBuck.Get([]byte(manifestDigest))
-
-		if len(idBlob) == 0 {
-			// manifest meta not found, updating signatures with details about validity and author will not be performed
-			return nil
-		}
-
-		protoImageMeta := proto_go.ImageMeta{}
-
-		err := proto.Unmarshal(idBlob, &protoImageMeta)
-		if err != nil {
-			return err
-		}
-
-		verifyImageMeta = mConvert.GetImageMeta(&protoImageMeta)
-
-		repoBuck := transaction.Bucket([]byte(RepoMetaBuck))
-
-		repoMetaBlob := repoBuck.Get([]byte(repo))
-		if len(repoMetaBlob) == 0 {
-			return zerr.ErrRepoMetaNotFound
-		}
-
-		protoRepoMeta, err := unmarshalProtoRepoMeta(repo, repoMetaBlob)
-		if err != nil {
-			return err
-		}
-
-		signatures = protoRepoMeta.Signatures[manifestDigest.String()]
-
-		return nil
-	})
-	if err != nil || signatures == nil {
-		return err
-	}
-
-	validity, err := common.VerifyManifestSignatures(ctx, imgTrustStore, repo, manifestDigest, verifyImageMeta, signatures,
-		bdw.Log)
-	if err != nil {
-		return err
-	}
+	validity := common.SignaturesValidityFrom(results)
 
 	return bdw.DB.Update(func(transaction *bbolt.Tx) error {
 		repoBuck := transaction.Bucket([]byte(RepoMetaBuck))
 
 		repoMetaBlob := repoBuck.Get([]byte(repo))
 		if len(repoMetaBlob) == 0 {
-			// the repo was removed while its signatures were verified
 			return nil
 		}
 
 		protoRepoMeta, err := unmarshalProtoRepoMeta(repo, repoMetaBlob)
 		if err != nil {
 			return err
+		}
+
+		if protoRepoMeta.Signatures[manifestDigest.String()] == nil {
+			return nil
 		}
 
 		common.ApplySignaturesValidity(protoRepoMeta.Signatures[manifestDigest.String()], validity)

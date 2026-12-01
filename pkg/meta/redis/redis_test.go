@@ -18,6 +18,7 @@ import (
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
+	"zotregistry.dev/zot/v2/pkg/meta"
 	proto_go "zotregistry.dev/zot/v2/pkg/meta/proto/gen"
 	"zotregistry.dev/zot/v2/pkg/meta/redis"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
@@ -479,7 +480,10 @@ func TestRedisUnreachable(t *testing.T) {
 		err = metaDB.DeleteSignature(repo, digest, mTypes.SignatureMetadata{})
 		So(err, ShouldNotBeNil)
 
-		err = metaDB.UpdateSignaturesValidity(ctx, repo, digest)
+		err = metaDB.SetSignaturesValidity(ctx, repo, digest, []mTypes.SignatureLayerValidity{{
+			SignatureType: "cosign",
+			LayerDigest:   digest.String(),
+		}})
 		So(err, ShouldNotBeNil)
 
 		err = metaDB.IncrementRepoStars(repo)
@@ -647,7 +651,7 @@ func TestWrapperErrors(t *testing.T) {
 			})
 		})
 
-		Convey("UpdateSignaturesValidity", func() {
+		Convey("RefreshSignaturesValidity", func() {
 			metaDB.SetImageTrustStore(imgTrustStore{})
 
 			digest := image.Digest()
@@ -655,7 +659,7 @@ func TestWrapperErrors(t *testing.T) {
 			ctx := context.Background()
 
 			Convey("image meta blob not found", func() {
-				err := metaDB.UpdateSignaturesValidity(ctx, "repo", digest)
+				err := meta.RefreshSignaturesValidity(ctx, metaDB, "repo", digest, log)
 				So(err, ShouldBeNil)
 			})
 
@@ -663,7 +667,7 @@ func TestWrapperErrors(t *testing.T) {
 				err := setImageMeta(digest, badProtoBlob, client)
 				So(err, ShouldBeNil)
 
-				err = metaDB.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, "repo", digest, log)
 				So(err, ShouldNotBeNil)
 			})
 
@@ -671,7 +675,7 @@ func TestWrapperErrors(t *testing.T) {
 				err := metaDB.SetImageMeta(digest, imageMeta)
 				So(err, ShouldBeNil)
 
-				err = metaDB.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, "repo", digest, log)
 				So(err, ShouldNotBeNil)
 			})
 
@@ -682,7 +686,67 @@ func TestWrapperErrors(t *testing.T) {
 				err = setRepoMeta("repo", badProtoBlob, client)
 				So(err, ShouldBeNil)
 
-				err = metaDB.UpdateSignaturesValidity(ctx, "repo", digest)
+				err = meta.RefreshSignaturesValidity(ctx, metaDB, "repo", digest, log)
+				So(err, ShouldNotBeNil)
+			})
+		})
+
+		Convey("SetSignaturesValidity", func() {
+			digest := image.Digest()
+			ctx := context.Background()
+			results := []mTypes.SignatureLayerValidity{{
+				SignatureType:           "cosign",
+				SignatureManifestDigest: "sig",
+				LayerDigest:             "layer",
+				SignatureKey:            "key",
+				Signer:                  "signer",
+				Date:                    time.Unix(10, 0).UTC(),
+			}}
+
+			Convey("missing repo is a no-op", func() {
+				err := metaDB.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+			})
+
+			Convey("missing signature map is a no-op", func() {
+				err := metaDB.SetRepoMeta("repo", mTypes.RepoMeta{Name: "repo"})
+				So(err, ShouldBeNil)
+
+				err = metaDB.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+			})
+
+			Convey("cancelled context", func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				err := metaDB.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldNotBeNil)
+			})
+
+			Convey("writes the signer onto the stored layer", func() {
+				err := metaDB.AddManifestSignature("repo", digest, mTypes.SignatureMetadata{
+					SignatureType:   "cosign",
+					SignatureDigest: "sig",
+					LayersInfo:      []mTypes.LayerInfo{{LayerDigest: "layer", SignatureKey: "key"}},
+				})
+				So(err, ShouldBeNil)
+
+				err = metaDB.SetSignaturesValidity(ctx, "repo", digest, results)
+				So(err, ShouldBeNil)
+
+				repoMeta, err := metaDB.GetRepoMeta(ctx, "repo")
+				So(err, ShouldBeNil)
+				layer := repoMeta.Signatures[digest.String()]["cosign"][0].LayersInfo[0]
+				So(layer.Signer, ShouldEqual, "signer")
+				So(layer.Date.Unix(), ShouldEqual, time.Unix(10, 0).Unix())
+			})
+
+			Convey("corrupt repo blob", func() {
+				err := setRepoMeta("repo", badProtoBlob, client)
+				So(err, ShouldBeNil)
+
+				err = metaDB.SetSignaturesValidity(ctx, "repo", digest, results)
 				So(err, ShouldNotBeNil)
 			})
 		})

@@ -108,8 +108,13 @@ type MetaDB interface { //nolint:interfacebloat
 	// GetFullImageMeta returns the full information about an image
 	GetFullImageMeta(ctx context.Context, repo string, tag string) (FullImageMeta, error)
 
-	// GetImageMeta returns the raw information about an image
+	// GetImageMeta returns the raw information about an image.
+	// An image index includes the manifests it contains.
 	GetImageMeta(digest godigest.Digest) (ImageMeta, error)
+
+	// GetUnexpandedImageMeta returns the image metadata stored for the digest.
+	// An image index is not expanded to the manifests it contains.
+	GetUnexpandedImageMeta(digest godigest.Digest) (ImageMeta, error)
 
 	// GetMultipleRepoMeta returns a list of all repos that match the given filter.
 	// function
@@ -122,8 +127,11 @@ type MetaDB interface { //nolint:interfacebloat
 	// DeleteSignature deletes signature metadata to a given manifest from the database
 	DeleteSignature(repo string, signedManifestDigest godigest.Digest, sigMeta SignatureMetadata) error
 
-	// UpdateSignaturesValidity checks and updates signatures validity of a given manifest
-	UpdateSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest) error
+	// SetSignaturesValidity writes verification results onto the signatures of one manifest.
+	// Layers with no result are left unchanged. A missing repo or signature map is a no-op.
+	// The caller verifies layers and loads them from storage; this method does not.
+	SetSignaturesValidity(ctx context.Context, repo string, manifestDigest godigest.Digest,
+		results []SignatureLayerValidity) error
 
 	// IncrementRepoStars adds 1 to the star count of an image
 	IncrementRepoStars(repo string) error
@@ -418,6 +426,18 @@ type SignatureMetadata struct {
 	SignatureDigest string
 	SignatureTag    string
 	LayersInfo      []LayerInfo
+}
+
+// SignatureLayerValidity is the verification result of one signature layer.
+// A zero Date keeps the date already stored for that layer. An empty Signer clears a signer
+// that is no longer trusted.
+type SignatureLayerValidity struct {
+	SignatureType           string
+	SignatureManifestDigest string
+	LayerDigest             string
+	SignatureKey            string
+	Signer                  string
+	Date                    time.Time
 }
 
 type (

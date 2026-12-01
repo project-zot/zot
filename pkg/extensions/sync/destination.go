@@ -260,13 +260,26 @@ func (registry *DestinationRegistry) copyManifest(repo string, desc ispec.Descri
 		}
 
 		if registry.metaDB != nil {
-			err = meta.SetImageMetaFromInput(context.Background(), repo, reference, desc.MediaType,
+			var signedManifestDigest godigest.Digest
+
+			signedManifestDigest, err = meta.SetImageMetaFromInput(context.Background(), repo, reference, desc.MediaType,
 				digest, manifestContent, imageStore, registry.metaDB, registry.log)
 			if err != nil {
 				registry.log.Error().Str("errorType", common.TypeOf(err)).
 					Err(err).Msg("couldn't set metadata from input")
 
 				return err
+			}
+
+			if signedManifestDigest != "" {
+				err = meta.RefreshSignaturesValidity(context.Background(), registry.metaDB, repo, signedManifestDigest,
+					registry.log)
+				if err != nil {
+					registry.log.Error().Str("errorType", common.TypeOf(err)).
+						Err(err).Msg("couldn't verify signature validity")
+
+					return err
+				}
 			}
 
 			registry.log.Debug().Str("repo", repo).Str("reference", reference).Msg("successfully set metadata for image")
@@ -336,10 +349,21 @@ func (registry *DestinationRegistry) copyManifest(repo string, desc ispec.Descri
 		}
 
 		if registry.metaDB != nil {
-			err = meta.SetImageMetaFromInput(context.Background(), repo, reference, desc.MediaType,
+			var signedManifestDigest godigest.Digest
+
+			signedManifestDigest, err = meta.SetImageMetaFromInput(context.Background(), repo, reference, desc.MediaType,
 				desc.Digest, manifestContent, imageStore, registry.metaDB, registry.log)
 			if err != nil {
 				return fmt.Errorf("metaDB: failed to set metadata for image '%s %s': %w", repo, reference, err)
+			}
+
+			if signedManifestDigest != "" {
+				err = meta.RefreshSignaturesValidity(context.Background(), registry.metaDB, repo, signedManifestDigest,
+					registry.log)
+				if err != nil {
+					return fmt.Errorf("metaDB: failed to verify signature validity for image '%s %s': %w",
+						repo, reference, err)
+				}
 			}
 
 			registry.log.Debug().Str("repo", repo).Str("reference", reference).
