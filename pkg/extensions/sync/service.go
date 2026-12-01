@@ -1648,20 +1648,33 @@ func (service *BaseService) syncReferrers(ctx context.Context, tags []string, lo
 			prefix := fmt.Sprintf("%s-%s.", remoteDigest.Algorithm(), remoteDigest.Encoded())
 			for _, tag := range tags {
 				if strings.Contains(tag, prefix) {
-					remoteImageRef = remoteImageRef.SetTag(tag)
+					remoteTagRef := remoteImageRef.SetTag(tag)
+					legacyDigest, _, headErr := service.remote.HeadManifestRef(ctx, remoteTagRef)
+					if headErr != nil {
+						service.log.Error().Err(headErr).Str("errortype", common.TypeOf(headErr)).
+							Str("repo", remoteRepo).Str("remote reference", tag).Msg("failed to get manifest")
 
-					localImageRef = localImageRef.SetTag(tag)
+						err = headErr
 
-					err = service.syncRef(ctx, localRepo, remoteImageRef, localImageRef, remoteDigest,
+						continue
+					}
+
+					// Use the same manifest for the skip check, copy, and recursive discovery.
+					if legacyDigest != "" {
+						remoteTagRef = remoteTagRef.SetDigest(legacyDigest.String())
+					}
+
+					localTagRef := localImageRef.SetTag(tag)
+					err = service.syncRef(ctx, localRepo, remoteTagRef, localTagRef, legacyDigest,
 						"", copyDigestComplete, false)
 					if err != nil {
 						service.log.Error().Err(err).Str("errortype", common.TypeOf(err)).
-							Str("repo", localRepo).Str("local reference", localImageRef.Tag).
-							Str("remote reference", remoteImageRef.Tag).Msg("failed to sync referrer")
+							Str("repo", localRepo).Str("local reference", tag).
+							Str("remote reference", tag).Msg("failed to sync referrer")
 					}
 
 					if recursive {
-						_ = inner(ctx, tags, localRepo, remoteRepo, localImageRef, remoteImageRef, seen, recursive)
+						_ = inner(ctx, tags, localRepo, remoteRepo, localTagRef, remoteTagRef, seen, recursive)
 					}
 				}
 			}

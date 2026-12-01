@@ -3,6 +3,7 @@
 package sync_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -7303,6 +7304,61 @@ func TestSyncWithDiffDigest(t *testing.T) {
 		So(modifiedDownstreamManifestDigest, ShouldNotEqual, originalManifestDigest)
 		// should be the same with the one we pushed to upstream.
 		So(modifiedDownstreamManifestDigest, ShouldEqual, modifiedUpstreamManifestDigest)
+	})
+}
+
+func TestPeriodicSyncSkipsUnchangedLegacyCosignTag(t *testing.T) {
+	Convey("Periodic sync only copies a legacy signature when its manifest changes", t, func() {
+		sctlr, _, _ := makeUpstreamServer(t, false, false)
+		scm := test.NewControllerManager(sctlr)
+		srcBaseURL := scm.StartAndWait()
+		defer scm.StopServer()
+
+		subject := CreateDefaultImage()
+		sigTag := strings.Replace(subject.DigestStr(), ":", "-", 1) + ".sig"
+		signature := CreateMockCosignSignature(nil)
+		So(signature.Digest(), ShouldNotEqual, subject.Digest())
+		So(UploadImage(signature, srcBaseURL, testImage, sigTag), ShouldBeNil)
+
+		dctlr, _, _ := makeDownstreamServer(t, false, nil)
+		dcm := test.NewControllerManager(dctlr)
+		dcm.StartAndWait()
+		defer dcm.StopServer()
+
+		var syncLog bytes.Buffer
+		logger := log.NewLoggerWithWriter("debug", &syncLog)
+		conf := syncconf.RegistryConfig{
+			URLs:    []string{srcBaseURL},
+			Content: []syncconf.Content{{Prefix: testImage}},
+		}
+		service, err := sync.New(conf, "", nil, t.TempDir(), dctlr.StoreController, nil, dctlr.MetaDB, logger)
+		So(err, ShouldBeNil)
+
+		ctx := context.Background()
+		store := dctlr.StoreController.GetImageStore(testImage)
+		So(service.SyncRepo(ctx, testImage), ShouldBeNil)
+		_, localSubjectDigest, _, err := store.GetImageManifest(testImage, testImageTag)
+		So(err, ShouldBeNil)
+		So(localSubjectDigest, ShouldEqual, subject.Digest())
+		_, localSigDigest, _, err := store.GetImageManifest(testImage, sigTag)
+		So(err, ShouldBeNil)
+		So(localSigDigest, ShouldEqual, signature.Digest())
+
+		syncLog.Reset()
+		So(service.SyncRepo(ctx, testImage), ShouldBeNil)
+		So(syncLog.String(), ShouldNotContainSubstring, "remote image digest changed, syncing again")
+		So(syncLog.String(), ShouldNotContainSubstring, "successfully set metadata for image")
+		_, localSigDigest, _, err = store.GetImageManifest(testImage, sigTag)
+		So(err, ShouldBeNil)
+		So(localSigDigest, ShouldEqual, signature.Digest())
+
+		updatedSignature := CreateMockCosignSignature(nil)
+		So(updatedSignature.Digest(), ShouldNotEqual, signature.Digest())
+		So(UploadImage(updatedSignature, srcBaseURL, testImage, sigTag), ShouldBeNil)
+		So(service.SyncRepo(ctx, testImage), ShouldBeNil)
+		_, localSigDigest, _, err = store.GetImageManifest(testImage, sigTag)
+		So(err, ShouldBeNil)
+		So(localSigDigest, ShouldEqual, updatedSignature.Digest())
 	})
 }
 
