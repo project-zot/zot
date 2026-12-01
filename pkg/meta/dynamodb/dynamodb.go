@@ -1847,9 +1847,23 @@ func (dwr *DynamoDB) GetStarredRepos(ctx context.Context) ([]string, error) {
 }
 
 func (dwr DynamoDB) SetUserGroups(ctx context.Context, groups []string) error {
-	userData, err := dwr.GetUserData(ctx)
+	userAc, err := reqCtx.UserAcFromContext(ctx)
+	if err != nil {
+		return err
+	}
+
+	if userAc.IsAnonymous() {
+		return zerr.ErrUserDataNotAllowed
+	}
+
+	// consistent read: an eventually consistent one can return groups that were replaced since
+	userData, err := dwr.getUserData(ctx, userAc.GetUsername(), true)
 	if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {
 		return err
+	}
+
+	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+		return nil
 	}
 
 	userData.Groups = groups

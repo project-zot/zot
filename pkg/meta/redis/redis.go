@@ -280,10 +280,29 @@ func (rc *RedisDB) GetUserData(ctx context.Context) (mTypes.UserData, error) {
 }
 
 func (rc *RedisDB) getUserData(ctx context.Context, userid string) (mTypes.UserData, error) {
+	userDataBlob, err := rc.Client.HGet(ctx, rc.UserDataKey, userid).Bytes()
+
+	return rc.decodeUserData(userid, userDataBlob, err)
+}
+
+// getUserDataFromPrimary reads the profile in a transaction. A cluster client sends it to the primary
+// even when it routes reads to replicas, which can lag behind it.
+func (rc *RedisDB) getUserDataFromPrimary(ctx context.Context, userid string) (mTypes.UserData, error) {
+	var userDataCmd *redis.StringCmd
+
+	_, err := rc.Client.TxPipelined(ctx, func(txrp redis.Pipeliner) error {
+		userDataCmd = txrp.HGet(ctx, rc.UserDataKey, userid)
+
+		return nil
+	})
+
+	return rc.decodeUserData(userid, []byte(userDataCmd.Val()), err)
+}
+
+func (rc *RedisDB) decodeUserData(userid string, userDataBlob []byte, err error) (mTypes.UserData, error) {
 	userData := mTypes.UserData{}
 	userData.APIKeys = make(map[string]mTypes.APIKeyDetails)
 
-	userDataBlob, err := rc.Client.HGet(ctx, rc.UserDataKey, userid).Bytes()
 	if err != nil && !errors.Is(err, redis.Nil) {
 		rc.Log.Error().Err(err).Str("hget", rc.UserDataKey).Str("userid", userid).
 			Msg("failed to get user data record")
@@ -351,8 +370,17 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 
 	userid := userAc.GetUsername()
 
+	userData, err := rc.getUserDataFromPrimary(ctx, userid)
+	if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {
+		return err
+	}
+
+	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+		return nil
+	}
+
 	err = rc.withRSLocks(ctx, []string{rc.getUserLockKey(userid)}, func() error {
-		userData, err := rc.GetUserData(ctx)
+		userData, err := rc.getUserDataFromPrimary(ctx, userid)
 		if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {
 			return err
 		}

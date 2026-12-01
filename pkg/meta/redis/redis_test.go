@@ -30,6 +30,76 @@ const keyPrefix = "zot"
 
 var ErrTestError = errors.New("TestError")
 
+// failingCommands makes a client fail the commands it names (lower case) with ErrTestError, alone or in a
+// pipeline.
+type failingCommands map[string]bool
+
+func (hook failingCommands) DialHook(next goredis.DialHook) goredis.DialHook {
+	return next
+}
+
+func (hook failingCommands) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if hook[cmd.Name()] {
+			cmd.SetErr(ErrTestError)
+
+			return ErrTestError
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (hook failingCommands) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		for _, cmd := range cmds {
+			if hook[cmd.Name()] {
+				cmd.SetErr(ErrTestError)
+
+				return ErrTestError
+			}
+		}
+
+		return next(ctx, cmds)
+	}
+}
+
+// laggingReplica answers a read of one hash field sent outside a transaction with an earlier value, or as
+// missing when that value is empty, as a replica that has not caught up with the primary would.
+// Transactions reach the server.
+type laggingReplica struct {
+	key, field, value string
+}
+
+func (hook laggingReplica) DialHook(next goredis.DialHook) goredis.DialHook {
+	return next
+}
+
+func (hook laggingReplica) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		args := cmd.Args()
+
+		if stringCmd, ok := cmd.(*goredis.StringCmd); ok && cmd.Name() == "hget" && len(args) == 3 &&
+			args[1] == hook.key && args[2] == hook.field {
+			if hook.value == "" {
+				stringCmd.SetErr(goredis.Nil)
+
+				return goredis.Nil
+			}
+
+			stringCmd.SetVal(hook.value)
+
+			return nil
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (hook laggingReplica) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
 type imgTrustStore struct{}
 
 func (its imgTrustStore) VerifySignatureLayer(
@@ -1629,6 +1699,134 @@ func TestWrapperErrors(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			err = metaDB.SetUserGroups(ctx, []string{})
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("SetUserGroups with unchanged groups doesn't take the user lock", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			ctx := userAc.DeriveContext(context.Background())
+
+			err := metaDB.SetUserGroups(ctx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			// another request of the same user holds the lock
+			lock := metaDB.RS.NewMutex(metaDB.LocksKey + ":User:shared")
+			So(lock.Lock(), ShouldBeNil)
+
+			defer func() { _, _ = lock.Unlock() }()
+
+			sameCtx, cancelSame := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancelSame()
+
+			err = metaDB.SetUserGroups(sameCtx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			changedCtx, cancelChanged := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancelChanged()
+
+			err = metaDB.SetUserGroups(changedCtx, []string{"group3"})
+			So(err, ShouldNotBeNil)
+
+			groups, err := metaDB.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
+
+			_, err = lock.Unlock()
+			So(err, ShouldBeNil)
+
+			err = metaDB.SetUserGroups(ctx, []string{"group3"})
+			So(err, ShouldBeNil)
+
+			groups, err = metaDB.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group3"})
+		})
+
+		Convey("SetUserGroups fails on a failed write unless the groups are unchanged", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			sharedCtx := userAc.DeriveContext(context.Background())
+
+			err := metaDB.SetUserGroups(sharedCtx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			failingClient := goredis.NewClient(opts)
+			defer failingClient.Close()
+
+			failingDB, err := redis.New(failingClient, params, log)
+			So(err, ShouldBeNil)
+
+			failingClient.AddHook(failingCommands{"hset": true})
+
+			// nothing to write, so no write is tried
+			err = failingDB.SetUserGroups(sharedCtx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			err = failingDB.SetUserGroups(sharedCtx, []string{"group3"})
+			So(err, ShouldNotBeNil)
+
+			newAc := reqCtx.NewUserAccessControl()
+			newAc.SetUsername("new")
+
+			err = failingDB.SetUserGroups(newAc.DeriveContext(context.Background()), []string{"group1"})
+			So(err, ShouldNotBeNil)
+
+			groups, err := metaDB.GetUserGroups(sharedCtx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
+		})
+
+		Convey("SetUserGroups reads the profile from the primary, not from a lagging replica", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			sharedCtx := userAc.DeriveContext(context.Background())
+
+			err := metaDB.SetUserGroups(sharedCtx, []string{"group1"})
+			So(err, ShouldBeNil)
+
+			earlierProfile, err := client.HGet(sharedCtx, metaDB.UserDataKey, "shared").Result()
+			So(err, ShouldBeNil)
+
+			// the replica has the earlier profile, then no profile at all
+			for _, replicaProfile := range []string{earlierProfile, ""} {
+				err = metaDB.SetUserData(sharedCtx, mTypes.UserData{
+					Groups:          []string{"group2"},
+					BookmarkedRepos: []string{"keep"},
+				})
+				So(err, ShouldBeNil)
+
+				replicaClient := goredis.NewClient(opts)
+
+				replicaDB, err := redis.New(replicaClient, params, log)
+				So(err, ShouldBeNil)
+
+				replicaClient.AddHook(laggingReplica{key: metaDB.UserDataKey, field: "shared", value: replicaProfile})
+
+				err = replicaDB.SetUserGroups(sharedCtx, []string{"group1"})
+				So(err, ShouldBeNil)
+				So(replicaClient.Close(), ShouldBeNil)
+
+				profile, err := metaDB.GetUserData(sharedCtx)
+				So(err, ShouldBeNil)
+				So(profile.Groups, ShouldResemble, []string{"group1"})
+				So(profile.BookmarkedRepos, ShouldResemble, []string{"keep"})
+			}
+		})
+
+		Convey("SetUserGroups fails on a failed read", func() {
+			failingClient := goredis.NewClient(opts)
+			defer failingClient.Close()
+
+			failingDB, err := redis.New(failingClient, params, log)
+			So(err, ShouldBeNil)
+
+			failingClient.AddHook(failingCommands{"hget": true})
+
+			err = failingDB.SetUserGroups(ctx, []string{"group1"})
 			So(err, ShouldNotBeNil)
 		})
 

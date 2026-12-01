@@ -1831,6 +1831,24 @@ func (bdw *BoltDB) SetUserGroups(ctx context.Context, groups []string) error {
 
 	userid := userAc.GetUsername()
 
+	unchanged := false
+
+	err = bdw.DB.View(func(tx *bbolt.Tx) error { //nolint:varnamelen
+		var userData mTypes.UserData
+
+		err := bdw.getUserData(userid, tx, &userData)
+		if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {
+			return err
+		}
+
+		unchanged = err == nil && common.SameUserGroups(userData.Groups, groups)
+
+		return nil
+	})
+	if err != nil || unchanged {
+		return err
+	}
+
 	err = bdw.DB.Update(func(tx *bbolt.Tx) error { //nolint:varnamelen
 		var userData mTypes.UserData
 

@@ -430,6 +430,14 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				So(err, ShouldNotBeNil)
 				So(userGroups, ShouldBeEmpty)
 
+				// a user without a profile gets one, also when there are no groups to store
+				err = metaDB.SetUserGroups(ctx, nil)
+				So(err, ShouldBeNil)
+
+				userGroups, err = metaDB.GetUserGroups(ctx)
+				So(err, ShouldBeNil)
+				So(userGroups, ShouldBeEmpty)
+
 				err = metaDB.SetUserGroups(ctx, userProfileSrc.Groups)
 				So(err, ShouldBeNil)
 

@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go/middleware"
 	guuid "github.com/gofrs/uuid"
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -130,6 +131,8 @@ func TestIteratorErrors(t *testing.T) {
 		So(err, ShouldNotBeNil)
 	})
 }
+
+var errRefused = errors.New("request refused")
 
 func TestWrapperErrors(t *testing.T) {
 	tskip.SkipDynamo(t)
@@ -1021,6 +1024,168 @@ func TestWrapperErrors(t *testing.T) {
 
 			err = dynamoWrapper.DeleteUserData(ctx) //nolint: contextcheck
 			So(err, ShouldNotBeNil)
+		})
+
+		Convey("SetUserGroups with unchanged groups doesn't update the user item", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			ctx := userAc.DeriveContext(context.Background())
+
+			updates := 0
+			countUpdates := middleware.InitializeMiddlewareFunc("countUpdateItem",
+				func(ctx context.Context, input middleware.InitializeInput, next middleware.InitializeHandler) (
+					middleware.InitializeOutput, middleware.Metadata, error,
+				) {
+					if _, ok := input.Parameters.(*dynamodb.UpdateItemInput); ok {
+						updates++
+					}
+
+					return next.HandleInitialize(ctx, input)
+				})
+
+			dynamoWrapper.Client = dynamodb.New(dynamoWrapper.Client.Options(), func(opts *dynamodb.Options) {
+				opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+					return stack.Initialize.Add(countUpdates, middleware.Before)
+				})
+			})
+
+			err := dynamoWrapper.SetUserGroups(ctx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+			So(updates, ShouldEqual, 1)
+
+			err = dynamoWrapper.SetUserGroups(ctx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+			So(updates, ShouldEqual, 1)
+
+			err = dynamoWrapper.SetUserGroups(ctx, []string{"group3"})
+			So(err, ShouldBeNil)
+			So(updates, ShouldEqual, 2)
+
+			groups, err := dynamoWrapper.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group3"})
+		})
+
+		Convey("SetUserGroups doesn't skip the update on a stale read of the user item", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			ctx := userAc.DeriveContext(context.Background())
+
+			userItem := &dynamodb.GetItemInput{
+				TableName: aws.String(userDataTablename),
+				Key: map[string]types.AttributeValue{
+					"TableKey": &types.AttributeValueMemberS{Value: "shared"},
+				},
+				ConsistentRead: aws.Bool(true),
+			}
+
+			err := dynamoWrapper.SetUserGroups(ctx, []string{"group1"})
+			So(err, ShouldBeNil)
+
+			replaced, err := dynamoWrapper.Client.GetItem(ctx, userItem)
+			So(err, ShouldBeNil)
+
+			err = dynamoWrapper.SetUserGroups(ctx, []string{"group2"})
+			So(err, ShouldBeNil)
+
+			// an eventually consistent read still returns the item as it was before the last update
+			staleReads := middleware.InitializeMiddlewareFunc("staleGetItem",
+				func(ctx context.Context, input middleware.InitializeInput, next middleware.InitializeHandler) (
+					middleware.InitializeOutput, middleware.Metadata, error,
+				) {
+					if get, ok := input.Parameters.(*dynamodb.GetItemInput); ok && !aws.ToBool(get.ConsistentRead) {
+						return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{Item: replaced.Item}},
+							middleware.Metadata{}, nil
+					}
+
+					return next.HandleInitialize(ctx, input)
+				})
+
+			dynamoWrapper.Client = dynamodb.New(dynamoWrapper.Client.Options(), func(opts *dynamodb.Options) {
+				opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+					return stack.Initialize.Add(staleReads, middleware.Before)
+				})
+			})
+
+			err = dynamoWrapper.SetUserGroups(ctx, []string{"group1"})
+			So(err, ShouldBeNil)
+
+			stored, err := dynamoWrapper.Client.GetItem(ctx, userItem)
+			So(err, ShouldBeNil)
+
+			var userData mTypes.UserData
+
+			err = attributevalue.Unmarshal(stored.Item["UserData"], &userData)
+			So(err, ShouldBeNil)
+			So(userData.Groups, ShouldResemble, []string{"group1"})
+		})
+
+		Convey("SetUserGroups fails on a failed request unless the groups are unchanged", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			sharedCtx := userAc.DeriveContext(context.Background())
+
+			err := dynamoWrapper.SetUserGroups(sharedCtx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			workingClient := dynamoWrapper.Client
+
+			// refuse is a client on which the requests of one type fail
+			refuse := func(refused func(params any) bool) *dynamodb.Client {
+				refusing := middleware.InitializeMiddlewareFunc("refuse",
+					func(ctx context.Context, input middleware.InitializeInput, next middleware.InitializeHandler) (
+						middleware.InitializeOutput, middleware.Metadata, error,
+					) {
+						if refused(input.Parameters) {
+							return middleware.InitializeOutput{}, middleware.Metadata{}, errRefused
+						}
+
+						return next.HandleInitialize(ctx, input)
+					})
+
+				return dynamodb.New(workingClient.Options(), func(opts *dynamodb.Options) {
+					opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+						return stack.Initialize.Add(refusing, middleware.Before)
+					})
+				})
+			}
+
+			dynamoWrapper.Client = refuse(func(params any) bool {
+				_, ok := params.(*dynamodb.UpdateItemInput)
+
+				return ok
+			})
+
+			// nothing to write, so no update is sent
+			err = dynamoWrapper.SetUserGroups(sharedCtx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			err = dynamoWrapper.SetUserGroups(sharedCtx, []string{"group3"})
+			So(errors.Is(err, errRefused), ShouldBeTrue)
+
+			newAc := reqCtx.NewUserAccessControl()
+			newAc.SetUsername("new")
+
+			err = dynamoWrapper.SetUserGroups(newAc.DeriveContext(context.Background()), []string{"group1"})
+			So(errors.Is(err, errRefused), ShouldBeTrue)
+
+			dynamoWrapper.Client = refuse(func(params any) bool {
+				_, ok := params.(*dynamodb.GetItemInput)
+
+				return ok
+			})
+
+			err = dynamoWrapper.SetUserGroups(sharedCtx, []string{"group2", "group1"})
+			So(errors.Is(err, errRefused), ShouldBeTrue)
+
+			dynamoWrapper.Client = workingClient
+
+			groups, err := dynamoWrapper.GetUserGroups(sharedCtx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
 		})
 
 		Convey("ToggleBookmarkRepo no access", func() {

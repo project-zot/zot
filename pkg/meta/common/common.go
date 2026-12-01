@@ -19,6 +19,16 @@ import (
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 )
 
+// SameUserGroups reports whether two lists hold the same group names, in any order.
+// A name listed twice counts twice.
+func SameUserGroups(stored, groups []string) bool {
+	if len(stored) != len(groups) {
+		return false
+	}
+
+	return slices.Equal(slices.Sorted(slices.Values(stored)), slices.Sorted(slices.Values(groups)))
+}
+
 // EnforceByteQuota rejects a size increase that would exceed limit. Writes that do not grow the
 // repository remain allowed so operators can recover after lowering a quota below current usage.
 func EnforceByteQuota(currentSize, projectedSize, limit int64) error {
