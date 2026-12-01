@@ -28,7 +28,7 @@ func NewSubjectCache(size int) *SubjectCache {
 }
 
 // Get returns the subject remembered for the manifest or index stored under digest. The
-// subject is empty when it has none.
+// subject is empty when it has none, or when it is not a valid digest.
 func (sc *SubjectCache) Get(digest godigest.Digest) (godigest.Digest, bool) {
 	if sc == nil {
 		return "", false
@@ -37,13 +37,15 @@ func (sc *SubjectCache) Get(digest godigest.Digest) (godigest.Digest, bool) {
 	return sc.subjects.Get(digest)
 }
 
-// Put remembers subject, which may be nil, for the manifest or index stored under digest.
+// Put remembers subject, which may be nil, for the manifest or index stored under digest. A
+// subject that is not a valid digest is remembered as empty: nothing bounds its length, and
+// like no subject it matches no digest a listing is asked about.
 func (sc *SubjectCache) Put(digest godigest.Digest, subject *ispec.Descriptor) {
 	if sc == nil {
 		return
 	}
 
-	if subject == nil {
+	if subject == nil || subject.Digest.Validate() != nil {
 		sc.subjects.Add(digest, "")
 
 		return

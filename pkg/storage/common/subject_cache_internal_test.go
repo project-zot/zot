@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -57,6 +58,21 @@ func TestSubjectCache(t *testing.T) {
 
 		if _, known := subjects.Get(third); known {
 			t.Fatalf("Get(third) knows a subject that was never put")
+		}
+	})
+
+	t.Run("a subject that is not a valid digest is remembered as empty", func(t *testing.T) {
+		subjects := NewSubjectCache(3)
+
+		subjects.Put(first, &ispec.Descriptor{Digest: subject})
+		subjects.Put(first, &ispec.Descriptor{Digest: godigest.Digest("sha256:" + strings.Repeat("a", 1<<20))})
+		subjects.Put(second, &ispec.Descriptor{Digest: "unknown:abc"})
+		subjects.Put(third, &ispec.Descriptor{})
+
+		for _, digest := range []godigest.Digest{first, second, third} {
+			if got, known := subjects.Get(digest); !known || got != "" {
+				t.Fatalf("Get(%s) = %.20q, %v, want an empty subject that is known", digest, got, known)
+			}
 		}
 	})
 
