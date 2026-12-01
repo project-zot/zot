@@ -160,6 +160,35 @@ func (session *uploadSession) finalize(callback func() error) error {
 	return err
 }
 
+// finalizeIfIdle is finalize for a caller that must not wait for an active writer, because it holds
+// a lock other requests need (the repository lock of a quota-checked finish). A session another
+// request is writing to is left open and ErrUploadBusy is returned: its size is about to change, so
+// the caller's check would not hold anyway, and the client can retry.
+func (session *uploadSession) finalizeIfIdle(callback func() error) error {
+	if !session.operationMu.TryLock() {
+		if uploadSessionState(session.state.Load()) != uploadSessionOpen {
+			return zerr.ErrUploadNotFound
+		}
+
+		return zerr.ErrUploadBusy
+	}
+	defer session.operationMu.Unlock()
+
+	// Holding operationMu, no writer is active; sealing makes those waiting in withOpen give up.
+	if !session.state.CompareAndSwap(uint32(uploadSessionOpen), uint32(uploadSessionSealing)) {
+		return zerr.ErrUploadNotFound
+	}
+
+	err := callback()
+	if err == nil {
+		session.state.Store(uint32(uploadSessionSealed))
+	} else {
+		session.state.Store(uint32(uploadSessionOpen))
+	}
+
+	return err
+}
+
 // tryFinalize seals and finalizes an idle session without waiting for an active
 // upload operation. It returns false when the session is busy or not open.
 func (session *uploadSession) tryFinalize(callback func() error) (bool, error) {

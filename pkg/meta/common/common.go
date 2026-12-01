@@ -42,8 +42,28 @@ func EnforceByteQuota(currentSize, projectedSize, limit int64) error {
 		AddDetail("limit", strconv.FormatInt(limit, 10))
 }
 
+// RecordedBlobSize returns the size repoBlobs records for digest, as declared by the descriptors
+// that reference it, and whether digest is recorded at all.
+func RecordedBlobSize(repoBlobs *proto_go.RepoBlobs, digest godigest.Digest) (int64, bool) {
+	if repoBlobs == nil || repoBlobs.Blobs == nil {
+		return 0, false
+	}
+
+	info, exists := repoBlobs.Blobs[digest.String()]
+	if !exists {
+		return 0, false
+	}
+
+	return info.GetSize(), true
+}
+
 // ProjectRepoSizeWithBlob returns the stored Size and the projected Size if digest were added
-// to the repository. Digests already present in repoBlobs are treated as reuse (projected == current).
+// to the repository. A digest already present in repoBlobs is reuse (projected == current), but
+// only at the size recorded for it: a digest fixes its content, so a different size means the
+// manifest that recorded it understated (or overstated) the blob. Such a manifest can be pushed
+// before its blob when the blob may be missing (artifacts, non-distributable layers), and
+// accepting the real blob afterwards would keep it charged at the declared size. That is
+// rejected with ErrRecordedBlobSizeMismatch.
 func ProjectRepoSizeWithBlob(currentSize int64, repoBlobs *proto_go.RepoBlobs, digest godigest.Digest, size int64,
 ) (int64, int64, error) {
 	if currentSize < 0 {
@@ -54,10 +74,15 @@ func ProjectRepoSizeWithBlob(currentSize int64, repoBlobs *proto_go.RepoBlobs, d
 		return currentSize, math.MaxInt64, fmt.Errorf("%w: blob size is negative", zerr.ErrInvalidRepoSizeCandidate)
 	}
 
-	if repoBlobs != nil && repoBlobs.Blobs != nil {
-		if _, exists := repoBlobs.Blobs[digest.String()]; exists {
-			return currentSize, currentSize, nil
+	if recordedSize, recorded := RecordedBlobSize(repoBlobs, digest); recorded {
+		if recordedSize != size {
+			return currentSize, math.MaxInt64, zerr.NewError(zerr.ErrRecordedBlobSizeMismatch).
+				AddDetail("digest", digest.String()).
+				AddDetail("recorded", strconv.FormatInt(recordedSize, 10)).
+				AddDetail("actual", strconv.FormatInt(size, 10))
 		}
+
+		return currentSize, currentSize, nil
 	}
 
 	if size > 0 && currentSize > math.MaxInt64-size {

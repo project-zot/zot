@@ -1350,6 +1350,23 @@ func (rc *RedisDB) GetRepoSizeWithBlobCandidate(ctx context.Context, repo string
 	return common.ProjectRepoSizeWithBlob(currentSize, repoBlobs, digest, size)
 }
 
+func (rc *RedisDB) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	repoBlobsBytes, err := rc.Client.HGet(ctx, rc.RepoBlobsKey, repo).Bytes()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, false, err
+	}
+
+	repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBytes)
+	if err != nil {
+		return 0, false, err
+	}
+
+	size, recorded := common.RecordedBlobSize(repoBlobs, digest)
+
+	return size, recorded, nil
+}
+
 // GetFullImageMeta returns the full information about an image.
 func (rc *RedisDB) GetFullImageMeta(ctx context.Context, repo string, tag string) (mTypes.FullImageMeta, error) {
 	protoImageMeta := &proto_go.ImageMeta{}

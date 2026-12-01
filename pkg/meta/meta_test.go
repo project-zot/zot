@@ -1026,6 +1026,24 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			So(err, ShouldBeNil)
 			So(current, ShouldEqual, imgSize)
 			So(projected, ShouldEqual, imgSize+50)
+
+			// A known digest at another size than the one recorded is rejected, not reused.
+			_, _, err = metaDB.GetRepoSizeWithBlobCandidate(ctx, repo,
+				img.ConfigDescriptor.Digest, img.ConfigDescriptor.Size+1)
+			So(errors.Is(err, zerr.ErrRecordedBlobSizeMismatch), ShouldBeTrue)
+
+			size, recorded, err := metaDB.GetRecordedBlobSize(ctx, repo, img.ConfigDescriptor.Digest)
+			So(err, ShouldBeNil)
+			So(recorded, ShouldBeTrue)
+			So(size, ShouldEqual, img.ConfigDescriptor.Size)
+
+			_, recorded, err = metaDB.GetRecordedBlobSize(ctx, repo, newLayer)
+			So(err, ShouldBeNil)
+			So(recorded, ShouldBeFalse)
+
+			_, recorded, err = metaDB.GetRecordedBlobSize(ctx, "no-such-repo", newLayer)
+			So(err, ShouldBeNil)
+			So(recorded, ShouldBeFalse)
 		})
 
 		Convey("Test SetRepoReference", func() {

@@ -107,6 +107,8 @@ type MetaDBMock struct {
 	GetRepoSizeWithBlobCandidateFn func(ctx context.Context, repo string, digest godigest.Digest,
 		size int64) (int64, int64, error)
 
+	GetRecordedBlobSizeFn func(ctx context.Context, repo string, digest godigest.Digest) (int64, bool, error)
+
 	FilterImageMetaFn func(ctx context.Context, digests []string) (map[string]mTypes.ImageMeta, error)
 
 	RemoveRepoReferenceFn func(repo, reference string, manifestDigest godigest.Digest) error
@@ -400,6 +402,15 @@ func (sdm MetaDBMock) GetRepoSizeWithBlobCandidate(ctx context.Context, repo str
 	}
 
 	return 0, 0, nil
+}
+
+func (sdm MetaDBMock) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	if sdm.GetRecordedBlobSizeFn != nil {
+		return sdm.GetRecordedBlobSizeFn(ctx, repo, digest)
+	}
+
+	return 0, false, nil
 }
 
 func (sdm MetaDBMock) GetImageMeta(digest godigest.Digest) (mTypes.ImageMeta, error) {

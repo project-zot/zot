@@ -106,6 +106,11 @@ type MetaDB interface { //nolint:interfacebloat
 	GetRepoSizeWithBlobCandidate(ctx context.Context, repo string, digest godigest.Digest, size int64) (
 		current int64, projected int64, err error)
 
+	// GetRecordedBlobSize returns the size the repo's manifests declare for digest in RepoBlobs,
+	// and whether digest is recorded there. A missing repo records nothing. Does not persist.
+	GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest) (
+		size int64, recorded bool, err error)
+
 	// GetFullImageMeta returns the full information about an image
 	GetFullImageMeta(ctx context.Context, repo string, tag string) (FullImageMeta, error)
 

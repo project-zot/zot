@@ -3,10 +3,13 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
-	"strconv"
+	"os"
+	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -52,41 +55,6 @@ func startByteQuotaServer(t *testing.T, maxRepoBytes int64) (string, func()) {
 	baseURL := ctlrManager.StartAndWait()
 
 	return baseURL, func() { ctlrManager.StopServer() }
-}
-
-// uploadImageBlobs stores an image's config and layers without a manifest, so the
-// bytes are on disk and outside the tag-rooted repository size.
-func uploadImageBlobs(baseURL, repo string, img Image) error {
-	blobs := make([][]byte, 0, len(img.Layers)+1)
-	blobs = append(blobs, img.Layers...)
-	blobs = append(blobs, img.ConfigDescriptor.Data)
-
-	for _, blob := range blobs {
-		resp, err := resty.R().Post(baseURL + "/v2/" + repo + "/blobs/uploads/")
-		if err != nil {
-			return err
-		}
-
-		if resp.StatusCode() != http.StatusAccepted {
-			return ErrPostBlob
-		}
-
-		resp, err = resty.R().
-			SetHeader("Content-Length", strconv.Itoa(len(blob))).
-			SetHeader("Content-Type", "application/octet-stream").
-			SetQueryParam("digest", godigest.FromBytes(blob).String()).
-			SetBody(blob).
-			Put(baseURL + resp.Header().Get("Location"))
-		if err != nil {
-			return err
-		}
-
-		if resp.StatusCode() != http.StatusCreated {
-			return ErrPutBlob
-		}
-	}
-
-	return nil
 }
 
 func TestQuotaEnforcement(t *testing.T) {
@@ -380,27 +348,37 @@ func TestRepoByteQuotaAllowsMissingForeignLayer(t *testing.T) {
 	})
 }
 
-func TestRepoByteQuotaUsesDeclaredForeignLayerSize(t *testing.T) {
+// TestRepoByteQuotaRejectsUnderstatedStoredForeignLayer covers the understated-size check for non-distributable
+// layers: one stored locally is kept like any blob, so its declared size must match the stored blob.
+func TestRepoByteQuotaRejectsUnderstatedStoredForeignLayer(t *testing.T) {
 	Convey("Given a locally stored non-distributable layer", t, func() {
 		image := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
-		manifest := image.Manifest
-		manifest.Layers[0].MediaType = "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
-		manifest.Layers[0].Size = 0
-		manifestBody, err := json.Marshal(manifest)
-		So(err, ShouldBeNil)
-
-		limit := image.ConfigDescriptor.Size + int64(len(manifestBody))
-		baseURL, stop := startByteQuotaServer(t, limit)
+		baseURL, stop := startByteQuotaServer(t, 1<<30)
 		defer stop()
 
-		So(uploadImageBlobs(baseURL, "foreign-layer", image), ShouldBeNil)
+		So(UploadImage(image, baseURL, "foreign-layer", "v1"), ShouldBeNil)
 
-		resp, err := resty.R().
-			SetHeader("Content-Type", ispec.MediaTypeImageManifest).
-			SetBody(manifestBody).
-			Put(baseURL + "/v2/foreign-layer/manifests/v1")
-		So(err, ShouldBeNil)
-		So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
+		manifest := image.Manifest
+		manifest.Layers = append([]ispec.Descriptor(nil), image.Manifest.Layers...)
+		manifest.Layers[0].MediaType = "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
+
+		for _, size := range []int64{0, manifest.Layers[0].Size} {
+			manifest.Layers[0].Size = size
+			manifestBody, err := json.Marshal(manifest)
+			So(err, ShouldBeNil)
+
+			expected := http.StatusCreated
+			if size == 0 {
+				expected = http.StatusBadRequest
+			}
+
+			resp, err := resty.R().
+				SetHeader("Content-Type", ispec.MediaTypeImageManifest).
+				SetBody(manifestBody).
+				Put(baseURL + "/v2/foreign-layer/manifests/v2")
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, expected)
+		}
 	})
 }
 
@@ -441,35 +419,6 @@ func TestRepoByteQuotaAllowsCurrentSizeAndRejectsGrowth(t *testing.T) {
 
 		So(UploadImage(first, baseURL, "byte-quota", "v1"), ShouldBeNil)
 		So(UploadImage(second, baseURL, "byte-quota", "v2"), ShouldEqual, ErrPutBlob)
-	})
-}
-
-func TestRepoByteQuotaUsesManifestDescriptorSizes(t *testing.T) {
-	Convey("Given a repository with a quota equal to current usage plus a candidate manifest", t, func() {
-		first := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
-		second := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
-
-		manifest := second.Manifest
-		manifest.Config.Size = 0
-
-		manifest.Layers = append([]ispec.Descriptor(nil), second.Manifest.Layers...)
-		manifest.Layers[0].Size = 0
-		manifestBody, err := json.Marshal(manifest)
-		So(err, ShouldBeNil)
-
-		limit := int64(first.Size()) + int64(len(manifestBody))
-		baseURL, stop := startByteQuotaServer(t, limit)
-		defer stop()
-
-		So(uploadImageBlobs(baseURL, "actual-size", second), ShouldBeNil)
-		So(UploadImage(first, baseURL, "actual-size", "v1"), ShouldBeNil)
-
-		resp, err := resty.R().
-			SetHeader("Content-Type", ispec.MediaTypeImageManifest).
-			SetBody(manifestBody).
-			Put(baseURL + "/v2/actual-size/manifests/v2")
-		So(err, ShouldBeNil)
-		So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
 	})
 }
 
@@ -1239,6 +1188,178 @@ func TestRepoByteQuotaChargesSignaturePushedBeforeSubject(t *testing.T) {
 			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
 
 			So(pushImageStatus(t, baseURL, "v1", subject), ShouldEqual, http.StatusCreated)
+		})
+	})
+}
+
+// TestRepoByteQuotaRejectsUnderstatedDescriptorSize is the regression test for the size mechanism:
+// maxRepoBytes charges the descriptor sizes in a manifest, so a manifest declaring
+// less than a stored blob's size must be rejected rather than keep the whole blob for almost nothing.
+func TestRepoByteQuotaRejectsUnderstatedDescriptorSize(t *testing.T) {
+	Convey("Given an image whose manifest understates a blob size", t, func() {
+		img := CreateImageWith().RandomLayers(1, 4096).RandomConfig().Build()
+		baseURL, stop := startByteQuotaServer(t, int64(img.Size())+4096)
+		defer stop()
+
+		for _, understate := range []struct {
+			name string
+			set  func(manifest *ispec.Manifest)
+		}{
+			{"layer", func(manifest *ispec.Manifest) { manifest.Layers[0].Size = 1 }},
+			{"config", func(manifest *ispec.Manifest) { manifest.Config.Size = 1 }},
+		} {
+			Convey("The "+understate.name+" size is checked against the stored blob", func() {
+				lying := img
+				manifest := img.Manifest
+				manifest.Layers = append([]ispec.Descriptor{}, img.Manifest.Layers...)
+				understate.set(&manifest)
+
+				body, err := json.Marshal(manifest)
+				So(err, ShouldBeNil)
+
+				lying.ManifestDescriptor.Data = body
+
+				for _, ref := range []string{"v1", godigest.FromBytes(body).String()} {
+					So(pushImageStatus(t, baseURL, ref, lying), ShouldEqual, http.StatusBadRequest)
+				}
+
+				So(pushImageStatus(t, baseURL, "v1", img), ShouldEqual, http.StatusCreated)
+			})
+		}
+	})
+}
+
+// A manifest may be pushed before a blob it references when that blob is allowed to be missing
+// (here a non-distributable layer), so ValidateManifest cannot check the declared size then. The
+// blob arriving later, by any route, must have the declared size: otherwise it is kept for the
+// tagged manifest while charged at the declared size.
+func TestRepoByteQuotaRejectsBlobArrivingAfterUnderstatingManifest(t *testing.T) {
+	Convey("Given a tagged manifest that understates a blob pushed after it", t, func() {
+		conf := config.New()
+		conf.HTTP.Port = "0"
+		conf.Storage.RootDirectory = t.TempDir()
+		conf.Storage.MaxRepoBytes = 1 << 30
+		conf.Storage.Dedupe = true
+		conf.Storage.HydrateBlobOnRead = true // HEAD may link from the dedupe cache
+
+		ctlrManager := test.NewControllerManager(api.NewController(conf))
+		baseURL := ctlrManager.StartAndWait()
+
+		defer ctlrManager.StopServer()
+
+		const repo = "lying"
+
+		base := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		So(UploadImage(base, baseURL, repo, "v1"), ShouldBeNil)
+
+		blob := bytes.Repeat([]byte("x"), 4096)
+		digest := godigest.FromBytes(blob)
+
+		pushManifestWithForeignLayer := func(tag string, layer ispec.Descriptor) {
+			manifest := base.Manifest
+			manifest.Layers = []ispec.Descriptor{layer}
+
+			body, err := json.Marshal(manifest)
+			So(err, ShouldBeNil)
+
+			resp, err := resty.R().SetHeader("Content-Type", ispec.MediaTypeImageManifest).SetBody(body).
+				Put(baseURL + "/v2/" + repo + "/manifests/" + tag)
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
+		}
+
+		pushManifestWithForeignLayer("v2", ispec.Descriptor{
+			MediaType: "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+			Digest:    digest,
+			Size:      1,
+		})
+
+		blobInRepo := func() bool {
+			resp, err := resty.R().Head(baseURL + "/v2/" + repo + "/blobs/" + digest.String())
+			So(err, ShouldBeNil)
+
+			return resp.StatusCode() == http.StatusOK
+		}
+
+		startSession := func() string {
+			resp, err := resty.R().Post(baseURL + "/v2/" + repo + "/blobs/uploads/")
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+			return baseURL + resp.Header().Get("Location")
+		}
+
+		Convey("A monolithic POST is rejected", func() {
+			resp, err := resty.R().SetHeader("Content-Type", "application/octet-stream").SetBody(blob).
+				Post(baseURL + "/v2/" + repo + "/blobs/uploads/?digest=" + digest.String())
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusBadRequest)
+			So(string(resp.Body()), ShouldContainSubstring, "SIZE_INVALID")
+			So(blobInRepo(), ShouldBeFalse)
+		})
+
+		Convey("A session finished by a PUT with the body is rejected", func() {
+			resp, err := resty.R().SetHeader("Content-Type", "application/octet-stream").SetBody(blob).
+				SetQueryParam("digest", digest.String()).Put(startSession())
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusBadRequest)
+			So(string(resp.Body()), ShouldContainSubstring, "SIZE_INVALID")
+			So(blobInRepo(), ShouldBeFalse)
+		})
+
+		Convey("A session finished by an empty PUT after PATCH is rejected", func() {
+			location := startSession()
+
+			resp, err := resty.R().SetHeader("Content-Type", "application/octet-stream").SetBody(blob).
+				Patch(location)
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+			resp, err = resty.R().SetQueryParam("digest", digest.String()).Put(baseURL + resp.Header().Get("Location"))
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusBadRequest)
+			So(string(resp.Body()), ShouldContainSubstring, "SIZE_INVALID")
+			So(blobInRepo(), ShouldBeFalse)
+		})
+
+		Convey("A mount or HEAD from the dedupe cache does not link it", func() {
+			// The blob is uploaded to another repo, which records no size for it.
+			resp, err := resty.R().SetHeader("Content-Type", "application/octet-stream").SetBody(blob).
+				Post(baseURL + "/v2/other/blobs/uploads/?digest=" + digest.String())
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
+
+			// HEAD with hydrateBlobOnRead would link it into the repo.
+			So(blobInRepo(), ShouldBeFalse)
+
+			// The mount falls back to a fresh upload session instead of linking.
+			resp, err = resty.R().Post(baseURL + "/v2/" + repo + "/blobs/uploads/?mount=" + digest.String() +
+				"&from=other")
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+			So(blobInRepo(), ShouldBeFalse)
+
+			// HEAD also applies the recorded size to a blob already in the repo, so check the
+			// filesystem: the refused HEAD and mount must not have linked the content at all.
+			_, err = os.Stat(path.Join(conf.Storage.RootDirectory, repo, "blobs", digest.Algorithm().String(),
+				digest.Encoded()))
+			So(errors.Is(err, fs.ErrNotExist), ShouldBeTrue)
+		})
+
+		Convey("A recorded blob of the declared size is still accepted", func() {
+			honest := []byte("honest-foreign-layer")
+			honestDigest := godigest.FromBytes(honest)
+
+			pushManifestWithForeignLayer("v3", ispec.Descriptor{
+				MediaType: "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+				Digest:    honestDigest,
+				Size:      int64(len(honest)),
+			})
+
+			resp, err := resty.R().SetHeader("Content-Type", "application/octet-stream").SetBody(honest).
+				Post(baseURL + "/v2/" + repo + "/blobs/uploads/?digest=" + honestDigest.String())
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusCreated)
 		})
 	})
 }

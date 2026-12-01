@@ -879,10 +879,27 @@ func TestProjectRepoSizeWithBlob(t *testing.T) {
 			},
 		}
 
-		current, projected, err := common.ProjectRepoSizeWithBlob(100, repoBlobs, known, 999)
+		// A known digest is reuse only at its recorded size.
+		current, projected, err := common.ProjectRepoSizeWithBlob(100, repoBlobs, known, 10)
 		So(err, ShouldBeNil)
 		So(current, ShouldEqual, 100)
 		So(projected, ShouldEqual, 100)
+
+		_, _, err = common.ProjectRepoSizeWithBlob(100, repoBlobs, known, 999)
+		So(errors.Is(err, zerr.ErrRecordedBlobSizeMismatch), ShouldBeTrue)
+		So(zerr.GetDetails(err), ShouldResemble, map[string]string{
+			"digest": known.String(), "recorded": "10", "actual": "999",
+		})
+
+		size, recorded := common.RecordedBlobSize(repoBlobs, known)
+		So(recorded, ShouldBeTrue)
+		So(size, ShouldEqual, 10)
+
+		_, recorded = common.RecordedBlobSize(repoBlobs, godigest.FromString("new"))
+		So(recorded, ShouldBeFalse)
+
+		_, recorded = common.RecordedBlobSize(nil, known)
+		So(recorded, ShouldBeFalse)
 
 		current, projected, err = common.ProjectRepoSizeWithBlob(100, repoBlobs, godigest.FromString("new"), 25)
 		So(err, ShouldBeNil)

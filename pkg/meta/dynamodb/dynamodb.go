@@ -1033,6 +1033,18 @@ func (dwr *DynamoDB) GetRepoSizeWithBlobCandidate(ctx context.Context, repo stri
 	return common.ProjectRepoSizeWithBlob(currentSize, repoBlobs, digest, size)
 }
 
+func (dwr *DynamoDB) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	repoBlobs, err := dwr.getProtoRepoBlobs(ctx, repo)
+	if err != nil {
+		return 0, false, err
+	}
+
+	size, recorded := common.RecordedBlobSize(repoBlobs, digest)
+
+	return size, recorded, nil
+}
+
 func (dwr *DynamoDB) GetFullImageMeta(ctx context.Context, repo string, tag string) (mTypes.FullImageMeta, error) {
 	protoRepoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
 	if err != nil {

@@ -886,6 +886,29 @@ func (bdw *BoltDB) GetRepoSizeWithBlobCandidate(ctx context.Context, repo string
 	return current, projected, err
 }
 
+func (bdw *BoltDB) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	var (
+		size     int64
+		recorded bool
+	)
+
+	err := bdw.DB.View(func(transaction *bbolt.Tx) error {
+		repoBlobsBytes := transaction.Bucket([]byte(RepoBlobsBuck)).Get([]byte(repo))
+
+		repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBytes)
+		if err != nil {
+			return err
+		}
+
+		size, recorded = common.RecordedBlobSize(repoBlobs, digest)
+
+		return nil
+	})
+
+	return size, recorded, err
+}
+
 func (bdw *BoltDB) GetFullImageMeta(ctx context.Context, repo string, tag string) (mTypes.FullImageMeta, error) {
 	protoRepoMeta := &proto_go.RepoMeta{}
 	protoImageMeta := &proto_go.ImageMeta{}

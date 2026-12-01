@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage"
 	storageCommon "zotregistry.dev/zot/v2/pkg/storage/common"
 	"zotregistry.dev/zot/v2/pkg/storage/errclass"
+	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
 type repoMutationLock struct {
@@ -211,6 +214,43 @@ func writeInvalidRepoSize(response http.ResponseWriter) {
 		apiErr.NewErrorList(apiErr.NewError(apiErr.MANIFEST_INVALID).AddDetail(detail)))
 }
 
+// repoByteQuotaEnabled reports whether maxRepoBytes applies to repo, as checkRepoBlobQuota checks.
+func (rh *RouteHandler) repoByteQuotaEnabled(repo string) bool {
+	return rh.c.MetaDB != nil && rh.c.Config.MaxRepoBytesForStore(rh.c.StoreController.GetStorePath(repo)) > 0
+}
+
+func writeRecordedBlobSizeMismatch(response http.ResponseWriter, err error) {
+	zcommon.WriteJSON(response, http.StatusBadRequest,
+		apiErr.NewErrorList(apiErr.NewError(apiErr.SIZE_INVALID).AddDetail(zerr.GetDetails(err))))
+}
+
+// blobLinkExpectedSize is the size a blob linked into repo from the dedupe cache (mount, or
+// HEAD/GET with hydrateBlobOnRead) must have, for CheckBlobWithSize: the size repo's manifests
+// declare for digest, or -1 when none is recorded or maxRepoBytes is off. Linking skips the
+// upload quota check, so without it a blob that a manifest pushed before it understated would
+// be kept at the understated charge. ok is false when the recorded size cannot be read: the
+// caller must then not link and take its no-link path (a fresh upload, or a repo-local stat).
+func (rh *RouteHandler) blobLinkExpectedSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool) {
+	if !rh.repoByteQuotaEnabled(repo) {
+		return -1, true
+	}
+
+	size, recorded, err := rh.c.MetaDB.GetRecordedBlobSize(ctx, repo, digest)
+	if err != nil {
+		rh.c.Log.Error().Err(err).Str("repo", repo).Str("digest", digest.String()).
+			Msg("failed to read recorded blob size for quota, not linking blob")
+
+		return -1, false
+	}
+
+	if !recorded {
+		return -1, true
+	}
+
+	return size, true
+}
+
 func writeQuotaUnavailable(response http.ResponseWriter) {
 	detail := map[string]string{"reason": "quota accounting unavailable; retry later"}
 	zcommon.WriteJSON(response, http.StatusServiceUnavailable,
@@ -295,10 +335,26 @@ func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request
 }
 
 // checkRepoBlobQuota rejects a new blob that would push Size over the repo limit.
-// Known digests in RepoBlobs are reuse (no charge). Returns (rejected, deleteUpload):
+// Known digests in RepoBlobs are reuse (no charge) at their recorded size; a blob of another
+// size is rejected with SIZE_INVALID. Returns (rejected, deleteUpload):
 // deleteUpload is true only on a hard quota exceed so MetaDB failures keep the upload session.
 // Holds the repo mutation lock for the projection, same as manifest put/delete.
 func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request *http.Request,
+	repo string, digest godigest.Digest, size int64,
+) (bool, bool) {
+	if !rh.repoByteQuotaEnabled(repo) {
+		return false, false
+	}
+
+	releaseRepoMutationLock := rh.acquireRepoMutationLock(repo)
+	defer releaseRepoMutationLock()
+
+	return rh.checkRepoBlobQuotaLocked(response, request, repo, digest, size)
+}
+
+// checkRepoBlobQuotaLocked is checkRepoBlobQuota for a caller that already holds the repo
+// mutation lock (see lockRepoForBlobCommit).
+func (rh *RouteHandler) checkRepoBlobQuotaLocked(response http.ResponseWriter, request *http.Request,
 	repo string, digest godigest.Digest, size int64,
 ) (bool, bool) {
 	storePath := rh.c.StoreController.GetStorePath(repo)
@@ -307,10 +363,15 @@ func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request
 		return false, false
 	}
 
-	releaseRepoMutationLock := rh.acquireRepoMutationLock(repo)
-	defer releaseRepoMutationLock()
-
 	current, projected, err := rh.c.MetaDB.GetRepoSizeWithBlobCandidate(request.Context(), repo, digest, size)
+	if errors.Is(err, zerr.ErrRecordedBlobSizeMismatch) {
+		rh.c.Log.Warn().Err(err).Str("repo", repo).Str("digest", digest.String()).
+			Msg("blob size differs from the size its manifest declared, rejecting upload")
+		writeRecordedBlobSizeMismatch(response, err)
+
+		return true, true
+	}
+
 	if err != nil {
 		_ = rh.writeRepoByteQuotaMetaError(response, repo, limit, err, "failed to project blob size for quota")
 
@@ -324,6 +385,52 @@ func (rh *RouteHandler) checkRepoBlobQuota(response http.ResponseWriter, request
 	}
 
 	return false, false
+}
+
+// rejectBlobUploadByQuota runs checkRepoBlobQuota for an upload session and, on a hard reject,
+// removes the session so its bytes are not kept. Returns true when the request was answered.
+func (rh *RouteHandler) rejectBlobUploadByQuota(response http.ResponseWriter, request *http.Request,
+	imgStore storageTypes.ImageStore, repo, sessionID string, digest godigest.Digest, size int64,
+) bool {
+	rejected, deleteUpload := rh.checkRepoBlobQuota(response, request, repo, digest, size)
+	if rejected && deleteUpload {
+		rh.deleteRejectedBlobUpload(imgStore, repo, sessionID)
+	}
+
+	return rejected
+}
+
+func (rh *RouteHandler) deleteRejectedBlobUpload(imgStore storageTypes.ImageStore, repo, sessionID string) {
+	if err := imgStore.DeleteBlobUpload(repo, sessionID); err != nil {
+		rh.c.Log.Error().Err(err).Str("blobUpload", sessionID).Str("repository", repo).
+			Msg("failed to remove blobUpload after quota reject")
+	}
+}
+
+// rejectSessionBlobByQuota checks size, the size of the sealed upload the caller is about to commit
+// (FinishBlobUploadWithSize passes it to accept, and commits that same writer). The caller holds the
+// repo mutation lock (see lockRepoForBlobCommit). rejected is true when the request was answered.
+//
+// dropSession reports that the caller must delete the session (deleteRejectedBlobUpload) once it has
+// released the repo mutation lock: DeleteBlobUpload waits for a PATCH still writing to the session,
+// and a stalled one must not hold up every other quota-gated mutation of the repo.
+//
+// appendedBody reports that this request already appended bytes to the session (a chunk or a
+// streamed final chunk). A session cannot be rolled back to its previous offset, so retrying such a
+// request after a transient failure (503) would append the chunk twice and fail with DIGEST_INVALID.
+// The session is dropped instead, and the retry gets BLOB_UPLOAD_UNKNOWN, which tells the client to
+// restart the upload. A finish without a body appended nothing and keeps its session, so it can be
+// retried.
+func (rh *RouteHandler) rejectSessionBlobByQuota(response http.ResponseWriter, request *http.Request,
+	repo string, digest godigest.Digest, size int64, appendedBody bool,
+) (bool, bool) {
+	if !rh.repoByteQuotaEnabled(repo) {
+		return false, false
+	}
+
+	rejected, deleteUpload := rh.checkRepoBlobQuotaLocked(response, request, repo, digest, size)
+
+	return rejected, rejected && (deleteUpload || appendedBody)
 }
 
 // writeRepoByteQuotaMetaError maps MetaDB/enforce quota errors to HTTP. Returns true (rejected).
@@ -408,8 +515,9 @@ func (rh *RouteHandler) normalizeQuotaImageMeta(repo string, imageMeta *mTypes.I
 		}
 		checked[descriptor.Digest] = struct{}{}
 
-		// StatBlob verifies reachability; logical accounting remains based on the
-		// descriptor sizes supplied in the manifest.
+		// StatBlob verifies reachability here. Accounting uses the descriptor sizes supplied in the
+		// manifest, which storage manifest validation checks against the stored blobs before the
+		// manifest is written, so they cannot understate what is kept.
 		var present bool
 		err := imgStore.WithRepoReadLock(repo, func() error {
 			var statErr error
@@ -598,4 +706,82 @@ func (rh *RouteHandler) acquireRepoMutationLock(repo string) func() {
 	}
 
 	return rh.c.repoMutationLocks.acquire(repo)
+}
+
+// lockRepoForBlobCommit takes the repo mutation lock when maxRepoBytes applies to repo, and returns
+// its release. A blob must be checked against the size the repo's manifests record for its digest
+// and committed (finish, monolithic upload, mount or hydrating link) under the same lock that a
+// manifest PUT holds from its own checks through its MetaDB update. Otherwise a manifest that
+// understates a still-missing blob can be recorded between the check and the commit, and the blob
+// stays charged at the understated size. The lock is not held while a body is read.
+func (rh *RouteHandler) lockRepoForBlobCommit(repo string) func() {
+	if !rh.repoByteQuotaEnabled(repo) {
+		return func() {}
+	}
+
+	return rh.acquireRepoMutationLock(repo)
+}
+
+// linkBlobWithRecordedSize links digest into repo from the dedupe cache (CheckBlobWithSize) if it
+// has the size repo's manifests record for it, with the lookup and the link under one lock. linked
+// is false when the recorded size could not be read, and nothing was linked.
+func (rh *RouteHandler) linkBlobWithRecordedSize(ctx context.Context, imgStore storageTypes.ImageStore,
+	repo string, digest godigest.Digest,
+) (bool, bool, int64, error) {
+	release := rh.lockRepoForBlobCommit(repo)
+	defer release()
+
+	expectedSize, linkAllowed := rh.blobLinkExpectedSize(ctx, repo, digest)
+	if !linkAllowed {
+		return false, false, -1, nil
+	}
+
+	found, size, err := imgStore.CheckBlobWithSize(ctx, repo, digest, expectedSize)
+
+	return true, found, size, err
+}
+
+// errBlobCommitRejected aborts a monolithic upload, or an upload finish (its accept callback), whose
+// final quota check rejected the blob; the response has already been written.
+var errBlobCommitRejected = errors.New("blob rejected before commit")
+
+// blobCommitGate runs onEOF once the whole body has been read, before the upload that reads it is
+// committed. An error from onEOF is returned in place of io.EOF, so the upload is abandoned.
+type blobCommitGate struct {
+	reader io.Reader
+	onEOF  func() error
+	err    error
+	done   bool
+}
+
+func (g *blobCommitGate) Read(buf []byte) (int, error) {
+	if g.err != nil {
+		return 0, g.err
+	}
+
+	n, err := g.reader.Read(buf)
+	if errors.Is(err, io.EOF) && !g.done {
+		g.done = true
+
+		if hookErr := g.onEOF(); hookErr != nil {
+			g.err = hookErr
+
+			return n, hookErr
+		}
+	}
+
+	return n, err
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	reader io.Reader
+	count  int64
+}
+
+func (r *countingReader) Read(buf []byte) (int, error) {
+	n, err := r.reader.Read(buf)
+	r.count += int64(n)
+
+	return n, err
 }

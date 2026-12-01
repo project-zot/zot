@@ -98,62 +98,19 @@ func ValidateManifest(imgStore storageTypes.ImageStore, repo, reference, mediaTy
 			return zerr.ErrBadManifest
 		}
 
-		// validate blobs only for known media types
-		if manifest.Config.MediaType == ispec.MediaTypeImageConfig ||
-			manifest.Config.MediaType == ispec.MediaTypeEmptyJSON {
-			// validate config blob - a lightweight check if the blob is present
-			ok, _, _, err := imgStore.StatBlob(repo, manifest.Config.Digest)
-			if err != nil {
-				if !errclass.IsBlobUnavailable(err) {
-					log.Error().Err(err).Str("digest", manifest.Config.Digest.String()).
-						Msg("failed to stat config blob")
+		// Blob presence is required only for known config media types; artifacts may reference
+		// blobs stored elsewhere, and non-distributable layers are never required locally.
+		requirePresent := manifest.Config.MediaType == ispec.MediaTypeImageConfig ||
+			manifest.Config.MediaType == ispec.MediaTypeEmptyJSON
 
-					return err
-				}
+		if err := validateDescriptorBlob(imgStore, repo, manifest.Config, requirePresent, log); err != nil {
+			return err
+		}
 
-				log.Error().Err(err).Str("digest", manifest.Config.Digest.String()).
-					Msg("failed to stat blob due to missing config blob")
-
-				return missingBlobError(manifest.Config.Digest)
-			}
-
-			if !ok {
-				log.Error().Str("digest", manifest.Config.Digest.String()).
-					Msg("failed to stat blob due to missing config blob")
-
-				return missingBlobError(manifest.Config.Digest)
-			}
-
-			// validate layers - a lightweight check if the blob is present
-			for _, layer := range manifest.Layers {
-				if IsNonDistributable(layer.MediaType) {
-					log.Debug().Str("digest", layer.Digest.String()).Str("mediaType", layer.MediaType).
-						Msg("skip checking non-distributable layer exists")
-
-					continue
-				}
-
-				ok, _, _, err := imgStore.StatBlob(repo, layer.Digest)
-				if err != nil {
-					if !errclass.IsBlobUnavailable(err) {
-						log.Error().Err(err).Str("digest", layer.Digest.String()).
-							Msg("failed to stat layer blob")
-
-						return err
-					}
-
-					log.Error().Err(err).Str("digest", layer.Digest.String()).
-						Msg("failed to validate manifest due to missing layer blob")
-
-					return missingBlobError(layer.Digest)
-				}
-
-				if !ok {
-					log.Error().Str("digest", layer.Digest.String()).
-						Msg("failed to validate manifest due to missing layer blob")
-
-					return missingBlobError(layer.Digest)
-				}
+		for _, layer := range manifest.Layers {
+			required := requirePresent && !IsNonDistributable(layer.MediaType)
+			if err := validateDescriptorBlob(imgStore, repo, layer, required, log); err != nil {
+				return err
 			}
 		}
 	case ispec.MediaTypeImageIndex:
@@ -180,33 +137,9 @@ func ValidateManifest(imgStore storageTypes.ImageStore, repo, reference, mediaTy
 		}
 
 		for _, desc := range descriptors {
-			if IsNonDistributable(desc.MediaType) {
-				log.Debug().Str("digest", desc.Digest.String()).Str("mediaType", desc.MediaType).
-					Msg("skip checking non-distributable blob exists")
-
-				continue
-			}
-
-			ok, _, _, err := imgStore.StatBlob(repo, desc.Digest)
-			if err != nil {
-				if !errclass.IsBlobUnavailable(err) {
-					log.Error().Err(err).Str("digest", desc.Digest.String()).
-						Msg("failed to stat non-OCI descriptor blob")
-
-					return err
-				}
-
-				log.Error().Err(err).Str("digest", desc.Digest.String()).
-					Msg("failed to stat non-OCI descriptor due to missing blob")
-
-				return missingBlobError(desc.Digest)
-			}
-
-			if !ok {
-				log.Error().Str("digest", desc.Digest.String()).
-					Msg("failed to stat non-OCI descriptor due to missing blob")
-
-				return missingBlobError(desc.Digest)
+			if err := validateDescriptorBlob(imgStore, repo, desc, !IsNonDistributable(desc.MediaType),
+				log); err != nil {
+				return err
 			}
 		}
 	case dockerList.MediaTypeManifestList:
@@ -218,6 +151,46 @@ func ValidateManifest(imgStore storageTypes.ImageStore, repo, reference, mediaTy
 		}
 	default:
 		// Media type already accepted by IsSupportedMediaType; no further checks.
+	}
+
+	return nil
+}
+
+// validateDescriptorBlob checks a manifest descriptor against the blob stored under its digest.
+// A missing blob is an error only when required. A stored blob must have the size the descriptor
+// declares, whatever its media type: the size is what metadata records and maxRepoBytes charges,
+// so a descriptor understating it would keep a large blob referenced (and safe from GC) while it
+// is charged almost nothing.
+func validateDescriptorBlob(imgStore storageTypes.ImageStore, repo string, desc ispec.Descriptor, required bool,
+	log zlog.Logger,
+) error {
+	present, size, _, err := imgStore.StatBlob(repo, desc.Digest)
+	if err != nil {
+		if !errclass.IsBlobUnavailable(err) {
+			log.Error().Err(err).Str("digest", desc.Digest.String()).Msg("failed to stat manifest blob")
+
+			return err
+		}
+
+		present = false
+	}
+
+	if !present {
+		if !required {
+			return nil
+		}
+
+		log.Error().Str("digest", desc.Digest.String()).Msg("failed to validate manifest due to missing blob")
+
+		return missingBlobError(desc.Digest)
+	}
+
+	if size != desc.Size {
+		log.Error().Str("digest", desc.Digest.String()).Int64("declared", desc.Size).Int64("actual", size).
+			Msg("failed to validate manifest due to blob size mismatch")
+
+		return zerr.NewError(zerr.ErrBadManifest).AddDetail("digest", desc.Digest.String()).
+			AddDetail("reason", fmt.Sprintf("descriptor size %d does not match blob size %d", desc.Size, size))
 	}
 
 	return nil
