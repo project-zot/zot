@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	godigest "github.com/opencontainers/go-digest"
 	. "github.com/smartystreets/goconvey/convey"
 
@@ -816,5 +817,30 @@ func TestDynamoDBItemSizeLimit(t *testing.T) {
 		err := driver.PutDuplicate(digest, "/repo/copy")
 		So(err, ShouldNotBeNil)
 		So(errors.Is(err, zerr.ErrCacheFull), ShouldBeFalse)
+	})
+}
+
+// A write moved into a transaction reports the size limit as a cancelled transaction whose
+// cancellation reason names it, not as a ValidationException.
+func TestCapacityErrorTransactionCancelled(t *testing.T) {
+	cancelled := func(code, message string) error {
+		return &types.TransactionCanceledException{
+			CancellationReasons: []types.CancellationReason{
+				{Code: aws.String("None")},
+				{Code: aws.String(code), Message: aws.String(message)},
+			},
+		}
+	}
+
+	Convey("A cancellation for item size is reported as a full record", t, func() {
+		err := capacityError(cancelled("ValidationError", "Item size to update has exceeded the maximum allowed size"))
+		So(errors.Is(err, zerr.ErrCacheFull), ShouldBeTrue)
+	})
+
+	Convey("Other cancellations are not", t, func() {
+		So(errors.Is(capacityError(cancelled("ValidationError", "The provided key element is invalid")),
+			zerr.ErrCacheFull), ShouldBeFalse)
+		So(errors.Is(capacityError(cancelled("ConditionalCheckFailed", "Item size has exceeded the maximum allowed size")),
+			zerr.ErrCacheFull), ShouldBeFalse)
 	})
 }

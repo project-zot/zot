@@ -2028,6 +2028,7 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 				case errors.Is(err, zerr.ErrCacheFull):
 					is.log.Warn().Err(err).Str("blobPath", dst).Str("component", "dedupe").
 						Msg("dedupe record is full, keeping a full copy of the blob")
+					monitoring.IncDedupeCacheFull(is.metrics, "dedupe")
 
 					keepFullCopy = true
 				default:
@@ -2542,6 +2543,7 @@ func (is *ImageStore) keepFullCopyOfBlob(ctx context.Context, repo, blobPath, or
 ) (bool, int64, error) {
 	is.log.Warn().Str("blobPath", blobPath).Str("digest", digest.String()).Str("component", "dedupe").
 		Msg("dedupe record is full, keeping a full copy of the blob")
+	monitoring.IncDedupeCacheFull(is.metrics, "check")
 
 	writeLocked := is.dedupe && !is.isCacheNil()
 
@@ -4188,8 +4190,11 @@ func (is *ImageStore) recordRebuiltCopy(digest godigest.Digest, blobPath string)
 	}
 
 	if errors.Is(err, zerr.ErrCacheFull) {
-		is.log.Warn().Err(err).Str("path", blobPath).Str("digest", digest.String()).Str("component", "dedupe").
+		// every rebuild of the digest meets the same full record, so only the counter is
+		// kept at a level that is visible by default
+		is.log.Debug().Err(err).Str("path", blobPath).Str("digest", digest.String()).Str("component", "dedupe").
 			Msg("dedupe record is full, leaving the copy unrecorded")
+		monitoring.IncDedupeCacheFull(is.metrics, "rebuild")
 
 		return false, nil
 	}

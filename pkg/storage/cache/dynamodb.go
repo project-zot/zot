@@ -654,20 +654,39 @@ func (d *DynamoDBDriver) putDuplicateBlob(digest godigest.Digest, origin, path s
 // capacityError wraps err in ErrCacheFull when DynamoDB rejected a write because the record
 // would grow past its item size limit. A digest shared by many repositories tracks one path
 // per copy in a single item, so this is reached by the most widely shared digests. DynamoDB has
-// no error code of its own for it: the error is a ValidationException that names the item size.
+// no error code of its own for it: the error is a ValidationException that names the item size,
+// or, for a write inside a transaction, a TransactionCanceledException whose cancellation reason
+// is a ValidationError naming it.
 func capacityError(err error) error {
-	var apiErr smithy.APIError
+	if err == nil {
+		return nil
+	}
 
-	if err == nil || !errors.As(err, &apiErr) || apiErr.ErrorCode() != "ValidationException" {
+	if canceled, ok := errors.AsType[*types.TransactionCanceledException](err); ok {
+		for _, reason := range canceled.CancellationReasons {
+			if aws.ToString(reason.Code) == "ValidationError" && isItemSizeMessage(aws.ToString(reason.Message)) {
+				return fmt.Errorf("%w: %w", zerr.ErrCacheFull, err)
+			}
+		}
+
 		return err
 	}
 
-	message := apiErr.ErrorMessage()
-	if strings.Contains(message, "Item size") && strings.Contains(message, "exceeded the maximum allowed size") {
+	var apiErr smithy.APIError
+
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode() != "ValidationException" {
+		return err
+	}
+
+	if isItemSizeMessage(apiErr.ErrorMessage()) {
 		return fmt.Errorf("%w: %w", zerr.ErrCacheFull, err)
 	}
 
 	return err
+}
+
+func isItemSizeMessage(message string) bool {
+	return strings.Contains(message, "Item size") && strings.Contains(message, "exceeded the maximum allowed size")
 }
 
 func (d *DynamoDBDriver) updateItem(digest godigest.Digest, expression string,

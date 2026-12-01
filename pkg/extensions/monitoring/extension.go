@@ -162,6 +162,14 @@ var (
 		},
 		[]string{"type"},
 	)
+	dedupeCacheFull = promauto.NewCounterVec( //nolint: gochecknoglobals
+		prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Name:      "dedupe_cache_full_total",
+			Help:      "Total number of blob copies kept in full because the dedupe record could not track them",
+		},
+		[]string{"operation"},
+	)
 )
 
 type metricServer struct {
@@ -342,6 +350,12 @@ func IncGCRuns(ms MetricServer, hasError bool) {
 func ObserveGCDuration(ms MetricServer, latency time.Duration) {
 	ms.SendMetric(func() {
 		gcDuration.Observe(latency.Seconds())
+	})
+}
+
+func IncDedupeCacheFull(ms MetricServer, operation string) {
+	ms.SendMetric(func() {
+		dedupeCacheFull.WithLabelValues(operation).Inc()
 	})
 }
 
