@@ -1,9 +1,15 @@
 package imagestore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	godigest "github.com/opencontainers/go-digest"
 
 	zerr "zotregistry.dev/zot/v2/errors"
 )
@@ -25,6 +31,66 @@ const (
 type uploadSession struct {
 	state       atomic.Uint32
 	operationMu sync.Mutex
+
+	// digester hashes the bytes this instance wrote to the upload, so that
+	// finalization does not have to read them back from storage. hashed is
+	// the number of bytes it covers. Both are only used while operationMu is
+	// held; a nil digester means the hash is unknown.
+	digester hash.Hash
+	hashed   int64
+}
+
+// hashingWriter returns a writer that hashes what it writes to dst, when the
+// session hash covers exactly the offset bytes already in the upload. A fresh
+// upload (offset 0) starts a new hash. Otherwise, e.g. another instance wrote
+// part of the upload, the hash is dropped and dst is returned unchanged.
+// The caller must hold operationMu (withOpen does).
+func (session *uploadSession) hashingWriter(dst io.Writer, offset int64) io.Writer {
+	if offset == 0 {
+		session.digester = sha256.New()
+		session.hashed = 0
+	}
+
+	if session.digester == nil || session.hashed != offset {
+		session.dropHash()
+
+		return dst
+	}
+
+	return &sessionHashWriter{w: dst, session: session}
+}
+
+// dropHash forgets the session hash, after a failed write or when it no longer
+// matches what is stored. The caller must hold operationMu.
+func (session *uploadSession) dropHash() {
+	session.digester = nil
+	session.hashed = 0
+}
+
+// writtenDigest returns the digest of the upload when the session hash covers
+// exactly size bytes and the algorithm is sha256. The caller must hold
+// operationMu (finalize does).
+func (session *uploadSession) writtenDigest(size int64, algorithm godigest.Algorithm) (godigest.Digest, bool) {
+	if session.digester == nil || session.hashed != size || algorithm != godigest.SHA256 {
+		return "", false
+	}
+
+	return godigest.NewDigestFromEncoded(godigest.SHA256, hex.EncodeToString(session.digester.Sum(nil))), true
+}
+
+type sessionHashWriter struct {
+	w       io.Writer
+	session *uploadSession
+}
+
+func (hw *sessionHashWriter) Write(p []byte) (int, error) {
+	n, err := hw.w.Write(p)
+	if n > 0 {
+		hw.session.digester.Write(p[:n])
+		hw.session.hashed += int64(n)
+	}
+
+	return n, err
 }
 
 func newUploadSession() *uploadSession {
