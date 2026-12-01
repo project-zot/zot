@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -57,8 +58,14 @@ type parseOptions struct {
 	// stats then write RepoMeta concurrently with the walk, so the walk:
 	//   - treats a repo deleted mid-walk as gone rather than failed;
 	//   - re-reads RepoMeta after each repo parse and re-applies any tag a
-	//     concurrent read-modify-write overwrote (see repairTags).
+	//     concurrent read-modify-write overwrote (see repairTags);
+	//   - re-checks, under the repo read lock, that a repo missing from the
+	//     storage listing is still absent before deleting its RepoMeta.
 	background bool
+
+	// repairSettle is how long repairTags waits after a repo's last RepoMeta
+	// write before verifying its tags (see repairTagsSettle).
+	repairSettle time.Duration
 }
 
 func parseStorage(metaDB mTypes.MetaDB, storeController stypes.StoreController, log log.Logger) (parseStats, error) {
@@ -98,18 +105,23 @@ func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController
 	}
 
 	for _, repo := range getReposToBeDeleted(allStorageRepos, allMetaDBRepos) {
-		err := metaDB.DeleteRepoMeta(repo)
+		recreated, err := deleteStaleRepoMeta(repo, metaDB, storeController, log, opts)
 		if err != nil {
 			log.Error().Err(err).Str("rootDir", storeController.GetImageStore(repo).RootDir()).Str("component", "metadb").
 				Str("repo", repo).Msg("failed to delete repo meta")
 
 			return parseStats{}, err
 		}
+
+		if recreated {
+			allStorageRepos = append(allStorageRepos, repo)
+		}
 	}
 
 	var (
-		statsMu sync.Mutex
-		wg      sync.WaitGroup
+		statsMu  sync.Mutex
+		wg       sync.WaitGroup
+		panicErr error // first per-repo panic, guarded by statsMu
 	)
 
 	progress := newParseProgress(metrics, len(allStorageRepos))
@@ -133,12 +145,16 @@ func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController
 			log.Info().Int("total", len(allStorageRepos)).Int("progress", i).Str("current-repo", repo).
 				Msgf("parsing next repo '%s'", repo)
 
-			partial, err := parseStorageRepo(ctx, repo, metaDB, storeController, log, opts)
+			partial, err := parseStorageRepoRecovered(ctx, repo, metaDB, storeController, log, opts)
 
 			progress.repoDone(err != nil)
 
 			statsMu.Lock()
 			defer statsMu.Unlock()
+
+			if errors.Is(err, errStorageParsePanic) && panicErr == nil {
+				panicErr = err
+			}
 
 			if err != nil {
 				stats.failedRepos++
@@ -149,6 +165,10 @@ func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController
 	}
 
 	wg.Wait()
+
+	if panicErr != nil {
+		return stats, panicErr
+	}
 
 	if err := ctx.Err(); err != nil {
 		log.Warn().Err(err).Str("component", "metadb").Msg("storage parse cancelled")
@@ -161,6 +181,69 @@ func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController
 	log.Info().Str("component", "metadb").Msg("successfully initialized")
 
 	return stats, nil
+}
+
+// deleteStaleRepoMeta deletes the RepoMeta of repo, a name the metaDB has but the
+// storage listing lacks. In background mode a push can recreate repo after the
+// listing, so storage is re-checked under the repo read lock first (a push writes
+// index.json under the repo write lock): the RepoMeta is deleted only while the
+// repo is still absent, and recreated reports a repo that came back and must be
+// parsed. Storage errors other than not-found are returned.
+func deleteStaleRepoMeta(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreController,
+	log log.Logger, opts parseOptions,
+) (bool, error) {
+	if !opts.background {
+		return false, metaDB.DeleteRepoMeta(repo)
+	}
+
+	imgStore := storeController.GetImageStore(repo)
+
+	var recreated bool
+
+	err := imgStore.WithRepoReadLock(repo, func() error {
+		_, _, _, err := imgStore.StatIndex(repo)
+
+		switch {
+		case err == nil:
+			log.Info().Str("component", "metadb").Str("repo", repo).
+				Msg("repo was recreated during the background storage parse, parsing it instead of deleting its meta")
+
+			recreated = true
+
+			return nil
+		case errors.Is(err, zerr.ErrRepoNotFound):
+			return metaDB.DeleteRepoMeta(repo)
+		default:
+			return err
+		}
+	})
+
+	return recreated, err
+}
+
+// parseStorageRepoRecovered is parseStorageRepo, reporting a panic as an
+// errStorageParsePanic error instead of crashing the process.
+func parseStorageRepoRecovered(ctx context.Context, repo string, metaDB mTypes.MetaDB,
+	storeController stypes.StoreController, log log.Logger, opts parseOptions,
+) (bool, error) {
+	var (
+		partial bool
+		err     error
+	)
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("%w: repo %s: %v", errStorageParsePanic, repo, r)
+
+				log.Error().Err(err).Str("component", "metadb").Str("repo", repo).Msg("failed to sync repo")
+			}
+		}()
+
+		partial, err = parseStorageRepo(ctx, repo, metaDB, storeController, log, opts)
+	}()
+
+	return partial, err
 }
 
 // parseStorageRepo parses repo into the metaDB unless its metadata is newer than its
@@ -195,6 +278,15 @@ func parseStorageRepo(ctx context.Context, repo string, metaDB mTypes.MetaDB, st
 
 	partial, err := parseRepoWith(ctx, repo, metaDB, storeController, log, checkMetadata, opts)
 	if err != nil {
+		if opts.background && errors.Is(err, zerr.ErrRepoNotFound) {
+			// Deleted after the stat above but before the parse took the repo
+			// read lock; the delete path removes its RepoMeta.
+			log.Info().Str("component", "metadb").Str("repo", repo).
+				Msg("repo was deleted during the background storage parse, skipping it")
+
+			return false, nil
+		}
+
 		log.Error().Err(err).Str("repo", repo).Str("rootDir", imgStore.RootDir()).Msg("failed to sync repo")
 
 		return false, err
@@ -356,6 +448,9 @@ func parseRepoWith(ctx context.Context, repo string, metaDB mTypes.MetaDB, store
 
 	var partial bool
 
+	// Signed manifests whose validity is checked once the read lock is released.
+	pendingSignatures := map[godigest.Digest]string{}
+
 	// Take the repo read lock exactly once, then parse through a view that never
 	// re-acquires it (see heldRepoReadLockStore). Holding it for the whole parse
 	// also keeps index.json fixed: a push or delete of this repo waits until the
@@ -463,7 +558,7 @@ func parseRepoWith(ctx context.Context, repo string, metaDB mTypes.MetaDB, store
 			}
 
 			recorded, err := setImageMetaFromInput(ctx, repo, reference, manifest.MediaType, manifest.Digest,
-				manifestBlob, imageStore, metaDB, log, setOpts...)
+				manifestBlob, imageStore, metaDB, log, pendingSignatures, setOpts...)
 			if err != nil {
 				log.Error().Err(err).Str("repository", repo).Str("tag", tag).
 					Msg("failed to set metadata for image")
@@ -476,19 +571,36 @@ func parseRepoWith(ctx context.Context, repo string, metaDB mTypes.MetaDB, store
 			}
 		}
 
-		if opts.background && len(tagged) > 0 && !repairTags(ctx, repo, metaDB, imageStore, tagged, log) {
+		if opts.background && len(tagged) > 0 &&
+			!repairTags(ctx, repo, metaDB, imageStore, tagged, opts.repairSettle, log) {
 			partial = true
 		}
 
 		return nil
 	})
+	if err != nil {
+		return partial, err
+	}
 
-	return partial, err
+	// The trust store opens signature blobs through GetBlob, which takes the repo
+	// read lock itself, so validity is checked only after releasing ours.
+	for digest, reference := range pendingSignatures {
+		if err := updateSignaturesValidity(ctx, repo, reference, digest, metaDB, log); err != nil {
+			return partial, err
+		}
+	}
+
+	return partial, nil
 }
 
 // repairTagsRounds bounds how often repairTags re-reads RepoMeta and re-applies
 // overwritten tags before giving up and marking the repo partial.
 const repairTagsRounds = 2
+
+// repairTagsSettle is how long repairTags waits after the last RepoMeta write of
+// a repo parse before each verification read, on metaDB drivers whose RepoMeta
+// writes are not serialized (DynamoDB). See repairTags.
+const repairTagsSettle = 500 * time.Millisecond
 
 // repairTags re-reads RepoMeta after a background repo parse and re-applies any
 // tag that is missing or points at another digest than the one parsed.
@@ -504,12 +616,24 @@ const repairTagsRounds = 2
 // the same race is not recovered; that race exists between any two concurrent
 // RepoMeta writers on DynamoDB, with or without the walk.
 //
+// A writer that read RepoMeta before our last write can land its stale copy
+// after a verification read, so each read first waits settle after our last
+// write (parseOptions.repairSettle; zero on BoltDB and Redis, which serialize
+// RepoMeta writes). That bounds, but does not close, the race: a stale
+// read-modify-write whose write lands more than settle after our last write
+// still drops the tag, unnoticed until the next full parse. Closing it needs
+// conditional (versioned) RepoMeta writes in the DynamoDB driver.
+//
 // Returns false when tags are still wrong after repairTagsRounds, so the walk
 // counts the repo as partial and skips the fast-restart stamp.
 func repairTags(ctx context.Context, repo string, metaDB mTypes.MetaDB, imageStore stypes.ImageStore,
-	tagged []taggedRef, log log.Logger,
+	tagged []taggedRef, settle time.Duration, log log.Logger,
 ) bool {
 	for round := 0; ; round++ {
+		if !sleepCtx(ctx, settle) {
+			return false
+		}
+
 		repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
 		if err != nil {
 			log.Warn().Err(err).Str("component", "metadb").Str("repository", repo).
@@ -547,10 +671,27 @@ func repairTags(ctx context.Context, repo string, metaDB mTypes.MetaDB, imageSto
 			}
 
 			if _, err := setImageMetaFromInput(ctx, repo, ref.tag, ref.desc.MediaType, ref.desc.Digest, blob,
-				imageStore, metaDB, log, ref.setOpts...); err != nil {
+				imageStore, metaDB, log, nil, ref.setOpts...); err != nil {
 				return false
 			}
 		}
+	}
+}
+
+// sleepCtx waits for d, returning false if ctx is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -875,7 +1016,7 @@ func getNotationSignatureLayersInfo(
 func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest, blob []byte,
 	imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger, setOpts ...mTypes.SetRepoReferenceOption,
 ) error {
-	_, err := setImageMetaFromInput(ctx, repo, reference, mediaType, digest, blob, imageStore, metaDB, log,
+	_, err := setImageMetaFromInput(ctx, repo, reference, mediaType, digest, blob, imageStore, metaDB, log, nil,
 		setOpts...)
 
 	return err
@@ -884,9 +1025,15 @@ func SetImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 // setImageMetaFromInput is SetImageMetaFromInput, also reporting whether the
 // reference was recorded through SetRepoReference (false for signatures, which
 // are stored as signature meta, and for unsupported media types).
+//
+// A non-nil pendingSignatures means the caller holds the repo read lock: signature
+// validity is not checked here but the signed manifest is recorded in it, and the
+// caller verifies it after releasing the lock (the trust store reads signature
+// blobs through GetBlob, which takes the read lock again). Other callers (push,
+// sync) verify signatures immediately.
 func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest,
 	blob []byte, imageStore stypes.ImageStore, metaDB mTypes.MetaDB, log log.Logger,
-	setOpts ...mTypes.SetRepoReferenceOption,
+	pendingSignatures map[godigest.Digest]string, setOpts ...mTypes.SetRepoReferenceOption,
 ) (bool, error) {
 	var imageMeta mTypes.ImageMeta
 
@@ -936,15 +1083,13 @@ func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 				return false, err
 			}
 
-			err = metaDB.UpdateSignaturesValidity(ctx, repo, signedManifestDigest)
-			if err != nil {
-				log.Error().Err(err).Str("repository", repo).Str("reference", reference).Str("digest",
-					signedManifestDigest.String()).Msg("failed to verify signature validity for signed image")
+			if pendingSignatures != nil {
+				pendingSignatures[signedManifestDigest] = reference
 
-				return false, err
+				return false, nil
 			}
 
-			return false, nil
+			return false, updateSignaturesValidity(ctx, repo, reference, signedManifestDigest, metaDB, log)
 		}
 
 		imageMeta = convert.GetImageManifestMeta(manifestContent, configContent, int64(len(blob)), digest, mediaType)
@@ -969,6 +1114,18 @@ func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 	}
 
 	return true, nil
+}
+
+func updateSignaturesValidity(ctx context.Context, repo, reference string, digest godigest.Digest,
+	metaDB mTypes.MetaDB, log log.Logger,
+) error {
+	err := metaDB.UpdateSignaturesValidity(ctx, repo, digest)
+	if err != nil {
+		log.Error().Err(err).Str("repository", repo).Str("reference", reference).Str("digest", digest.String()).
+			Msg("failed to verify signature validity for signed image")
+	}
+
+	return err
 }
 
 func isSignature(reference string, manifestContent ispec.Manifest) (bool, string, godigest.Digest) {

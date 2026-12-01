@@ -14,6 +14,7 @@ import (
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
+	mdynamodb "zotregistry.dev/zot/v2/pkg/meta/dynamodb"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/storage"
 	testimage "zotregistry.dev/zot/v2/pkg/test/image-utils"
@@ -103,53 +104,80 @@ func cosignSignedRepoStore(t *testing.T) mocks.MockedImageStore {
 
 // TestBackgroundParseDoesNotDeadlockQueuedWriter: with the server live, a push can queue a writer
 // on the repo lock while a repo parse holds the read lock. Parsing a Cosign-signed repo used to
-// take the read lock a second time in the signature-layer helper; Go's RWMutex blocks new readers
-// behind a waiting writer, so that second acquisition waited on the writer, which itself waited on
-// the first read lock forever.
+// take the read lock a second time in the signature-layer helper, and with image trust enabled
+// the trust store's signature verification takes it again through GetBlob; Go's RWMutex blocks
+// new readers behind a waiting writer, so that second acquisition waited on the writer, which
+// itself waited on the first read lock forever.
 func TestBackgroundParseDoesNotDeadlockQueuedWriter(t *testing.T) {
-	writerDone := make(chan struct{})
+	for _, test := range []struct {
+		name       string
+		imageTrust bool
+	}{
+		{"signature layer helpers", false},
+		{"image trust verification", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writerDone := make(chan struct{})
 
-	store := rwLockStore{
-		MockedImageStore: cosignSignedRepoStore(t),
-		lock:             &sync.RWMutex{},
-		once:             &sync.Once{},
+			store := rwLockStore{
+				MockedImageStore: cosignSignedRepoStore(t),
+				lock:             &sync.RWMutex{},
+				once:             &sync.Once{},
+			}
+			store.onFirstRLock = func() {
+				go func() {
+					_ = store.WithRepoLock("repo", func() error { return nil })
+					close(writerDone)
+				}()
+				// Let the writer reach Acquire so it is queued before the parse continues.
+				time.Sleep(100 * time.Millisecond)
+			}
+
+			var signatures, verified atomic.Int32
+
+			metaDB := mocks.MetaDBMock{
+				AddManifestSignatureFn: func(string, godigest.Digest, mTypes.SignatureMetadata) error {
+					signatures.Add(1)
+
+					return nil
+				},
+			}
+
+			if test.imageTrust {
+				// The trust store reads the signature layer through GetBlob, which takes the
+				// repo read lock on its own.
+				metaDB.UpdateSignaturesValidityFn = func(_ context.Context, repo string, _ godigest.Digest) error {
+					return store.WithRepoReadLock(repo, func() error {
+						verified.Add(1)
+
+						return nil
+					})
+				}
+			}
+
+			status := StartBackgroundParseStorage(context.Background(), metaDB,
+				storage.StoreController{DefaultStore: store}, false, "", log.NewTestLogger(), nil)
+
+			select {
+			case <-status.Done():
+				require.NoError(t, status.Err())
+			case <-time.After(10 * time.Second):
+				t.Fatal("background parse deadlocked with a writer queued on the store lock")
+			}
+
+			select {
+			case <-writerDone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("queued writer never acquired the store lock")
+			}
+
+			require.Equal(t, int32(1), signatures.Load())
+
+			if test.imageTrust {
+				require.Equal(t, int32(1), verified.Load())
+			}
+		})
 	}
-	store.onFirstRLock = func() {
-		go func() {
-			_ = store.WithRepoLock("repo", func() error { return nil })
-			close(writerDone)
-		}()
-		// Let the writer reach Acquire so it is queued before the parse continues.
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	var signatures atomic.Int32
-
-	metaDB := mocks.MetaDBMock{
-		AddManifestSignatureFn: func(string, godigest.Digest, mTypes.SignatureMetadata) error {
-			signatures.Add(1)
-
-			return nil
-		},
-	}
-
-	status := StartBackgroundParseStorage(context.Background(), metaDB,
-		storage.StoreController{DefaultStore: store}, false, "", log.NewTestLogger(), nil)
-
-	select {
-	case <-status.Done():
-		require.NoError(t, status.Err())
-	case <-time.After(10 * time.Second):
-		t.Fatal("background parse deadlocked with a writer queued on the store lock")
-	}
-
-	select {
-	case <-writerDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("queued writer never acquired the store lock")
-	}
-
-	require.Equal(t, int32(1), signatures.Load())
 }
 
 // imageRepoStore serves repos each holding one tagged image; statIndex lets tests block or fail
@@ -588,7 +616,7 @@ func TestSetImageMetaFromInputRecorded(t *testing.T) {
 	t.Run("unsupported media type is not recorded", func(t *testing.T) {
 		recorded, err := setImageMetaFromInput(context.Background(), "repo", "tag", "application/vnd.unknown",
 			godigest.FromString("blob"), []byte("{}"), mocks.MockedImageStore{}, mocks.MetaDBMock{},
-			log.NewTestLogger())
+			log.NewTestLogger(), nil)
 		require.NoError(t, err)
 		require.False(t, recorded)
 	})
@@ -604,5 +632,262 @@ func TestSetImageMetaFromInputRecorded(t *testing.T) {
 			storage.StoreController{DefaultStore: cosignSignedRepoStore(t)}, log.NewTestLogger(), false,
 			parseOptions{background: true})
 		require.ErrorIs(t, err, errParseInternal)
+	})
+}
+
+func TestBackgroundParseVerifiesSignaturesAfterReleasingLock(t *testing.T) {
+	t.Run("verification failure fails the repo", func(t *testing.T) {
+		metaDB := mocks.MetaDBMock{
+			UpdateSignaturesValidityFn: func(context.Context, string, godigest.Digest) error {
+				return errParseInternal
+			},
+		}
+
+		_, err := parseRepoWith(context.Background(), "repo", metaDB,
+			storage.StoreController{DefaultStore: cosignSignedRepoStore(t)}, log.NewTestLogger(), false,
+			parseOptions{background: true})
+		require.ErrorIs(t, err, errParseInternal)
+	})
+
+	t.Run("push and sync callers still verify synchronously", func(t *testing.T) {
+		var verified atomic.Int32
+
+		metaDB := mocks.MetaDBMock{
+			UpdateSignaturesValidityFn: func(context.Context, string, godigest.Digest) error {
+				verified.Add(1)
+
+				return nil
+			},
+		}
+
+		store := cosignSignedRepoStore(t)
+		index, err := store.GetIndexContent("repo")
+		require.NoError(t, err)
+
+		var indexContent ispec.Index
+		require.NoError(t, json.Unmarshal(index, &indexContent))
+
+		desc := indexContent.Manifests[0]
+		blob, err := store.GetBlobContent("repo", desc.Digest)
+		require.NoError(t, err)
+
+		err = SetImageMetaFromInput(context.Background(), "repo", desc.Annotations[ispec.AnnotationRefName],
+			desc.MediaType, desc.Digest, blob, store, metaDB, log.NewTestLogger())
+		require.NoError(t, err)
+		require.Equal(t, int32(1), verified.Load())
+	})
+}
+
+func TestBackgroundParseDeletesStaleRepoMetaOnlyWhileAbsent(t *testing.T) {
+	statIndex := func(repo string) (bool, int64, time.Time, error) {
+		switch repo {
+		case "gone":
+			return false, 0, time.Time{}, zerr.ErrRepoNotFound
+		case "broken":
+			return false, 0, time.Time{}, errParseInternal
+		default: // "back" was pushed again after the storage listing
+			return true, 0, time.Now().Add(-time.Hour), nil
+		}
+	}
+
+	t.Run("a recreated repo is parsed, not deleted", func(t *testing.T) {
+		// The storage listing predates the push that recreated "back".
+		store, digest := imageRepoStore(t, nil, statIndex)
+
+		var (
+			mu      sync.Mutex
+			deleted []string
+			parsed  []string
+		)
+
+		metaDB := mocks.MetaDBMock{
+			GetAllRepoNamesFn: func() ([]string, error) { return []string{"gone", "back"}, nil },
+			DeleteRepoMetaFn: func(repo string) error {
+				mu.Lock()
+				defer mu.Unlock()
+
+				deleted = append(deleted, repo)
+
+				return nil
+			},
+			SetRepoReferenceFn: func(_ context.Context, repo, _ string, _ mTypes.ImageMeta) error {
+				mu.Lock()
+				defer mu.Unlock()
+
+				parsed = append(parsed, repo)
+
+				return nil
+			},
+			GetRepoMetaFn: func(_ context.Context, repo string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{Name: repo, Tags: map[mTypes.Tag]mTypes.Descriptor{
+					"tag1": {Digest: digest.String()},
+				}}, nil
+			},
+		}
+
+		stats, err := parseStorageWith(context.Background(), metaDB, storage.StoreController{DefaultStore: store},
+			log.NewTestLogger(), nil, parseOptions{background: true})
+		require.NoError(t, err)
+		require.True(t, stats.complete())
+		require.Equal(t, []string{"gone"}, deleted)
+		require.Equal(t, []string{"back"}, parsed)
+	})
+
+	t.Run("other storage errors abort the walk", func(t *testing.T) {
+		store, _ := imageRepoStore(t, nil, statIndex)
+
+		metaDB := mocks.MetaDBMock{
+			GetAllRepoNamesFn: func() ([]string, error) { return []string{"broken"}, nil },
+			DeleteRepoMetaFn: func(string) error {
+				t.Error("RepoMeta must not be deleted when storage cannot be checked")
+
+				return nil
+			},
+		}
+
+		_, err := parseStorageWith(context.Background(), metaDB, storage.StoreController{DefaultStore: store},
+			log.NewTestLogger(), nil, parseOptions{background: true})
+		require.ErrorIs(t, err, errParseInternal)
+	})
+
+	t.Run("the blocking walk deletes without re-checking storage", func(t *testing.T) {
+		store, _ := imageRepoStore(t, nil, func(string) (bool, int64, time.Time, error) {
+			t.Error("the blocking walk has no concurrent pushes to re-check for")
+
+			return false, 0, time.Time{}, zerr.ErrRepoNotFound
+		})
+
+		var deleted atomic.Int32
+
+		metaDB := mocks.MetaDBMock{
+			GetAllRepoNamesFn: func() ([]string, error) { return []string{"gone"}, nil },
+			DeleteRepoMetaFn: func(string) error {
+				deleted.Add(1)
+
+				return nil
+			},
+		}
+
+		_, err := parseStorageWith(context.Background(), metaDB, storage.StoreController{DefaultStore: store},
+			log.NewTestLogger(), nil, parseOptions{})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), deleted.Load())
+	})
+}
+
+func TestBackgroundParseSkipsRepoDeletedAfterStat(t *testing.T) {
+	store, _ := imageRepoStore(t, []string{"repo"}, nil)
+	// The stat saw the repo; the delete completed before the parse took the read lock.
+	store.GetIndexContentFn = func(string) ([]byte, error) { return nil, zerr.ErrRepoNotFound }
+
+	partial, err := parseStorageRepo(context.Background(), "repo", mocks.MetaDBMock{},
+		storage.StoreController{DefaultStore: store}, log.NewTestLogger(), parseOptions{background: true})
+	require.NoError(t, err)
+	require.False(t, partial)
+
+	_, err = parseStorageRepo(context.Background(), "repo", mocks.MetaDBMock{},
+		storage.StoreController{DefaultStore: store}, log.NewTestLogger(), parseOptions{})
+	require.ErrorIs(t, err, zerr.ErrRepoNotFound)
+}
+
+func TestBackgroundParseRecoversWorkerPanic(t *testing.T) {
+	store, _ := imageRepoStore(t, []string{"good", "bad"}, func(repo string) (bool, int64, time.Time, error) {
+		if repo == "bad" {
+			panic("boom")
+		}
+
+		return true, 0, time.Now().Add(-time.Hour), nil
+	})
+
+	metaDB := mocks.MetaDBMock{
+		SetFastRestartStampFn: func(string) error {
+			t.Error("a walk with a panicked repo must not stamp")
+
+			return nil
+		},
+	}
+
+	stats, err := parseStorageWith(context.Background(), metaDB, storage.StoreController{DefaultStore: store},
+		log.NewTestLogger(), nil, parseOptions{})
+	require.ErrorIs(t, err, errStorageParsePanic)
+	require.Equal(t, 1, stats.failedRepos)
+
+	status := StartBackgroundParseStorage(context.Background(), metaDB,
+		storage.StoreController{DefaultStore: store}, false, "v1", log.NewTestLogger(), nil)
+
+	select {
+	case <-status.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("background parse with a panicking repo never finished")
+	}
+
+	require.ErrorIs(t, status.Err(), errStorageParsePanic)
+	require.False(t, status.Ready())
+}
+
+func TestBackgroundParseRepairSettle(t *testing.T) {
+	require.Equal(t, repairTagsSettle, repairSettleFor(&mdynamodb.DynamoDB{}))
+	require.Zero(t, repairSettleFor(mocks.MetaDBMock{}))
+
+	const settle = 50 * time.Millisecond
+
+	t.Run("tags are verified only after the settle period", func(t *testing.T) {
+		store, digest := imageRepoStore(t, []string{"repo"}, nil)
+
+		var lastWrite, firstRead atomic.Int64
+
+		metaDB := mocks.MetaDBMock{
+			SetRepoReferenceFn: func(context.Context, string, string, mTypes.ImageMeta) error {
+				lastWrite.Store(time.Now().UnixNano())
+
+				return nil
+			},
+			GetRepoMetaFn: func(_ context.Context, repo string) (mTypes.RepoMeta, error) {
+				firstRead.CompareAndSwap(0, time.Now().UnixNano())
+
+				return mTypes.RepoMeta{Name: repo, Tags: map[mTypes.Tag]mTypes.Descriptor{
+					"tag1": {Digest: digest.String()},
+				}}, nil
+			},
+		}
+
+		partial, err := parseRepoWith(context.Background(), "repo", metaDB,
+			storage.StoreController{DefaultStore: store}, log.NewTestLogger(), false,
+			parseOptions{background: true, repairSettle: settle})
+		require.NoError(t, err)
+		require.False(t, partial)
+		require.GreaterOrEqual(t, time.Duration(firstRead.Load()-lastWrite.Load()), settle)
+	})
+
+	t.Run("cancelling during the settle period marks the repo partial", func(t *testing.T) {
+		store, _ := imageRepoStore(t, []string{"repo"}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+
+		metaDB := mocks.MetaDBMock{
+			SetRepoReferenceFn: func(context.Context, string, string, mTypes.ImageMeta) error {
+				cancel()
+
+				return nil
+			},
+			GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+				t.Error("tags must not be verified after cancellation")
+
+				return mTypes.RepoMeta{}, nil
+			},
+		}
+
+		partial, err := parseRepoWith(ctx, "repo", metaDB, storage.StoreController{DefaultStore: store},
+			log.NewTestLogger(), false, parseOptions{background: true, repairSettle: time.Hour})
+		require.NoError(t, err)
+		require.True(t, partial)
+	})
+
+	t.Run("no settle still honours cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		require.False(t, sleepCtx(ctx, 0))
+		require.True(t, sleepCtx(context.Background(), 0))
 	})
 }

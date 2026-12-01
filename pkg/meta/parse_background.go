@@ -10,6 +10,7 @@ import (
 
 	"zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 	"zotregistry.dev/zot/v2/pkg/log"
+	mdynamodb "zotregistry.dev/zot/v2/pkg/meta/dynamodb"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	stypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
@@ -125,10 +126,21 @@ func StartBackgroundParseStorage(ctx context.Context, metaDB mTypes.MetaDB, stor
 			Msg("starting background storage parse; tag and untagged retention are held until it completes")
 
 		err = maybeParseStorage(ctx, metaDB, storeController, fastRestart, fastRestartStamp, log, metrics,
-			parseOptions{background: true})
+			parseOptions{background: true, repairSettle: repairSettleFor(metaDB)})
 	}()
 
 	return status
+}
+
+// repairSettleFor returns how long the background walk waits before verifying a
+// repo's tags: repairTagsSettle on DynamoDB, whose RepoMeta read-modify-writes
+// are not serialized, and zero on BoltDB and Redis, which serialize them.
+func repairSettleFor(metaDB mTypes.MetaDB) time.Duration {
+	if _, ok := metaDB.(*mdynamodb.DynamoDB); ok {
+		return repairTagsSettle
+	}
+
+	return 0
 }
 
 // parseProgressEvery bounds how often per-repo progress is pushed to the
