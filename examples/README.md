@@ -298,6 +298,11 @@ mode. If the background parse fails, retention stays held until the next
 restart. `metaDBStartupParse` is a top-level storage setting; it is not honored
 under `subPaths` and does not invalidate the fast-restart stamp.
 
+`background` cannot be combined with storage quotas (`maxRepos`, or
+`maxRepoBytes` at the top level or under `subPaths`): quota checks count repos
+and sum their sizes from metaDB, which is incomplete until the parse finishes,
+so zot rejects that configuration at startup.
+
 ## Retention
 
 You can define tag retention rules that govern how many tags of a given repository to retain, or for how long to retain certain tags.

@@ -46,6 +46,21 @@ func TestMetaDBStartupParseConfig(t *testing.T) {
 		So(err.Error(), ShouldContainSubstring, "metaDBStartupParse")
 	})
 
+	Convey("metaDBStartupParse background is rejected together with storage quotas", t, func() {
+		for _, quota := range []string{
+			`,"maxRepos":10`,
+			`,"maxRepoBytes":1048576`,
+			`,"subPaths":{"/a":{"rootDirectory":"/tmp/zot-a","maxRepoBytes":1048576}}`,
+		} {
+			_, err := load(`,"metaDBStartupParse":"background"` + quota)
+			So(err, ShouldWrap, zerr.ErrBadConfig)
+			So(err.Error(), ShouldContainSubstring, "quota")
+
+			_, err = load(`,"metaDBStartupParse":"blocking"` + quota)
+			So(err, ShouldBeNil)
+		}
+	})
+
 	Convey("metaDBStartupParse does not change the storage fingerprint", t, func() {
 		blocking, err := load("")
 		So(err, ShouldBeNil)

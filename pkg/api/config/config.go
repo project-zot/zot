@@ -589,6 +589,8 @@ type GlobalStorageConfig struct {
 	// serving through a restart. While a background parse runs, tag and
 	// keepUntagged retention keep everything; the rest of GC proceeds. It is a
 	// top-level storage setting only and is not honored under subPaths.
+	// "background" is rejected together with storage quotas (maxRepos,
+	// maxRepoBytes), which count against the metaDB.
 	MetaDBStartupParse string `mapstructure:",omitempty"`
 }
 
