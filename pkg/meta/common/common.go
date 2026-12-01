@@ -225,6 +225,20 @@ func CheckImageLastUpdated(repoLastUpdated time.Time, isSigned bool, noImageChec
 	return repoLastUpdated, noImageChecked, isSigned
 }
 
+// setReferencedBlobSize records the size of a blob a manifest references (its config or a layer).
+// The digest may already have a record of its own: a manifest of this repository can be listed as
+// another manifest's layer. Only Size is updated then, so the record keeps its SubBlobs; replacing
+// it would drop that manifest's config and layers from the repository size (maxRepoBytes).
+func setReferencedBlobSize(repoBlobs *proto_go.RepoBlobs, digest godigest.Digest, size int64) {
+	if blobInfo := repoBlobs.Blobs[digest.String()]; blobInfo != nil {
+		blobInfo.Size = size
+
+		return
+	}
+
+	repoBlobs.Blobs[digest.String()] = &proto_go.BlobInfo{Size: size}
+}
+
 func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, reference string,
 	imageMeta mTypes.ImageMeta,
 ) (*proto_go.RepoMeta, *proto_go.RepoBlobs) {
@@ -233,9 +247,7 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 		if len(imageMeta.Manifests) == 0 {
 			// Empty manifests is an invalid state for ImageManifest, but we still add basic blob info
 			// to avoid skipping all metadata processing (e.g., LastUpdatedImage update)
-			repoBlobs.Blobs[imageMeta.Digest.String()] = &proto_go.BlobInfo{
-				Size: imageMeta.Size,
-			}
+			setReferencedBlobSize(repoBlobs, imageMeta.Digest, imageMeta.Size)
 
 			break
 		}
@@ -258,13 +270,11 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 		}
 
 		subBlobs := []string{manifestData.Manifest.Config.Digest.String()}
-		repoBlobs.Blobs[manifestData.Manifest.Config.Digest.String()] = &proto_go.BlobInfo{
-			Size: manifestData.Manifest.Config.Size,
-		}
+		setReferencedBlobSize(repoBlobs, manifestData.Manifest.Config.Digest, manifestData.Manifest.Config.Size)
 
 		for _, layer := range manifestData.Manifest.Layers {
 			subBlobs = append(subBlobs, layer.Digest.String())
-			repoBlobs.Blobs[layer.Digest.String()] = &proto_go.BlobInfo{Size: layer.Size}
+			setReferencedBlobSize(repoBlobs, layer.Digest, layer.Size)
 		}
 
 		lastUpdated := zcommon.GetManifestLastUpdated(manifestData.Manifest, manifestData.Config)
@@ -303,10 +313,9 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 	// added before it, e.g. sparse on-demand sync stores the index before its manifests
 	if zcommon.IsDigest(reference) {
 		updatedIndexes := updateParentIndexesLastUpdated(repoBlobs, imageMeta.Digest.String())
-		if len(updatedIndexes) == 0 {
-			return repoMeta, repoBlobs
-		}
 
+		// Recalculate even without a parent index: a referrer or signature pushed by digest is
+		// counted in Size once its subject is reachable from a tag.
 		size, platforms, vendors := recalculateAggregateFields(repoMeta, repoBlobs)
 		repoMeta.Vendors = vendors
 		repoMeta.Platforms = platforms
@@ -381,8 +390,11 @@ func lastUpdatedImageFromTags(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.R
 // ProjectRepoSize applies an image candidate to already-loaded repository metadata and returns
 // the stored size and the projected size. The supplied metadata is intentionally mutated in
 // memory; callers must provide data which is not shared with the database state.
+//
+// subject, when set, is the manifest the candidate signs or refers to. The candidate is attached
+// to it the way a pushed signature or referrer is, so it counts once subject is reachable from a tag.
 func ProjectRepoSize(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, references []string,
-	imageMeta mTypes.ImageMeta,
+	subject godigest.Digest, imageMeta mTypes.ImageMeta,
 ) (int64, int64, error) {
 	currentSize := repoMeta.Size
 	if currentSize < 0 {
@@ -403,16 +415,32 @@ func ProjectRepoSize(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
 		}
 	}
 
-	for _, reference := range references {
-		repoMeta.Tags[reference] = &proto_go.TagDescriptor{
+	// A legacy cosign signature tag (sha256-<digest>.sig) on an image manifest is not stored as a
+	// tag: the signature is recorded under its subject instead, see projectSubjectAttachment. An
+	// index pushed under such a tag is an ordinary tag.
+	reference := imageMeta.Digest.String()
+	cosignTag := false
+	isManifest := compat.IsImageManifestMediaType(imageMeta.MediaType)
+
+	for _, ref := range references {
+		if isManifest && subject != "" && zcommon.IsCosignSignature(ref) {
+			cosignTag = true
+
+			continue
+		}
+
+		repoMeta.Tags[ref] = &proto_go.TagDescriptor{
 			Digest:    imageMeta.Digest.String(),
 			MediaType: imageMeta.MediaType,
 		}
+
+		if reference == imageMeta.Digest.String() {
+			reference = ref
+		}
 	}
 
-	reference := imageMeta.Digest.String()
-	if len(references) > 0 {
-		reference = references[0]
+	if subject != "" {
+		projectSubjectAttachment(repoMeta, subject, cosignTag, imageMeta)
 	}
 
 	AddImageMetaToRepoMeta(repoMeta, repoBlobs, reference, imageMeta)
@@ -423,6 +451,40 @@ func ProjectRepoSize(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
 	}
 
 	return currentSize, projectedSize, nil
+}
+
+// projectSubjectAttachment attaches the candidate to subject the way the push would record it.
+// A legacy cosign signature tag overwrites the signature already stored under that tag (slot 0
+// of the subject's cosign list, as AddManifestSignature does), so the old signature stops
+// counting. Anything else is added; signatures and referrers are walked the same way when
+// sizing, so a referrer entry is enough for the projection.
+func projectSubjectAttachment(repoMeta *proto_go.RepoMeta, subject godigest.Digest, cosignTag bool,
+	imageMeta mTypes.ImageMeta,
+) {
+	if cosignTag {
+		if info := repoMeta.GetSignatures()[subject.String()].GetMap()[zcommon.CosignSignature]; info != nil &&
+			len(info.List) > 0 && info.List[0] != nil && info.List[0].SignatureManifestDigest != "" {
+			info.List[0].SignatureManifestDigest = imageMeta.Digest.String()
+
+			return
+		}
+	}
+
+	if repoMeta.Referrers == nil {
+		repoMeta.Referrers = map[string]*proto_go.ReferrersInfo{}
+	}
+
+	refInfo := repoMeta.Referrers[subject.String()]
+	if refInfo == nil {
+		refInfo = &proto_go.ReferrersInfo{}
+		repoMeta.Referrers[subject.String()] = refInfo
+	}
+
+	refInfo.List = append(refInfo.List, &proto_go.ReferrerInfo{
+		Digest:    imageMeta.Digest.String(),
+		MediaType: imageMeta.MediaType,
+		Size:      imageMeta.Size,
+	})
 }
 
 func validateCandidateRepoSize(repoBlobs *proto_go.RepoBlobs, imageMeta mTypes.ImageMeta) error {
@@ -512,37 +574,306 @@ func reconcileExistingImageManifestBlobSizes(repoBlobs *proto_go.RepoBlobs, imag
 
 func recalculateAggregateSize(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs) (int64, error) {
 	size := int64(0)
-	seen := map[string]struct{}{}
+
+	imageBlobs, attachedBlobs := collectRepoBlobs(repoMeta, repoBlobs, taggedDigests(repoMeta))
+	for _, blobs := range [][]string{imageBlobs, attachedBlobs} {
+		for _, digest := range blobs {
+			blobInfo := repoBlobs.Blobs[digest]
+			if blobInfo.Size < 0 || size > math.MaxInt64-blobInfo.Size {
+				return 0, fmt.Errorf("%w: aggregate size overflow", zerr.ErrInvalidRepoSize)
+			}
+
+			size += blobInfo.Size
+		}
+	}
+
+	return size, nil
+}
+
+// taggedDigests returns the digests the repository tags point to.
+func taggedDigests(repoMeta *proto_go.RepoMeta) []string {
+	digests := make([]string, 0, len(repoMeta.Tags))
 
 	for _, descriptor := range repoMeta.Tags {
 		if descriptor == nil || descriptor.Digest == "" {
 			continue
 		}
 
-		queue := []string{descriptor.Digest}
-		for len(queue) > 0 {
-			currentBlob := queue[0]
-			queue = queue[1:]
+		digests = append(digests, descriptor.Digest)
+	}
 
-			if _, found := seen[currentBlob]; found {
-				continue
-			}
+	return digests
+}
 
-			blobInfo := repoBlobs.Blobs[currentBlob]
-			if blobInfo == nil {
-				continue
-			}
-			if blobInfo.Size < 0 || size > math.MaxInt64-blobInfo.Size {
-				return 0, fmt.Errorf("%w: aggregate size overflow", zerr.ErrInvalidRepoSize)
-			}
+// attachedDigests returns the signature and referrer manifests recorded for subject.
+func attachedDigests(repoMeta *proto_go.RepoMeta, subject string) []string {
+	digests := []string{}
 
-			seen[currentBlob] = struct{}{}
-			size += blobInfo.Size
-			queue = append(queue, blobInfo.SubBlobs...)
+	if referrers := repoMeta.Referrers[subject]; referrers != nil {
+		for _, referrer := range referrers.List {
+			if referrer != nil && referrer.Digest != "" {
+				digests = append(digests, referrer.Digest)
+			}
 		}
 	}
 
-	return size, nil
+	if signatures := repoMeta.Signatures[subject]; signatures != nil {
+		for _, signaturesInfo := range signatures.Map {
+			if signaturesInfo == nil {
+				continue
+			}
+
+			for _, signature := range signaturesInfo.List {
+				if signature != nil && signature.SignatureManifestDigest != "" {
+					digests = append(digests, signature.SignatureManifestDigest)
+				}
+			}
+		}
+	}
+
+	return digests
+}
+
+// collectRepoBlobs walks repoBlobs from roots and returns each known blob once. imageBlobs are the
+// blobs the roots reference, directly or through indexes. attachedBlobs are the signatures and
+// referrers of any manifest reached so far, the blobs those reference, and in turn their own
+// signatures and referrers. Signatures and referrers are kept by GC as long as their subject is, so
+// they count toward the repository size; without this a signature or referrer layer of any size
+// would be stored without being charged to maxRepoBytes.
+//
+// The image closure is completed first so a blob reachable both ways is always an image blob,
+// whatever the map iteration order; callers take vendors and platforms from imageBlobs only.
+func collectRepoBlobs(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, roots []string,
+) ([]string, []string) {
+	seen := map[string]struct{}{}
+
+	walk := func(queue []string, followAttachments bool) []string {
+		visited := []string{}
+
+		for len(queue) > 0 {
+			current := queue[0]
+			queue = queue[1:]
+
+			if _, found := seen[current]; found {
+				continue
+			}
+
+			blobInfo := repoBlobs.Blobs[current]
+			if blobInfo == nil {
+				continue
+			}
+
+			seen[current] = struct{}{}
+			visited = append(visited, current)
+			queue = append(queue, blobInfo.SubBlobs...)
+
+			if followAttachments {
+				queue = append(queue, attachedDigests(repoMeta, current)...)
+			}
+		}
+
+		return visited
+	}
+
+	imageBlobs := walk(slices.Clone(roots), false)
+
+	attachments := []string{}
+	for _, digest := range imageBlobs {
+		attachments = append(attachments, attachedDigests(repoMeta, digest)...)
+	}
+
+	attachedBlobs := walk(attachments, true)
+
+	return imageBlobs, attachedBlobs
+}
+
+// RemoveAttachmentsOfRemovedReference drops the signatures and referrers recorded for manifestDigest
+// once RemoveRepoReference has removed reference, unless the manifest is still kept.
+//
+// A delete by digest removes the manifest from storage, so they go (with its statistics) unless a
+// tag still points at it. Removing a tag leaves the manifest in storage while a tagged index lists
+// it, and GC keeps its attachments as long as the manifest, so they stay recorded while it is
+// reachable from a remaining tag: they are part of the repository size (maxRepoBytes) and of its
+// signature info. A manifest that is itself a recorded referrer or signature keeps them too: it stays
+// in storage untagged while its subject exists, and is reached through it. repoBlobs must still hold
+// the records of the removed reference.
+func RemoveAttachmentsOfRemovedReference(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
+	reference string, manifestDigest godigest.Digest,
+) {
+	digest := manifestDigest.String()
+
+	for _, descriptor := range repoMeta.Tags {
+		if descriptor != nil && descriptor.Digest == digest {
+			return
+		}
+	}
+
+	switch {
+	case ReferenceIsDigest(reference):
+		delete(repoMeta.Statistics, digest)
+	case isRecordedAttachment(repoMeta, digest):
+		// A referrer or signature of a subject stays in storage without its tags (GC keeps it while
+		// the subject exists, see RemoveReferrerOfRemovedReference), and so do its own attachments.
+		// They are reached through the subject, which may be tagged again later, so they stay.
+		return
+	case repoBlobs != nil:
+		imageBlobs, attachedBlobs := collectRepoBlobs(repoMeta, repoBlobs, taggedDigests(repoMeta))
+		if slices.Contains(imageBlobs, digest) || slices.Contains(attachedBlobs, digest) {
+			return
+		}
+	}
+
+	delete(repoMeta.Signatures, digest)
+	delete(repoMeta.Referrers, digest)
+}
+
+// isRecordedAttachment reports whether digest is recorded as a referrer or signature of any subject.
+func isRecordedAttachment(repoMeta *proto_go.RepoMeta, digest string) bool {
+	for subject := range repoMeta.Referrers {
+		if slices.Contains(attachedDigests(repoMeta, subject), digest) {
+			return true
+		}
+	}
+
+	for subject := range repoMeta.Signatures {
+		if slices.Contains(attachedDigests(repoMeta, subject), digest) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// RemoveReferrerOfRemovedReference updates the referrer entry of manifestDigest under subject once
+// RemoveRepoReference has removed reference. A delete by digest removes the referrer from storage,
+// so its entry goes. Removing a tag leaves it in storage (as an untagged index entry when it was the
+// last tag) and GC keeps it while its subject exists, so the entry stays, keeping its blobs charged
+// to maxRepoBytes, until the referrer itself is deleted by digest (by a client, or by GC).
+func RemoveReferrerOfRemovedReference(repoMeta *proto_go.RepoMeta, subject string, reference string,
+	manifestDigest godigest.Digest,
+) {
+	refInfo := repoMeta.Referrers[subject]
+	if refInfo == nil {
+		return
+	}
+
+	for i, referrer := range refInfo.List {
+		if referrer == nil || referrer.Digest != manifestDigest.String() {
+			continue
+		}
+
+		if ReferenceIsDigest(reference) {
+			refInfo.List = append(refInfo.List[:i], refInfo.List[i+1:]...)
+		} else if referrer.Count > 0 {
+			referrer.Count--
+		}
+
+		return
+	}
+}
+
+// RecalculateRepoAggregates updates Size, Vendors and Platforms after signatures or referrers of
+// the repository changed.
+func RecalculateRepoAggregates(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs) {
+	repoMeta.Size, repoMeta.Platforms, repoMeta.Vendors = recalculateAggregateFields(repoMeta, repoBlobs)
+}
+
+// NewSignatureRepoMeta returns the RepoMeta of a repository whose first record is a signature, for
+// AddSignatureToRepoMeta to add it to.
+func NewSignatureRepoMeta(repo string) *proto_go.RepoMeta {
+	return &proto_go.RepoMeta{
+		Name:       repo,
+		Tags:       map[string]*proto_go.TagDescriptor{"": {}},
+		Signatures: map[string]*proto_go.ManifestSignatures{},
+		Referrers:  map[string]*proto_go.ReferrersInfo{"": {}},
+		Statistics: map[string]*proto_go.DescriptorStatistics{"": {}},
+	}
+}
+
+// AddSignatureToRepoMeta records sigMeta as a signature of signedManifestDigest. Slot 0 of the cosign
+// list is reserved for the legacy "sha256-<digest>.sig" signature, which a later one replaces, so a
+// cosign signature without that tag (an OCI referrer) never goes there, even as the first signature
+// of a new repository: a later .sig push would overwrite it, and it would no longer be listed or
+// charged to maxRepoBytes while storage keeps it.
+func AddSignatureToRepoMeta(repoMeta *proto_go.RepoMeta, signedManifestDigest godigest.Digest,
+	sigMeta mTypes.SignatureMetadata,
+) {
+	if repoMeta.Signatures == nil {
+		repoMeta.Signatures = map[string]*proto_go.ManifestSignatures{}
+	}
+
+	manifestSignatures, found := repoMeta.Signatures[signedManifestDigest.String()]
+	if !found {
+		manifestSignatures = &proto_go.ManifestSignatures{Map: map[string]*proto_go.SignaturesInfo{"": {}}}
+	}
+
+	signatureSlice := &proto_go.SignaturesInfo{List: []*proto_go.SignatureInfo{}}
+	if sigSlice, found := manifestSignatures.Map[sigMeta.SignatureType]; found {
+		signatureSlice = sigSlice
+	}
+
+	// A cosign signature in slot 0 that is added again without the legacy tag is (also) a referrer of
+	// its subject: storage keeps it once the .sig tag is deleted or moved to another signature. Move
+	// it, with its layers, out of slot 0, so replacing the legacy signature does not drop it.
+	if sigMeta.SignatureType == zcommon.CosignSignature && !zcommon.IsCosignSignature(sigMeta.SignatureTag) &&
+		len(signatureSlice.List) > 0 && signatureSlice.List[0].SignatureManifestDigest == sigMeta.SignatureDigest {
+		retained := signatureSlice.List[0]
+		signatureSlice.List[0] = &proto_go.SignatureInfo{
+			SignatureManifestDigest: "",
+			LayersInfo:              []*proto_go.LayersInfo{},
+		}
+		signatureSlice.List = append(signatureSlice.List, retained)
+	}
+
+	if !ProtoSignatureAlreadyExists(signatureSlice.List, sigMeta) {
+		newSig := &proto_go.SignatureInfo{
+			SignatureManifestDigest: sigMeta.SignatureDigest,
+			LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
+		}
+
+		switch sigMeta.SignatureType {
+		case zcommon.NotationSignature:
+			signatureSlice.List = append(signatureSlice.List, newSig)
+		case zcommon.CosignSignature:
+			if zcommon.IsCosignSignature(sigMeta.SignatureTag) {
+				// the entry for "sha256-{digest}.sig" signatures should be overwritten if
+				// it exists or added on the first position if it doesn't exist
+				if len(signatureSlice.GetList()) == 0 {
+					signatureSlice.List = []*proto_go.SignatureInfo{newSig}
+				} else {
+					signatureSlice.List[0] = newSig
+				}
+			} else {
+				// the first position should be reserved for "sha256-{digest}.sig" signatures
+				if len(signatureSlice.GetList()) == 0 {
+					signatureSlice.List = []*proto_go.SignatureInfo{{
+						SignatureManifestDigest: "",
+						LayersInfo:              []*proto_go.LayersInfo{},
+					}}
+				}
+
+				signatureSlice.List = append(signatureSlice.List, newSig)
+			}
+		}
+	}
+
+	manifestSignatures.Map[sigMeta.SignatureType] = signatureSlice
+	repoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
+}
+
+// AddSignatureToRepoBlobs records the blobs of a signature manifest so the signature counts toward
+// the repository size once the manifest it signs is reachable from a tag, then recalculates the
+// aggregates. Signatures are not tags, so the image is added by digest.
+func AddSignatureToRepoBlobs(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
+	imageMeta *mTypes.ImageMeta,
+) {
+	if imageMeta == nil || imageMeta.Digest == "" {
+		RecalculateRepoAggregates(repoMeta, repoBlobs)
+
+		return
+	}
+
+	AddImageMetaToRepoMeta(repoMeta, repoBlobs, imageMeta.Digest.String(), *imageMeta)
 }
 
 func RemoveImageFromRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, ref string,
@@ -550,16 +881,11 @@ func RemoveImageFromRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Re
 	var updatedLastImage *proto_go.RepoLastUpdatedImage
 
 	updatedBlobs := map[string]*proto_go.BlobInfo{}
-	updatedSize := int64(0)
-	updatedVendors := []string{}
-	updatedPlatforms := []*proto_go.Platform{}
 
 	for tag, descriptor := range repoMeta.Tags {
 		if descriptor.Digest == "" {
 			continue
 		}
-
-		queue := []string{descriptor.Digest}
 
 		// Check if blob info exists before accessing it to prevent nil pointer dereference.
 		// When a tag is skipped due to nil blob info, that tag remains in repoMeta.Tags but
@@ -577,24 +903,26 @@ func RemoveImageFromRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Re
 			Digest:      descriptor.Digest,
 			Tag:         tag,
 		})
+	}
 
-		for len(queue) > 0 {
-			currentBlob := queue[0]
-			queue = queue[1:]
+	updatedSize, updatedPlatforms, updatedVendors := recalculateAggregateFields(repoMeta, repoBlobs)
 
-			if _, found := updatedBlobs[currentBlob]; !found {
-				blobInfo := repoBlobs.Blobs[currentBlob]
-				if blobInfo == nil {
-					continue
-				}
+	// Keep the blobs of every signature and referrer still recorded, not only those reachable from
+	// a tag: when their subject is tagged later its push must find them, or they would never be
+	// counted in Size. They are dropped here once GC or a delete removes the signature or referrer.
+	roots := taggedDigests(repoMeta)
+	for subject := range repoMeta.Referrers {
+		roots = append(roots, attachedDigests(repoMeta, subject)...)
+	}
 
-				updatedBlobs[currentBlob] = blobInfo
-				updatedSize += blobInfo.Size
-				updatedVendors = mConvert.AddVendors(updatedVendors, blobInfo.Vendors)
-				updatedPlatforms = mConvert.AddProtoPlatforms(updatedPlatforms, blobInfo.Platforms)
+	for subject := range repoMeta.Signatures {
+		roots = append(roots, attachedDigests(repoMeta, subject)...)
+	}
 
-				queue = append(queue, blobInfo.SubBlobs...)
-			}
+	imageBlobs, attachedBlobs := collectRepoBlobs(repoMeta, repoBlobs, roots)
+	for _, blobs := range [][]string{imageBlobs, attachedBlobs} {
+		for _, digest := range blobs {
+			updatedBlobs[digest] = repoBlobs.Blobs[digest]
 		}
 	}
 
@@ -647,33 +975,19 @@ func recalculateAggregateFields(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go
 	size := int64(0)
 	platforms := []*proto_go.Platform{}
 	vendors := []string{}
-	blobsMap := map[string]struct{}{}
 
-	for _, descriptor := range repoMeta.Tags {
-		if descriptor.Digest == "" {
-			continue
-		}
+	imageBlobs, attachedBlobs := collectRepoBlobs(repoMeta, repoBlobs, taggedDigests(repoMeta))
 
-		queue := []string{descriptor.Digest}
+	for _, digest := range imageBlobs {
+		blobInfo := repoBlobs.Blobs[digest]
+		size += blobInfo.Size
+		vendors = mConvert.AddVendors(vendors, blobInfo.Vendors)
+		platforms = mConvert.AddProtoPlatforms(platforms, blobInfo.Platforms)
+	}
 
-		for len(queue) > 0 {
-			currentBlob := queue[0]
-			queue = queue[1:]
-
-			if _, found := blobsMap[currentBlob]; !found {
-				blobInfo := repoBlobs.Blobs[currentBlob]
-				if blobInfo == nil {
-					continue
-				}
-
-				blobsMap[currentBlob] = struct{}{}
-				size += blobInfo.Size
-				vendors = mConvert.AddVendors(vendors, blobInfo.Vendors)
-				platforms = mConvert.AddProtoPlatforms(platforms, blobInfo.Platforms)
-
-				queue = append(queue, blobInfo.SubBlobs...)
-			}
-		}
+	// Signatures and referrers take up space but do not describe the image.
+	for _, digest := range attachedBlobs {
+		size += repoBlobs.Blobs[digest].Size
 	}
 
 	return size, platforms, vendors

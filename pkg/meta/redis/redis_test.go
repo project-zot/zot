@@ -807,7 +807,12 @@ func TestWrapperErrors(t *testing.T) {
 
 				repoMeta, err := metaDB.GetRepoMeta(ctx, "repo")
 				So(err, ShouldBeNil)
-				layer := repoMeta.Signatures[digest.String()]["cosign"][0].LayersInfo[0]
+				// slot 0 is reserved for a legacy "sha256-<digest>.sig" signature
+				cosignSigs := repoMeta.Signatures[digest.String()]["cosign"]
+				So(cosignSigs, ShouldHaveLength, 2)
+				So(cosignSigs[0].SignatureManifestDigest, ShouldBeEmpty)
+
+				layer := cosignSigs[1].LayersInfo[0]
 				So(layer.Signer, ShouldEqual, "signer")
 				So(layer.Date.Unix(), ShouldEqual, time.Unix(10, 0).Unix())
 			})

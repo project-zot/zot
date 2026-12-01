@@ -15,11 +15,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/smithy-go/middleware"
 	guuid "github.com/gofrs/uuid"
+	godigest "github.com/opencontainers/go-digest"
 	. "github.com/smartystreets/goconvey/convey"
 
 	"zotregistry.dev/zot/v2/pkg/log"
+	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/meta/version"
+	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
 	tskip "zotregistry.dev/zot/v2/pkg/test/skip"
 )
 
@@ -502,4 +506,122 @@ func setVersion(client *dynamodb.Client, versionTablename string, versionValue s
 	})
 
 	return err
+}
+
+// TestGetRepoMetaHonorsConsistentRead checks GetRepoMeta asks DynamoDB for a strongly consistent read
+// only when the context requests one (mTypes.WithConsistentRead). The request is recorded and failed
+// before it is sent, so no DynamoDB is needed.
+func TestGetRepoMetaHonorsConsistentRead(t *testing.T) {
+	errStop := errors.New("request recorded")
+
+	var consistent []bool
+
+	record := func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("recordGetItem",
+			func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler,
+			) (middleware.InitializeOutput, middleware.Metadata, error) {
+				if input, ok := in.Parameters.(*dynamodb.GetItemInput); ok {
+					consistent = append(consistent, aws.ToBool(input.ConsistentRead))
+				}
+
+				return middleware.InitializeOutput{}, middleware.Metadata{}, errStop
+			}), middleware.Before)
+	}
+
+	dwr := &DynamoDB{
+		Client: dynamodb.New(dynamodb.Options{
+			Region:     "us-east-2",
+			APIOptions: []func(*middleware.Stack) error{record},
+		}),
+		RepoMetaTablename: "RepoMetadataTable",
+	}
+
+	_, err := dwr.GetRepoMeta(context.Background(), "repo")
+	if !errors.Is(err, errStop) {
+		t.Fatalf("expected the recorded request to fail, got %v", err)
+	}
+
+	_, err = dwr.GetRepoMeta(mTypes.WithConsistentRead(context.Background()), "repo")
+	if !errors.Is(err, errStop) {
+		t.Fatalf("expected the recorded request to fail, got %v", err)
+	}
+
+	if len(consistent) != 2 || consistent[0] || !consistent[1] {
+		t.Fatalf("expected an eventual then a consistent read, got %v", consistent)
+	}
+}
+
+// TestRepoMetaWritersReadConsistently checks that every method writing a whole RepoMeta back reads it
+// with a strongly consistent GetItem first. An eventual read just after a signature or referrer was
+// recorded could return the item without it, and writing that copy back would drop the association
+// and its share of Size.
+func TestRepoMetaWritersReadConsistently(t *testing.T) {
+	errStop := errors.New("request recorded")
+
+	const (
+		repoMetaTable = "RepoMetadataTable"
+		userDataTable = "UserDataTable"
+	)
+
+	var repoMetaReads []bool
+
+	record := func(stack *middleware.Stack) error {
+		return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("recordGetItem",
+			func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler,
+			) (middleware.InitializeOutput, middleware.Metadata, error) {
+				input, ok := in.Parameters.(*dynamodb.GetItemInput)
+				if ok && aws.ToString(input.TableName) == userDataTable {
+					// ToggleStarRepo reads the user's data first: answer with no item
+					return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{}}, middleware.Metadata{}, nil
+				}
+
+				if ok && aws.ToString(input.TableName) == repoMetaTable {
+					repoMetaReads = append(repoMetaReads, aws.ToBool(input.ConsistentRead))
+				}
+
+				return middleware.InitializeOutput{}, middleware.Metadata{}, errStop
+			}), middleware.Before)
+	}
+
+	dwr := &DynamoDB{
+		Client: dynamodb.New(dynamodb.Options{
+			Region:     "us-east-2",
+			APIOptions: []func(*middleware.Stack) error{record},
+		}),
+		RepoMetaTablename: repoMetaTable,
+		UserDataTablename: userDataTable,
+	}
+
+	userAc := reqCtx.NewUserAccessControl()
+	userAc.SetUsername("user")
+	userAc.SetGlobPatterns("read", map[string]bool{"repo": true})
+	userCtx := userAc.DeriveContext(context.Background())
+
+	writers := map[string]func() error{
+		"UpdateStatsOnDownload": func() error { return dwr.UpdateStatsOnDownload("repo", "tag") },
+		"SetSignaturesValidity": func() error {
+			return dwr.SetSignaturesValidity(context.Background(), "repo", godigest.FromString("manifest"),
+				[]mTypes.SignatureLayerValidity{{}})
+		},
+		"IncrementRepoStars":  func() error { return dwr.IncrementRepoStars("repo") },
+		"DecrementRepoStars":  func() error { return dwr.DecrementRepoStars("repo") },
+		"ResetRepoReferences": func() error { return dwr.ResetRepoReferences("repo", nil) },
+		"ToggleStarRepo": func() error {
+			_, err := dwr.ToggleStarRepo(userCtx, "repo")
+
+			return err
+		},
+	}
+
+	for name, write := range writers {
+		repoMetaReads = nil
+
+		if err := write(); !errors.Is(err, errStop) {
+			t.Fatalf("%s: expected the recorded request to fail, got %v", name, err)
+		}
+
+		if len(repoMetaReads) != 1 || !repoMetaReads[0] {
+			t.Fatalf("%s: expected one consistent RepoMeta read, got %v", name, repoMetaReads)
+		}
+	}
 }

@@ -763,7 +763,7 @@ func TestProjectRepoSize(t *testing.T) {
 			}},
 		}
 
-		current, projected, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, candidate)
+		current, projected, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, "", candidate)
 		So(err, ShouldBeNil)
 		So(current, ShouldEqual, 60)
 		So(projected, ShouldEqual, 105)
@@ -773,7 +773,7 @@ func TestProjectRepoSize(t *testing.T) {
 			invalid := candidate
 			invalid.Size = -1
 
-			_, _, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, invalid)
+			_, _, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, "", invalid)
 			So(errors.Is(err, zerr.ErrInvalidRepoSizeCandidate), ShouldBeTrue)
 		})
 
@@ -784,7 +784,7 @@ func TestProjectRepoSize(t *testing.T) {
 				{Digest: newLayerDigest, Size: 1},
 			}
 
-			_, _, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, invalid)
+			_, _, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"latest"}, "", invalid)
 			So(errors.Is(err, zerr.ErrInvalidRepoSizeCandidate), ShouldBeTrue)
 		})
 
@@ -802,7 +802,7 @@ func TestProjectRepoSize(t *testing.T) {
 			}
 
 			_, _, err := common.ProjectRepoSize(overflowRepoMeta, overflowRepoBlobs,
-				[]string{"new"}, candidate)
+				[]string{"new"}, "", candidate)
 			So(errors.Is(err, zerr.ErrInvalidRepoSize), ShouldBeTrue)
 		})
 	})
@@ -844,7 +844,7 @@ func TestProjectRepoSizeReconcilesExistingBlobSizes(t *testing.T) {
 			}},
 		}
 
-		current, projected, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"next"}, candidate)
+		current, projected, err := common.ProjectRepoSize(repoMeta, repoBlobs, []string{"next"}, "", candidate)
 		So(err, ShouldBeNil)
 		So(current, ShouldEqual, 60)
 		So(projected, ShouldEqual, 75)

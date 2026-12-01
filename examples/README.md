@@ -211,8 +211,12 @@ To limit the logical size of each repository, set `maxRepoBytes`:
 ```
 
 The value is measured in bytes and counts the unique manifest, index, config,
-and layer blobs reachable from the repository's tagged references. The same
-digest is counted only once within a repository. When a manifest push would
+and layer blobs reachable from the repository's tagged references, including
+the signatures and referrers (SBOMs, attestations, other artifacts) attached
+to those images, since garbage collection keeps them as long as their subject.
+A signature or referrer whose subject is not tagged is not counted until the
+subject is tagged; the push of the subject is then checked against both. The
+same digest is counted only once within a repository. When a manifest push would
 increase the logical size beyond the limit, zot returns HTTP 413 with the
 current, projected, and configured sizes in the error detail. A value of 0 or
 omitting `maxRepoBytes` disables this enforcement. The setting can also be

@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
+	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	test "zotregistry.dev/zot/v2/pkg/test/common"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 )
@@ -854,6 +856,389 @@ func TestQuotaRepushOfRemovedNameCounts(t *testing.T) {
 
 			// Had the re-push slipped past the limit, a further new name would still fit.
 			So(pushNewRepoStatus(t, baseURL, "onemore"), ShouldEqual, http.StatusRequestEntityTooLarge)
+		})
+	})
+}
+
+// pushImageStatus uploads img's blobs to the "signed" repo and returns the status of the manifest PUT,
+// so a test can tell a manifest-level quota rejection apart from a blob-level one.
+func pushImageStatus(t *testing.T, baseURL, ref string, img Image) int {
+	t.Helper()
+
+	const repo = "signed"
+
+	configBlob := img.ConfigDescriptor.Data
+	if len(configBlob) == 0 {
+		var err error
+
+		configBlob, err = json.Marshal(img.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, blob := range append(append([][]byte{}, img.Layers...), configBlob) {
+		resp, err := resty.R().Post(baseURL + "/v2/" + repo + "/blobs/uploads/")
+		if err != nil || resp.StatusCode() != http.StatusAccepted {
+			t.Fatalf("blob upload start failed: %v %v", err, resp)
+		}
+
+		resp, err = resty.R().
+			SetHeader("Content-Type", "application/octet-stream").
+			SetQueryParam("digest", godigest.FromBytes(blob).String()).
+			SetBody(blob).
+			Put(baseURL + resp.Header().Get("Location"))
+		if err != nil || resp.StatusCode() != http.StatusCreated {
+			t.Fatalf("blob upload failed: %v %v", err, resp)
+		}
+	}
+
+	resp, err := resty.R().
+		SetHeader("Content-Type", ispec.MediaTypeImageManifest).
+		SetBody(img.ManifestDescriptor.Data).
+		Put(baseURL + "/v2/" + repo + "/manifests/" + ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return resp.StatusCode()
+}
+
+// TestRepoByteQuotaCountsSignaturesAndReferrers is a regression test: signature
+// and referrer manifests are kept by GC as long as their subject, so their layers must count toward
+// maxRepoBytes instead of giving unbounded, quota-invisible storage.
+func TestRepoByteQuotaCountsSignaturesAndReferrers(t *testing.T) {
+	const attachedLayerSize = 4096
+
+	type attached struct {
+		name  string
+		build func(subject Image) (Image, string)
+	}
+
+	cases := []attached{
+		{"cosign tag signature", func(subject Image) (Image, string) {
+			sig := CreateImageWith().RandomLayers(1, attachedLayerSize).EmptyConfig().
+				Subject(subject.DescriptorRef()).Build()
+
+			return sig, "sha256-" + subject.Digest().Encoded() + ".sig"
+		}},
+		{"cosign referrer signature", func(subject Image) (Image, string) {
+			sig := CreateImageWith().RandomLayers(1, attachedLayerSize).EmptyConfig().
+				Subject(subject.DescriptorRef()).ArtifactType(zcommon.ArtifactTypeCosign).Build()
+
+			return sig, sig.DigestStr()
+		}},
+		{"notation signature", func(subject Image) (Image, string) {
+			sig := CreateImageWith().RandomLayers(1, attachedLayerSize).EmptyConfig().
+				Subject(subject.DescriptorRef()).ArtifactType(zcommon.ArtifactTypeNotation).Build()
+
+			return sig, sig.DigestStr()
+		}},
+		{"referrer artifact", func(subject Image) (Image, string) {
+			ref := CreateImageWith().RandomLayers(1, attachedLayerSize).EmptyConfig().
+				Subject(subject.DescriptorRef()).ArtifactType("application/vnd.example.sbom").Build()
+
+			return ref, ref.DigestStr()
+		}},
+	}
+
+	for _, testCase := range cases {
+		Convey("Given a tagged image and a "+testCase.name+" with a large layer", t, func() {
+			base := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+			extra, ref := testCase.build(base)
+			baseSize := int64(base.Size())
+			extraSize := int64(extra.Size())
+
+			Convey("The push is rejected when its layers do not fit", func() {
+				// Room for the layer blob on its own, but not for the manifest that keeps it alive.
+				baseURL, stop := startByteQuotaServer(t, baseSize+attachedLayerSize+64)
+				defer stop()
+
+				So(UploadImage(base, baseURL, "signed", "v1"), ShouldBeNil)
+				So(pushImageStatus(t, baseURL, ref, extra), ShouldEqual,
+					http.StatusRequestEntityTooLarge)
+			})
+
+			Convey("An accepted push is charged until it is deleted", func() {
+				// Slack for the probe's blobs, so the blob-level check passes, but not its manifest:
+				// the probe only fits if the signature or referrer was left uncounted.
+				probe := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+				slack := probe.ConfigDescriptor.Size + 10 + 16
+
+				baseURL, stop := startByteQuotaServer(t, baseSize+extraSize+slack)
+				defer stop()
+
+				So(UploadImage(base, baseURL, "signed", "v1"), ShouldBeNil)
+				So(pushImageStatus(t, baseURL, ref, extra), ShouldEqual, http.StatusCreated)
+
+				So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual,
+					http.StatusRequestEntityTooLarge)
+
+				resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/" + extra.DigestStr())
+				So(err, ShouldBeNil)
+				So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+				So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusCreated)
+			})
+		})
+	}
+}
+
+// A legacy cosign signature tag holds one signature: pushing another under the same tag replaces
+// the stored one, so the quota projection must not charge both.
+func TestRepoByteQuotaReplacesCosignTagSignature(t *testing.T) {
+	Convey("Given a tagged image signed under its legacy cosign tag", t, func() {
+		subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		layer := bytes.Repeat([]byte("s"), 4096)
+		first := CreateImageWith().LayerBlobs([][]byte{layer}).EmptyConfig().
+			Subject(subject.DescriptorRef()).Build()
+		// Same blobs, so only the manifest differs and the blob upload check is not involved.
+		second := CreateImageWith().LayerBlobs([][]byte{layer}).EmptyConfig().
+			Subject(subject.DescriptorRef()).Annotations(map[string]string{"replaced": "true"}).Build()
+		ref := "sha256-" + subject.Digest().Encoded() + ".sig"
+
+		// Room for one signature manifest, not for both.
+		baseURL, stop := startByteQuotaServer(t, int64(subject.Size())+int64(max(first.Size(), second.Size()))+8)
+		defer stop()
+
+		So(UploadImage(subject, baseURL, "signed", "v1"), ShouldBeNil)
+		So(pushImageStatus(t, baseURL, ref, first), ShouldEqual, http.StatusCreated)
+
+		Convey("A new signature under the same tag replaces the old one", func() {
+			So(pushImageStatus(t, baseURL, ref, second), ShouldEqual, http.StatusCreated)
+		})
+	})
+}
+
+// A notation signature pushed under a legacy cosign tag is still a notation signature: it is
+// added to the subject's notation list and does not replace the cosign signature under that tag,
+// so the projection must charge both.
+func TestRepoByteQuotaChargesNotationSignatureUnderCosignTag(t *testing.T) {
+	Convey("Given a tagged image signed under its legacy cosign tag", t, func() {
+		subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		layer := bytes.Repeat([]byte("s"), 4096)
+		cosignSig := CreateImageWith().LayerBlobs([][]byte{layer}).EmptyConfig().
+			Subject(subject.DescriptorRef()).Build()
+		// Same blobs, so only the manifest differs and the blob upload check is not involved.
+		notationSig := CreateImageWith().LayerBlobs([][]byte{layer}).EmptyConfig().
+			Subject(subject.DescriptorRef()).ArtifactType(zcommon.ArtifactTypeNotation).Build()
+		ref := "sha256-" + subject.Digest().Encoded() + ".sig"
+
+		// Room for one signature manifest, not for both.
+		baseURL, stop := startByteQuotaServer(t,
+			int64(subject.Size())+int64(max(cosignSig.Size(), notationSig.Size()))+8)
+		defer stop()
+
+		So(UploadImage(subject, baseURL, "signed", "v1"), ShouldBeNil)
+		So(pushImageStatus(t, baseURL, ref, cosignSig), ShouldEqual, http.StatusCreated)
+
+		Convey("A notation signature under the same tag is charged on top of it", func() {
+			So(pushImageStatus(t, baseURL, ref, notationSig), ShouldEqual,
+				http.StatusRequestEntityTooLarge)
+		})
+	})
+}
+
+// A manifest can list another manifest of the repository as a layer or config, at its real size.
+// Recording that descriptor must not replace the other manifest's record, or its config and layers
+// drop out of the repository size and later pushes get past maxRepoBytes.
+func TestRepoByteQuotaKeepsManifestReusedAsLayer(t *testing.T) {
+	cases := []struct {
+		name string
+		ref  func(subject Image) string
+		with func(builder ManifestBuilder, subject Image) ManifestBuilder
+	}{
+		{"cosign tag signature", func(subject Image) string {
+			return "sha256-" + subject.Digest().Encoded() + ".sig"
+		}, func(builder ManifestBuilder, subject Image) ManifestBuilder {
+			return builder.Subject(subject.DescriptorRef())
+		}},
+		{"tagged image", func(Image) string {
+			return "reuser"
+		}, func(builder ManifestBuilder, _ Image) ManifestBuilder {
+			return builder
+		}},
+	}
+
+	for _, testCase := range cases {
+		Convey("Given a tagged image and a "+testCase.name+" whose layer is that image's manifest", t, func() {
+			subject := CreateImageWith().RandomLayers(1, 4096).RandomConfig().Build()
+			reuser := testCase.with(CreateImageWith().LayerBlobs([][]byte{subject.ManifestDescriptor.Data}).
+				EmptyConfig(), subject).Build()
+			probe := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+
+			// Room for the subject, the reuser's own manifest and config, and the probe's blobs, but
+			// not for the probe's manifest: the probe only fits if the subject's blobs stopped counting.
+			limit := int64(subject.Size()) + int64(len(reuser.ManifestDescriptor.Data)) +
+				reuser.ConfigDescriptor.Size + probe.ConfigDescriptor.Size + 10 + 16
+
+			baseURL, stop := startByteQuotaServer(t, limit)
+			defer stop()
+
+			So(UploadImage(subject, baseURL, "signed", "v1"), ShouldBeNil)
+			So(pushImageStatus(t, baseURL, testCase.ref(subject), reuser), ShouldEqual, http.StatusCreated)
+
+			So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+		})
+	}
+}
+
+// Deleting the last tag of a manifest that a tagged index lists keeps the manifest in storage
+// (untagged in index.json and referenced by the index), and GC keeps its signature with it, so the
+// signature must stay charged.
+func TestRepoByteQuotaChargesSignatureOfIndexChildAfterItsTagIsRemoved(t *testing.T) {
+	Convey("Given a signed manifest tagged directly and through a tagged index", t, func() {
+		child := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		index := CreateMultiarchWith().Images([]Image{child}).Build()
+		signature := CreateImageWith().RandomLayers(1, 4096).EmptyConfig().
+			Subject(child.DescriptorRef()).Build()
+		probe := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+
+		// Room for the probe's blobs, but not its manifest: the probe only fits once the
+		// signature stops counting.
+		limit := int64(child.Size()) + index.IndexDescriptor.Size + int64(signature.Size()) +
+			probe.ConfigDescriptor.Size + 10 + 16
+
+		baseURL, stop := startByteQuotaServer(t, limit)
+		defer stop()
+
+		So(UploadImage(child, baseURL, "signed", "child"), ShouldBeNil)
+		So(UploadMultiarchImage(index, baseURL, "signed", "index"), ShouldBeNil)
+		So(pushImageStatus(t, baseURL, "sha256-"+child.Digest().Encoded()+".sig", signature),
+			ShouldEqual, http.StatusCreated)
+		So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+
+		Convey("Removing the child's own tag leaves the signature charged", func() {
+			resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/child")
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+			So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+		})
+	})
+}
+
+// Deleting the last tag of a manifest with a subject leaves it in storage, untagged, and GC keeps it
+// as a referrer while the subject exists, so it must stay charged until it is deleted by digest.
+// Otherwise pushing attachments under a tag and then untagging them stores bytes beyond maxRepoBytes.
+func TestRepoByteQuotaChargesReferrerAfterItsLastTagIsRemoved(t *testing.T) {
+	byTag := func(Image) string { return "attachment" }
+
+	cases := []struct {
+		name string
+		ref  func(subject Image) string
+		with func(builder ManifestBuilder) ManifestBuilder
+	}{
+		{"referrer", byTag, func(builder ManifestBuilder) ManifestBuilder {
+			return builder.ArtifactType("application/vnd.example.sbom")
+		}},
+		{"notation signature", byTag, func(builder ManifestBuilder) ManifestBuilder {
+			return builder.ArtifactType(zcommon.ArtifactTypeNotation)
+		}},
+		{"cosign referrer signature", byTag, func(builder ManifestBuilder) ManifestBuilder {
+			return builder.ArtifactType(zcommon.ArtifactTypeCosign)
+		}},
+		{"referrer under a cosign signature tag", func(subject Image) string {
+			return "sha256-" + subject.Digest().Encoded() + ".sig"
+		}, func(builder ManifestBuilder) ManifestBuilder {
+			return builder
+		}},
+	}
+
+	for _, testCase := range cases {
+		Convey("Given a tagged image and a "+testCase.name+" pushed under a tag", t, func() {
+			subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+			attachment := testCase.with(CreateImageWith().RandomLayers(1, 4096).EmptyConfig().
+				Subject(subject.DescriptorRef())).Build()
+			probe := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+
+			// Room for the probe's blobs, but not its manifest: the probe only fits once the
+			// attachment stops counting.
+			limit := int64(subject.Size()) + int64(attachment.Size()) + probe.ConfigDescriptor.Size + 10 + 16
+
+			baseURL, stop := startByteQuotaServer(t, limit)
+			defer stop()
+
+			So(UploadImage(subject, baseURL, "signed", "v1"), ShouldBeNil)
+			So(pushImageStatus(t, baseURL, testCase.ref(subject), attachment), ShouldEqual, http.StatusCreated)
+			So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+
+			resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/" + testCase.ref(subject))
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+			// Still stored, and still listed as a referrer of the subject.
+			resp, err = resty.R().Get(baseURL + "/v2/signed/referrers/" + subject.DigestStr())
+			So(err, ShouldBeNil)
+			So(string(resp.Body()), ShouldContainSubstring, attachment.DigestStr())
+
+			So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+
+			Convey("Deleting it by digest frees its bytes", func() {
+				resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/" + attachment.DigestStr())
+				So(err, ShouldBeNil)
+				So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+				So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusCreated)
+			})
+		})
+	}
+}
+
+// A delete by digest removes a manifest under every tag. A tag-form signature also pushed
+// under an ordinary tag must lose that tag in MetaDB too, or its blobs stay charged.
+func TestRepoByteQuotaDigestDeleteOfSignatureDropsItsTags(t *testing.T) {
+	Convey("Given a cosign tag signature also pushed under an ordinary tag", t, func() {
+		subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		signature := CreateImageWith().RandomLayers(1, 4096).EmptyConfig().
+			Subject(subject.DescriptorRef()).Build()
+		probe := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		slack := probe.ConfigDescriptor.Size + 10 + 16
+
+		baseURL, stop := startByteQuotaServer(t, int64(subject.Size())+int64(signature.Size())+slack)
+		defer stop()
+
+		So(UploadImage(subject, baseURL, "signed", "v1"), ShouldBeNil)
+		So(pushImageStatus(t, baseURL, "sha256-"+subject.Digest().Encoded()+".sig", signature),
+			ShouldEqual, http.StatusCreated)
+		So(pushImageStatus(t, baseURL, "alias", signature), ShouldEqual, http.StatusCreated)
+		So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusRequestEntityTooLarge)
+
+		resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/" + signature.DigestStr())
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+		resp, err = resty.R().Get(baseURL + "/v2/signed/tags/list")
+		So(err, ShouldBeNil)
+		So(string(resp.Body()), ShouldNotContainSubstring, "alias")
+
+		So(pushImageStatus(t, baseURL, "probe", probe), ShouldEqual, http.StatusCreated)
+	})
+}
+
+// TestRepoByteQuotaChargesSignaturePushedBeforeSubject covers the other push order: a
+// signature whose subject is not tagged yet is not charged (like any untagged manifest, GC reclaims it per
+// retention policy), but it must be charged once its subject is tagged, so the subject push is checked
+// against both.
+func TestRepoByteQuotaChargesSignaturePushedBeforeSubject(t *testing.T) {
+	Convey("Given a cosign tag signature pushed before the image it signs", t, func() {
+		subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		signature := CreateImageWith().RandomLayers(1, 4096).EmptyConfig().Build()
+		ref := "sha256-" + subject.Digest().Encoded() + ".sig"
+
+		// Each fits on its own, both together do not.
+		baseURL, stop := startByteQuotaServer(t, int64(subject.Size())+int64(signature.Size())-1)
+		defer stop()
+
+		So(pushImageStatus(t, baseURL, ref, signature), ShouldEqual, http.StatusCreated)
+		So(pushImageStatus(t, baseURL, "v1", subject), ShouldEqual, http.StatusRequestEntityTooLarge)
+
+		Convey("Deleting the signature makes room for the subject", func() {
+			resp, err := resty.R().Delete(baseURL + "/v2/signed/manifests/" + signature.DigestStr())
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
+
+			So(pushImageStatus(t, baseURL, "v1", subject), ShouldEqual, http.StatusCreated)
 		})
 	})
 }

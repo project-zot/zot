@@ -827,7 +827,7 @@ func (bdw *BoltDB) GetRepoMeta(ctx context.Context, repo string) (mTypes.RepoMet
 }
 
 func (bdw *BoltDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string,
-	imageMeta mTypes.ImageMeta,
+	subject godigest.Digest, imageMeta mTypes.ImageMeta,
 ) (int64, int64, error) {
 	var current, projected int64
 
@@ -844,7 +844,7 @@ func (bdw *BoltDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, re
 		}
 
 		var projectErr error
-		current, projected, projectErr = common.ProjectRepoSize(repoMeta, repoBlobs, references, imageMeta)
+		current, projected, projectErr = common.ProjectRepoSize(repoMeta, repoBlobs, references, subject, imageMeta)
 		if projectErr != nil {
 			return projectErr
 		}
@@ -1027,97 +1027,32 @@ func (bdw *BoltDB) AddManifestSignature(repo string, signedManifestDigest godige
 ) error {
 	err := bdw.DB.Update(func(tx *bbolt.Tx) error {
 		repoMetaBuck := tx.Bucket([]byte(RepoMetaBuck))
+		repoBlobsBuck := tx.Bucket([]byte(RepoBlobsBuck))
 
-		repoMetaBlob := repoMetaBuck.Get([]byte(repo))
-
-		if len(repoMetaBlob) == 0 {
-			var err error
-			// create a new object
-			repoMeta := proto_go.RepoMeta{
-				Name: repo,
-				Tags: map[string]*proto_go.TagDescriptor{"": {}},
-				Signatures: map[string]*proto_go.ManifestSignatures{
-					signedManifestDigest.String(): {
-						Map: map[string]*proto_go.SignaturesInfo{
-							sigMeta.SignatureType: {
-								List: []*proto_go.SignatureInfo{
-									{
-										SignatureManifestDigest: sigMeta.SignatureDigest,
-										LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-									},
-								},
-							},
-						},
-					},
-				},
-				Referrers:  map[string]*proto_go.ReferrersInfo{"": {}},
-				Statistics: map[string]*proto_go.DescriptorStatistics{"": {}},
-			}
-
-			repoMetaBlob, err = proto.Marshal(&repoMeta)
-			if err != nil {
-				return err
-			}
-
-			return repoMetaBuck.Put([]byte(repo), repoMetaBlob)
-		}
-
-		protoRepoMeta, err := unmarshalProtoRepoMeta(repo, repoMetaBlob)
+		repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBuck.Get([]byte(repo)))
 		if err != nil {
 			return err
 		}
 
-		var (
-			manifestSignatures *proto_go.ManifestSignatures
-			found              bool
-		)
+		repoMetaBlob := repoMetaBuck.Get([]byte(repo))
 
-		if manifestSignatures, found = protoRepoMeta.Signatures[signedManifestDigest.String()]; !found {
-			manifestSignatures = &proto_go.ManifestSignatures{Map: map[string]*proto_go.SignaturesInfo{"": {}}}
-		}
+		protoRepoMeta := common.NewSignatureRepoMeta(repo)
 
-		signatureSlice := &proto_go.SignaturesInfo{List: []*proto_go.SignatureInfo{}}
-		if sigSlice, found := manifestSignatures.Map[sigMeta.SignatureType]; found {
-			signatureSlice = sigSlice
-		}
-
-		if !common.ProtoSignatureAlreadyExists(signatureSlice.List, sigMeta) {
-			switch sigMeta.SignatureType {
-			case zcommon.NotationSignature:
-				signatureSlice.List = append(signatureSlice.List, &proto_go.SignatureInfo{
-					SignatureManifestDigest: sigMeta.SignatureDigest,
-					LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-				})
-			case zcommon.CosignSignature:
-				newCosignSig := &proto_go.SignatureInfo{
-					SignatureManifestDigest: sigMeta.SignatureDigest,
-					LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-				}
-
-				if zcommon.IsCosignSignature(sigMeta.SignatureTag) {
-					// the entry for "sha256-{digest}.sig" signatures should be overwritten if
-					// it exists or added on the first position if it doesn't exist
-					if len(signatureSlice.GetList()) == 0 {
-						signatureSlice.List = []*proto_go.SignatureInfo{newCosignSig}
-					} else {
-						signatureSlice.List[0] = newCosignSig
-					}
-				} else {
-					// the first position should be reserved for "sha256-{digest}.sig" signatures
-					if len(signatureSlice.GetList()) == 0 {
-						signatureSlice.List = []*proto_go.SignatureInfo{{
-							SignatureManifestDigest: "",
-							LayersInfo:              []*proto_go.LayersInfo{},
-						}}
-					}
-
-					signatureSlice.List = append(signatureSlice.List, newCosignSig)
-				}
+		if len(repoMetaBlob) != 0 {
+			if protoRepoMeta, err = unmarshalProtoRepoMeta(repo, repoMetaBlob); err != nil {
+				return err
 			}
 		}
 
-		manifestSignatures.Map[sigMeta.SignatureType] = signatureSlice
-		protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
+		common.AddSignatureToRepoMeta(protoRepoMeta, signedManifestDigest, sigMeta)
+
+		// Record the signature blobs and recount Size: a signed manifest's signatures are kept
+		// as long as it is, so they count toward maxRepoBytes.
+		common.AddSignatureToRepoBlobs(protoRepoMeta, repoBlobs, sigMeta.ImageMeta)
+
+		if err := setProtoRepoBlobs(repoBlobs, repoBlobsBuck); err != nil {
+			return err
+		}
 
 		return setProtoRepoMeta(protoRepoMeta, repoMetaBuck)
 	})
@@ -1130,6 +1065,7 @@ func (bdw *BoltDB) DeleteSignature(repo string, signedManifestDigest godigest.Di
 ) error {
 	err := bdw.DB.Update(func(tx *bbolt.Tx) error {
 		repoMetaBuck := tx.Bucket([]byte(RepoMetaBuck))
+		repoBlobsBuck := tx.Bucket([]byte(RepoBlobsBuck))
 
 		repoMetaBlob := repoMetaBuck.Get([]byte(repo))
 		if len(repoMetaBlob) == 0 {
@@ -1164,6 +1100,15 @@ func (bdw *BoltDB) DeleteSignature(repo string, signedManifestDigest godigest.Di
 		manifestSignatures.Map[sigMeta.SignatureType] = &proto_go.SignaturesInfo{List: newSignatureSlice}
 
 		protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
+
+		// The signature no longer counts toward Size; its blob entries are pruned by the next
+		// RemoveImageFromRepoMeta.
+		repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBuck.Get([]byte(repo)))
+		if err != nil {
+			return err
+		}
+
+		common.RecalculateRepoAggregates(protoRepoMeta, repoBlobs)
 
 		return setProtoRepoMeta(protoRepoMeta, repoMetaBuck)
 	})
@@ -1485,29 +1430,7 @@ func (bdw *BoltDB) RemoveRepoReference(repo, reference string, manifestDigest go
 		// Remove Referrers
 		if subject := mConvert.GetImageSubject(protoImageMeta); subject != nil {
 			referredDigest := subject.Digest.String()
-			refInfo := &proto_go.ReferrersInfo{}
-
-			if protoRepoMeta.Referrers[referredDigest] != nil {
-				refInfo = protoRepoMeta.Referrers[referredDigest]
-			}
-
-			referrers := refInfo.List
-
-			for i := range referrers {
-				if referrers[i].Digest == manifestDigest.String() {
-					referrers[i].Count -= 1
-
-					if referrers[i].Count == 0 || common.ReferenceIsDigest(reference) {
-						referrers = append(referrers[:i], referrers[i+1:]...)
-					}
-
-					break
-				}
-			}
-
-			refInfo.List = referrers
-
-			protoRepoMeta.Referrers[referredDigest] = refInfo
+			common.RemoveReferrerOfRemovedReference(protoRepoMeta, referredDigest, reference, manifestDigest)
 		}
 
 		if !common.ReferenceIsDigest(reference) {
@@ -1521,27 +1444,6 @@ func (bdw *BoltDB) RemoveRepoReference(repo, reference string, manifestDigest go
 			}
 		}
 
-		// No remaining tag points at this digest. Signatures and referrers are
-		// deleted either way. Statistics stay when reference is a tag, because that
-		// caller left the manifest in the index. They are deleted when reference is
-		// a digest, because the manifest itself is gone.
-		var foundTag bool
-
-		for _, desc := range protoRepoMeta.Tags {
-			if desc.Digest == manifestDigest.String() {
-				foundTag = true
-			}
-		}
-
-		if !foundTag {
-			if common.ReferenceIsDigest(reference) {
-				delete(protoRepoMeta.Statistics, manifestDigest.String())
-			}
-
-			delete(protoRepoMeta.Signatures, manifestDigest.String())
-			delete(protoRepoMeta.Referrers, manifestDigest.String())
-		}
-
 		repoBlobsBytes := repoBlobsBuck.Get([]byte(protoRepoMeta.Name))
 
 		repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBytes)
@@ -1553,6 +1455,10 @@ func (bdw *BoltDB) RemoveRepoReference(repo, reference string, manifestDigest go
 		if err != nil {
 			return err
 		}
+
+		// After the tags are gone and before RemoveImageFromRepoMeta prunes the blob records the
+		// reachability walk needs.
+		common.RemoveAttachmentsOfRemovedReference(protoRepoMeta, repoBlobs, reference, manifestDigest)
 
 		protoRepoMeta, repoBlobs = common.RemoveImageFromRepoMeta(protoRepoMeta, repoBlobs, reference)
 

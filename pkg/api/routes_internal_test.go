@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gorilla/mux"
 	godigest "github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/require"
 
@@ -287,7 +289,7 @@ func TestUpdateManifestQuotaProjectionFailureFailsClosed(t *testing.T) {
 		Config: conf,
 		Log:    log.NewTestLogger(),
 		MetaDB: mocks.MetaDBMock{
-			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, mTypes.ImageMeta) (int64, int64, error) {
+			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, godigest.Digest, mTypes.ImageMeta) (int64, int64, error) {
 				return 0, 0, projectionErr
 			},
 		},
@@ -319,7 +321,7 @@ func TestCheckRepoByteQuotaInvalidMetadataFailsClosed(t *testing.T) {
 		Config: conf,
 		Log:    log.NewTestLogger(),
 		MetaDB: mocks.MetaDBMock{
-			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, mTypes.ImageMeta) (int64, int64, error) {
+			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, godigest.Digest, mTypes.ImageMeta) (int64, int64, error) {
 				return 0, 0, zerr.ErrInvalidRepoSize
 			},
 		},
@@ -349,7 +351,7 @@ func TestCheckRepoByteQuotaExceededMapsTo413(t *testing.T) {
 		Config: conf,
 		Log:    log.NewTestLogger(),
 		MetaDB: mocks.MetaDBMock{
-			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, mTypes.ImageMeta) (int64, int64, error) {
+			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, godigest.Digest, mTypes.ImageMeta) (int64, int64, error) {
 				return 10, 20, nil
 			},
 		},
@@ -964,7 +966,7 @@ func TestDeleteManifestHoldsRepoByteQuotaLock(t *testing.T) {
 		Config: conf,
 		Log:    log.NewTestLogger(),
 		MetaDB: mocks.MetaDBMock{
-			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, mTypes.ImageMeta) (int64, int64, error) {
+			GetRepoSizeWithCandidateFn: func(context.Context, string, []string, godigest.Digest, mTypes.ImageMeta) (int64, int64, error) {
 				close(projectionStarted)
 
 				return 0, 0, nil
@@ -1528,4 +1530,103 @@ func TestResolveBlobPresenceUserMayMountError(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, ok)
 	require.Equal(t, int64(-1), size)
+}
+
+// TestDeleteManifestByDigestRollbackRestoresTags covers a delete by digest whose MetaDB update
+// fails after the image store removed the manifest under every tag: the restore must put back the
+// tags MetaDB still records, or tag pulls fail while MetaDB still lists them.
+func TestDeleteManifestByDigestRollbackRestoresTags(t *testing.T) {
+	errMetaDB := errors.New("metadb unavailable")
+
+	for _, testCase := range []struct {
+		name         string
+		recordedTags []string // tags MetaDB maps to the deleted manifest
+		readErr      error    // GetRepoMeta error
+		wantTags     []string
+		lostTags     []string
+	}{
+		{name: "reference removal fails", recordedTags: []string{"v1", "v2"}, wantTags: []string{"v1", "v2"}},
+		// the store then serves what MetaDB records
+		{
+			name: "a tag only the index lists is not restored", recordedTags: []string{"v1"},
+			wantTags: []string{"v1"}, lostTags: []string{"v2"},
+		},
+		// the tags are unknown, so only the manifest comes back
+		{name: "metadb read fails", readErr: errMetaDB, lostTags: []string{"v1", "v2"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := local.NewImageStore(t.TempDir(), false, false, log.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+
+			configBlob := []byte("{}")
+			layer := []byte("layer")
+
+			for _, blob := range [][]byte{configBlob, layer} {
+				_, _, err := store.FullBlobUpload(ctx, "repo", bytes.NewReader(blob), godigest.FromBytes(blob))
+				require.NoError(t, err)
+			}
+
+			manifestBlob, err := json.Marshal(ispec.Manifest{
+				Versioned: specs.Versioned{SchemaVersion: 2},
+				MediaType: ispec.MediaTypeImageManifest,
+				Config: ispec.Descriptor{
+					MediaType: ispec.MediaTypeImageConfig, Digest: godigest.FromBytes(configBlob), Size: int64(len(configBlob)),
+				},
+				Layers: []ispec.Descriptor{{
+					MediaType: ispec.MediaTypeImageLayer, Digest: godigest.FromBytes(layer), Size: int64(len(layer)),
+				}},
+			})
+			require.NoError(t, err)
+
+			manifestDigest := godigest.FromBytes(manifestBlob)
+
+			for _, tag := range []string{"v1", "v2"} {
+				_, _, err := store.PutImageManifest(ctx, "repo", tag, ispec.MediaTypeImageManifest, manifestBlob, nil)
+				require.NoError(t, err)
+			}
+
+			conf := config.New()
+			handler := &RouteHandler{c: &Controller{
+				Config:          conf,
+				Log:             log.NewTestLogger(),
+				MetaDB: mocks.MetaDBMock{
+					GetRepoMetaFn: func(context.Context, string) (mTypes.RepoMeta, error) {
+						repoMeta := mTypes.RepoMeta{Name: "repo", Tags: map[mTypes.Tag]mTypes.Descriptor{}}
+						for _, tag := range testCase.recordedTags {
+							repoMeta.Tags[tag] = mTypes.Descriptor{Digest: manifestDigest.String()}
+						}
+
+						return repoMeta, testCase.readErr
+					},
+					RemoveRepoReferenceFn: func(string, string, godigest.Digest) error {
+						return errMetaDB
+					},
+				},
+				StoreController: storage.StoreController{DefaultStore: store},
+			}}
+
+			request := httptest.NewRequest(http.MethodDelete, "/v2/repo/manifests/"+manifestDigest.String(), nil)
+			request = mux.SetURLVars(request, map[string]string{"name": "repo", "reference": manifestDigest.String()})
+			response := httptest.NewRecorder()
+
+			handler.DeleteManifest(response, request)
+
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+
+			_, _, _, err = store.GetImageManifest("repo", manifestDigest.String())
+			require.NoError(t, err)
+
+			for _, tag := range testCase.wantTags {
+				_, digest, _, err := store.GetImageManifest("repo", tag)
+				require.NoError(t, err, tag)
+				require.Equal(t, manifestDigest, digest)
+			}
+
+			for _, tag := range testCase.lostTags {
+				_, _, _, err := store.GetImageManifest("repo", tag)
+				require.ErrorIs(t, err, zerr.ErrManifestNotFound, tag)
+			}
+		})
+	}
 }

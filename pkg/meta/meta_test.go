@@ -867,7 +867,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			firstMeta := first.AsImageMeta()
 			firstSize := first.ManifestDescriptor.Size + first.ConfigDescriptor.Size + 2*10
 
-			current, projected, err := metaDB.GetRepoSizeWithCandidate(ctx, repo, []string{"latest"}, firstMeta)
+			current, projected, err := metaDB.GetRepoSizeWithCandidate(ctx, repo, []string{"latest"}, "", firstMeta)
 			So(err, ShouldBeNil)
 			So(current, ShouldEqual, 0)
 			So(projected, ShouldEqual, firstSize)
@@ -881,7 +881,7 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			secondMeta := second.AsImageMeta()
 			secondProjected := firstSize + second.ManifestDescriptor.Size + second.ConfigDescriptor.Size
 
-			current, projected, err = metaDB.GetRepoSizeWithCandidate(ctx, repo, []string{"second"}, secondMeta)
+			current, projected, err = metaDB.GetRepoSizeWithCandidate(ctx, repo, []string{"second"}, "", secondMeta)
 			So(err, ShouldBeNil)
 			So(current, ShouldEqual, firstSize)
 			So(projected, ShouldEqual, secondProjected)
@@ -889,6 +889,116 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
 			So(err, ShouldBeNil)
 			So(repoMeta.Size, ShouldEqual, firstSize)
+		})
+
+		Convey("Signatures count toward Size while their subject is tagged", func() {
+			// Regression: signature layers used to bypass maxRepoBytes.
+			img := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+			imgSize := img.ManifestDescriptor.Size + img.ConfigDescriptor.Size + 10
+
+			sig := CreateImageWith().RandomLayers(1, 4096).EmptyConfig().Subject(img.DescriptorRef()).
+				ArtifactType(zcommon.ArtifactTypeCosign).Build()
+			sigImageMeta := sig.AsImageMeta()
+			sigSize := sig.ManifestDescriptor.Size + sig.ConfigDescriptor.Size + 4096
+			sigMeta := mTypes.SignatureMetadata{
+				SignatureType:   zcommon.CosignSignature,
+				SignatureDigest: sig.DigestStr(),
+				ImageMeta:       &sigImageMeta,
+			}
+
+			Convey("signature of an index child stays counted after the child's last tag is removed", func() {
+				repo := "signed-index-child"
+				index := CreateMultiarchWith().Images([]Image{img}).Build()
+
+				So(metaDB.SetRepoReference(ctx, repo, "child", img.AsImageMeta()), ShouldBeNil)
+				So(metaDB.SetRepoReference(ctx, repo, "index", index.AsImageMeta()), ShouldBeNil)
+				So(metaDB.AddManifestSignature(repo, img.Digest(), sigMeta), ShouldBeNil)
+
+				repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				sizeWithSignature := repoMeta.Size
+
+				// The index still lists the manifest, so storage and GC keep it and its signature.
+				So(metaDB.RemoveRepoReference(repo, "child", img.Digest()), ShouldBeNil)
+
+				repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Signatures, ShouldContainKey, img.DigestStr())
+				So(repoMeta.Size, ShouldEqual, sizeWithSignature)
+
+				Convey("a manifest no tagged index lists loses its signature with its last tag", func() {
+					solo := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+					soloSig := CreateImageWith().RandomLayers(1, 64).EmptyConfig().Subject(solo.DescriptorRef()).
+						ArtifactType(zcommon.ArtifactTypeCosign).Build()
+					soloSigImageMeta := soloSig.AsImageMeta()
+
+					So(metaDB.SetRepoReference(ctx, repo, "solo", solo.AsImageMeta()), ShouldBeNil)
+					So(metaDB.AddManifestSignature(repo, solo.Digest(), mTypes.SignatureMetadata{
+						SignatureType:   zcommon.CosignSignature,
+						SignatureDigest: soloSig.DigestStr(),
+						ImageMeta:       &soloSigImageMeta,
+					}), ShouldBeNil)
+
+					So(metaDB.RemoveRepoReference(repo, "solo", solo.Digest()), ShouldBeNil)
+
+					repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+					So(err, ShouldBeNil)
+					So(repoMeta.Signatures, ShouldNotContainKey, solo.DigestStr())
+					So(repoMeta.Size, ShouldEqual, sizeWithSignature)
+				})
+
+				Convey("a delete by digest still drops the signature", func() {
+					So(metaDB.RemoveRepoReference(repo, img.DigestStr(), img.Digest()), ShouldBeNil)
+
+					repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+					So(err, ShouldBeNil)
+					So(repoMeta.Signatures, ShouldNotContainKey, img.DigestStr())
+				})
+			})
+
+			Convey("signature pushed after its subject is tagged", func() {
+				repo := "signed-after-tag"
+				So(metaDB.SetRepoReference(ctx, repo, "latest", img.AsImageMeta()), ShouldBeNil)
+
+				current, projected, err := metaDB.GetRepoSizeWithCandidate(ctx, repo, nil, img.Digest(),
+					sigImageMeta)
+				So(err, ShouldBeNil)
+				So(current, ShouldEqual, imgSize)
+				So(projected, ShouldEqual, imgSize+sigSize)
+
+				So(metaDB.AddManifestSignature(repo, img.Digest(), sigMeta), ShouldBeNil)
+
+				repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Size, ShouldEqual, imgSize+sigSize)
+
+				So(metaDB.DeleteSignature(repo, img.Digest(), sigMeta), ShouldBeNil)
+
+				repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Size, ShouldEqual, imgSize)
+			})
+
+			Convey("signature pushed before its subject is tagged", func() {
+				repo := "signed-before-tag"
+				So(metaDB.AddManifestSignature(repo, img.Digest(), sigMeta), ShouldBeNil)
+
+				repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Size, ShouldEqual, 0)
+
+				current, projected, err := metaDB.GetRepoSizeWithCandidate(ctx, repo, []string{"latest"}, "",
+					img.AsImageMeta())
+				So(err, ShouldBeNil)
+				So(current, ShouldEqual, 0)
+				So(projected, ShouldEqual, imgSize+sigSize)
+
+				So(metaDB.SetRepoReference(ctx, repo, "latest", img.AsImageMeta()), ShouldBeNil)
+
+				repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+				So(err, ShouldBeNil)
+				So(repoMeta.Size, ShouldEqual, imgSize+sigSize)
+			})
 		})
 
 		Convey("GetRepoSizeWithBlobCandidate projects new digests and reuses known ones", func() {
@@ -2055,6 +2165,109 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				ShouldResemble, "sig-digest")
 			So(repoMeta.Signatures[image1.Digest.String()]["cosign"][1].SignatureManifestDigest,
 				ShouldResemble, "sbom-digest")
+		})
+
+		// A referrer stays in storage without its tags while its subject exists, and so do its own
+		// signatures: removing its last tag must keep them recorded, so they are charged once the
+		// subject is tagged again.
+		Convey("Test RemoveRepoReference keeps the signatures of a referrer whose last tag is removed", func() {
+			repo := "nested-attachments"
+			subject := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+			referrer := CreateImageWith().RandomLayers(1, 64).EmptyConfig().Subject(subject.DescriptorRef()).
+				ArtifactType("application/vnd.example.sbom").Build()
+			signature := CreateImageWith().RandomLayers(1, 4096).EmptyConfig().Subject(referrer.DescriptorRef()).
+				ArtifactType(zcommon.ArtifactTypeCosign).Build()
+			signatureImageMeta := signature.AsImageMeta()
+
+			So(metaDB.SetRepoReference(ctx, repo, subject.DigestStr(), subject.AsImageMeta()), ShouldBeNil)
+			So(metaDB.SetRepoReference(ctx, repo, "sbom", referrer.AsImageMeta()), ShouldBeNil)
+			So(metaDB.AddManifestSignature(repo, referrer.Digest(), mTypes.SignatureMetadata{
+				SignatureType:   zcommon.CosignSignature,
+				SignatureDigest: signature.DigestStr(),
+				ImageMeta:       &signatureImageMeta,
+			}), ShouldBeNil)
+
+			So(metaDB.RemoveRepoReference(repo, "sbom", referrer.Digest()), ShouldBeNil)
+
+			repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+			So(err, ShouldBeNil)
+			So(repoMeta.Signatures, ShouldContainKey, referrer.DigestStr())
+
+			So(metaDB.SetRepoReference(ctx, repo, "latest", subject.AsImageMeta()), ShouldBeNil)
+
+			repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+			So(err, ShouldBeNil)
+			// the referrer and the signature share the empty config blob, counted once
+			So(repoMeta.Size, ShouldEqual,
+				int64(subject.Size()+referrer.Size()+signature.Size())-signature.ConfigDescriptor.Size)
+		})
+
+		// Slot 0 of the cosign list is the legacy .sig signature's, which a later one replaces. A cosign
+		// referrer that is the first record of a new repository must not be put there, or a .sig push
+		// overwrites it and it is no longer listed or charged.
+		Convey("Test AddImageSignature keeps a cosign referrer that creates the repo when a .sig follows", func() {
+			repo := "new-repo"
+			subject := CreateRandomImage().AsImageMeta()
+
+			err := metaDB.AddManifestSignature(repo, subject.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    "",
+				SignatureDigest: "referrer-digest",
+			})
+			So(err, ShouldBeNil)
+
+			err = metaDB.AddManifestSignature(repo, subject.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    fmt.Sprintf("sha256-%s.sig", subject.Digest.Encoded()),
+				SignatureDigest: "sig-digest",
+			})
+			So(err, ShouldBeNil)
+
+			repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+			So(err, ShouldBeNil)
+
+			cosignSigs := repoMeta.Signatures[subject.Digest.String()]["cosign"]
+			So(cosignSigs, ShouldHaveLength, 2)
+			So(cosignSigs[0].SignatureManifestDigest, ShouldEqual, "sig-digest")
+			So(cosignSigs[1].SignatureManifestDigest, ShouldEqual, "referrer-digest")
+		})
+
+		// A cosign signature added again without its legacy tag is a referrer storage keeps after the
+		// .sig tag moves on: it leaves slot 0, with its layers, so the next .sig signature does not
+		// overwrite it.
+		Convey("Test AddImageSignature moves a legacy cosign signature out of slot 0 when added without its tag", func() {
+			repo := "moved-sig"
+			subject := CreateRandomImage().AsImageMeta()
+			legacyTag := fmt.Sprintf("sha256-%s.sig", subject.Digest.Encoded())
+
+			So(metaDB.SetRepoReference(ctx, repo, "latest", subject), ShouldBeNil)
+			So(metaDB.AddManifestSignature(repo, subject.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    legacyTag,
+				SignatureDigest: "retained-digest",
+				LayersInfo:      []mTypes.LayerInfo{{LayerDigest: "retained-layer"}},
+			}), ShouldBeNil)
+
+			So(metaDB.AddManifestSignature(repo, subject.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureDigest: "retained-digest",
+			}), ShouldBeNil)
+
+			So(metaDB.AddManifestSignature(repo, subject.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    legacyTag,
+				SignatureDigest: "replacement-digest",
+			}), ShouldBeNil)
+
+			repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+			So(err, ShouldBeNil)
+
+			cosignSigs := repoMeta.Signatures[subject.Digest.String()]["cosign"]
+			So(cosignSigs, ShouldHaveLength, 2)
+			So(cosignSigs[0].SignatureManifestDigest, ShouldEqual, "replacement-digest")
+			So(cosignSigs[1].SignatureManifestDigest, ShouldEqual, "retained-digest")
+			So(cosignSigs[1].LayersInfo, ShouldHaveLength, 1)
+			So(cosignSigs[1].LayersInfo[0].LayerDigest, ShouldEqual, "retained-layer")
 		})
 
 		Convey("Test RefreshSignaturesValidity", func() {

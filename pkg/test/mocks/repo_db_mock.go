@@ -102,7 +102,7 @@ type MetaDBMock struct {
 	GetRepoMetaFn func(ctx context.Context, repo string) (mTypes.RepoMeta, error)
 
 	GetRepoSizeWithCandidateFn func(ctx context.Context, repo string, references []string,
-		imageMeta mTypes.ImageMeta) (int64, int64, error)
+		subject godigest.Digest, imageMeta mTypes.ImageMeta) (int64, int64, error)
 
 	GetRepoSizeWithBlobCandidateFn func(ctx context.Context, repo string, digest godigest.Digest,
 		size int64) (int64, int64, error)
@@ -383,10 +383,10 @@ func (sdm MetaDBMock) GetRepoMeta(ctx context.Context, repo string) (mTypes.Repo
 }
 
 func (sdm MetaDBMock) GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string,
-	imageMeta mTypes.ImageMeta,
+	subject godigest.Digest, imageMeta mTypes.ImageMeta,
 ) (int64, int64, error) {
 	if sdm.GetRepoSizeWithCandidateFn != nil {
-		return sdm.GetRepoSizeWithCandidateFn(ctx, repo, references, imageMeta)
+		return sdm.GetRepoSizeWithCandidateFn(ctx, repo, references, subject, imageMeta)
 	}
 
 	return 0, 0, nil

@@ -233,7 +233,8 @@ func writeManifestBlobUnknown(response http.ResponseWriter, digest string) {
 		apiErr.NewErrorList(apiErr.NewError(apiErr.MANIFEST_BLOB_UNKNOWN).AddDetail(detail)))
 }
 
-// checkRepoByteQuota checks the projected tag-rooted RepoMeta.Size before the manifest is written.
+// checkRepoByteQuota checks the projected RepoMeta.Size (tagged images plus their signatures and
+// referrers) before the manifest is written.
 // It returns true when the request was rejected.
 func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request *http.Request,
 	repo, reference, mediaType string,
@@ -251,13 +252,8 @@ func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request
 		return false
 	}
 
-	references, registerByDigest, ok := quotaReferences(repo, reference, mediaType, body, extraTags)
+	references, subject, ok := quotaReferences(repo, reference, mediaType, body, extraTags)
 	if !ok {
-		return false
-	}
-
-	if !registerByDigest && len(references) == 0 {
-		// Signatures and referrers do not contribute to the tag-rooted RepoMeta.Size.
 		return false
 	}
 
@@ -285,7 +281,8 @@ func (rh *RouteHandler) checkRepoByteQuota(response http.ResponseWriter, request
 		return true
 	}
 
-	current, projected, err := rh.c.MetaDB.GetRepoSizeWithCandidate(request.Context(), repo, references, imageMeta)
+	current, projected, err := rh.c.MetaDB.GetRepoSizeWithCandidate(request.Context(), repo, references, subject,
+		imageMeta)
 	if err != nil {
 		return rh.writeRepoByteQuotaMetaError(response, repo, limit, err, "failed to project repository size for quota")
 	}
@@ -474,45 +471,99 @@ func quotaImageMeta(reference, mediaType string, body []byte) (mTypes.ImageMeta,
 	}
 }
 
-func quotaReferences(repo, reference, mediaType string, body []byte, extraTags []string) ([]string, bool, bool) {
+// quotaReferences returns the tags the candidate will be stored under and the manifest it signs or
+// refers to (subject). A legacy cosign signature tag is returned too, though it is not stored as a
+// tag, so the projection can replace the signature it overwrites. Signatures and referrers are not
+// tag roots, but GC keeps them as long as their subject, so they are charged through subject:
+// otherwise a signature or referrer layer of any size would bypass maxRepoBytes.
+func quotaReferences(repo, reference, mediaType string, body []byte, extraTags []string,
+) ([]string, godigest.Digest, bool) {
+	subject := quotaSubject(mediaType, body)
+
 	if len(extraTags) > 0 {
 		references := make([]string, 0, len(extraTags))
 		for _, tag := range extraTags {
-			isSignature, err := quotaIsImageSignature(repo, mediaType, body, tag)
+			isSignature, sigType, signedDigest, err := quotaIsImageSignature(repo, mediaType, body, tag)
 			if err != nil {
-				return nil, false, false
+				return nil, "", false
 			}
-			if !isSignature {
-				references = append(references, tag)
+
+			if isSignature {
+				subject = signedDigest
+
+				// A cosign signature under a legacy cosign tag (sha256-<digest>.sig) replaces the
+				// previous one stored under it, so ProjectRepoSize needs the tag to apply the same
+				// replacement. A notation signature under that tag is appended, as AddManifestSignature
+				// does, so the tag is left out.
+				if replacesCosignTagSignature(sigType, tag) {
+					references = append(references, tag)
+				}
+
+				continue
 			}
+
+			references = append(references, tag)
 		}
 
-		return references, false, true
+		return references, subject, true
 	}
 
-	isSignature, err := quotaIsImageSignature(repo, mediaType, body, reference)
+	isSignature, sigType, signedDigest, err := quotaIsImageSignature(repo, mediaType, body, reference)
 	if err != nil {
-		return nil, false, false
+		return nil, "", false
 	}
+
 	if isSignature {
-		return nil, false, true
+		if replacesCosignTagSignature(sigType, reference) {
+			return []string{reference}, signedDigest, true
+		}
+
+		return nil, signedDigest, true
 	}
 
 	if zcommon.IsDigest(reference) {
-		return nil, true, true
+		return nil, subject, true
 	}
 
-	return []string{reference}, false, true
+	return []string{reference}, subject, true
 }
 
-func quotaIsImageSignature(repo, mediaType string, body []byte, reference string) (bool, error) {
-	if !compat.IsImageManifestMediaType(mediaType) {
-		return false, nil
+// quotaSubject returns the subject digest of a manifest or index, if it has a valid one.
+func quotaSubject(mediaType string, body []byte) godigest.Digest {
+	if !compat.IsImageManifestMediaType(mediaType) && !compat.IsImageIndexMediaType(mediaType) {
+		return ""
 	}
 
-	isSignature, _, _, err := storage.CheckIsImageSignature(repo, body, reference)
+	var content struct {
+		Subject *ispec.Descriptor `json:"subject,omitempty"`
+	}
 
-	return isSignature, err
+	if err := json.Unmarshal(body, &content); err != nil || content.Subject == nil {
+		return ""
+	}
+
+	if content.Subject.Digest.Validate() != nil {
+		return ""
+	}
+
+	return content.Subject.Digest
+}
+
+func quotaIsImageSignature(repo, mediaType string, body []byte, reference string,
+) (bool, string, godigest.Digest, error) {
+	if !compat.IsImageManifestMediaType(mediaType) {
+		return false, "", "", nil
+	}
+
+	return storage.CheckIsImageSignature(repo, body, reference)
+}
+
+// replacesCosignTagSignature reports whether a signature of sigType pushed under tag overwrites the
+// one stored under that tag. It mirrors AddManifestSignature: only a cosign signature under a
+// legacy cosign tag does. CheckIsImageSignature classifies a notation signature by its artifact
+// type before looking at the tag, so one pushed under such a tag is appended to the notation list.
+func replacesCosignTagSignature(sigType, tag string) bool {
+	return sigType == storage.CosignType && zcommon.IsCosignSignature(tag)
 }
 
 func setupQuotaMiddleware(
