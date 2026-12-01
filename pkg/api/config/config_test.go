@@ -853,6 +853,22 @@ func TestConfig(t *testing.T) {
 		So(conf.IsFastRestartEnabled(), ShouldBeTrue)
 	})
 
+	Convey("Test IsMetaDBStartupParseBackground()", t, func() {
+		var nilConf *config.Config = nil
+
+		So(nilConf.IsMetaDBStartupParseBackground(), ShouldBeFalse)
+
+		// Default config parses storage before serving
+		conf := config.New()
+		So(conf.IsMetaDBStartupParseBackground(), ShouldBeFalse)
+
+		conf.Storage.MetaDBStartupParse = config.MetaDBStartupParseBlocking
+		So(conf.IsMetaDBStartupParseBackground(), ShouldBeFalse)
+
+		conf.Storage.MetaDBStartupParse = config.MetaDBStartupParseBackground
+		So(conf.IsMetaDBStartupParseBackground(), ShouldBeTrue)
+	})
+
 	Convey("Test IsEventRecorderEnabled()", t, func() {
 		conf := config.New()
 		extensionsConfig := conf.CopyExtensionsConfig()

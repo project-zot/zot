@@ -74,6 +74,18 @@ type Controller struct {
 	// on-demand GC of each store with GC enabled, replaced when background tasks restart on config reload
 	gcOnDemand     map[string]*gc.OnDemand
 	gcOnDemandLock sync.RWMutex
+	// metaDBParse tracks the startup storage->metaDB parse; nil when no metaDB
+	// is configured. metaDBParseCancel stops a background parse on Shutdown.
+	metaDBParse       *meta.StorageParseStatus
+	metaDBParseCancel context.CancelFunc
+}
+
+// MetaDBParseStatus reports the startup storage->metaDB parse. With
+// storage.metaDBStartupParse: background it may still be running after Init
+// returns; Ready() turns true once the metaDB holds every repo in storage.
+// Nil (treated as complete) when the controller has no metaDB.
+func (c *Controller) MetaDBParseStatus() *meta.StorageParseStatus {
+	return c.metaDBParse
 }
 
 func NewController(appConfig *config.Config) *Controller {
@@ -482,13 +494,30 @@ func (c *Controller) InitMetaDB() error {
 			return err
 		}
 
-		err = meta.MaybeParseStorage(driver, c.StoreController, c.Config.IsFastRestartEnabled(),
-			meta.FastRestartStamp(version.CurrentBinaryVersion(), c.Config.StorageFingerprint()), c.Log)
+		fastRestart := c.Config.IsFastRestartEnabled()
+		stamp := meta.FastRestartStamp(version.CurrentBinaryVersion(), c.Config.StorageFingerprint())
+
+		if c.Config.IsMetaDBStartupParseBackground() {
+			// Serve while the walk runs: pushes, pulls and the rest of GC work
+			// against the partially populated metaDB, and retention waits on
+			// MetaDBParseStatus().Ready().
+			ctx, cancel := context.WithCancel(context.Background())
+
+			c.MetaDB = driver
+			c.metaDBParseCancel = cancel
+			c.metaDBParse = meta.StartBackgroundParseStorage(ctx, driver, c.StoreController, //nolint:contextcheck
+				fastRestart, stamp, c.Log, c.Metrics)
+
+			return nil
+		}
+
+		err = meta.MaybeParseStorage(driver, c.StoreController, fastRestart, stamp, c.Log)
 		if err != nil {
 			return err
 		}
 
 		c.MetaDB = driver
+		c.metaDBParse = meta.CompletedStorageParseStatus()
 	}
 
 	return nil
@@ -629,6 +658,12 @@ func (c *Controller) LoadNewConfig(newConfig *config.Config) {
 func (c *Controller) Shutdown() {
 	c.notifySystemdStopping()
 
+	// Stop a background storage parse first; it is waited on below, before the
+	// metaDB it writes to is closed.
+	if c.metaDBParseCancel != nil {
+		c.metaDBParseCancel()
+	}
+
 	// Stop certificate watcher if it's running
 	watcher := c.TlsWatcher.Load()
 	if watcher != nil {
@@ -652,6 +687,10 @@ func (c *Controller) Shutdown() {
 	if c.EventRecorder != nil {
 		c.EventRecorder.Close()
 	}
+
+	// A cancelled parse stops between repos; let the in-flight ones finish
+	// before closing the metaDB under them.
+	<-c.metaDBParse.Done()
 
 	// close metadb
 	if c.MetaDB != nil {
@@ -704,7 +743,8 @@ func (c *Controller) StartBackgroundTasks() {
 	}
 
 	// Run GC and retention tasks (includes local .sync staging guard and orphan reaper).
-	gcOnDemand := RunGCTasks(c.Config, c.StoreController, c.MetaDB, c.taskScheduler, c.Log, c.Audit, c.Metrics)
+	gcOnDemand := runGCTasks(c.Config, c.StoreController, c.MetaDB, c.taskScheduler, c.Log, c.Audit, c.Metrics,
+		c.metaDBParse.Ready)
 
 	c.gcOnDemandLock.Lock()
 	c.gcOnDemand = gcOnDemand
@@ -791,6 +831,16 @@ func (c *Controller) GCOnDemand(store string) (*gc.OnDemand, bool) {
 func RunGCTasks(conf *config.Config, storeController storage.StoreController, metaDB mTypes.MetaDB,
 	taskScheduler *scheduler.Scheduler, logger log.Logger, audit *log.Logger, metrics monitoring.MetricServer,
 ) map[string]*gc.OnDemand {
+	return runGCTasks(conf, storeController, metaDB, taskScheduler, logger, audit, metrics, nil)
+}
+
+// runGCTasks is RunGCTasks with metaDBReady, which holds metaDB-driven
+// retention while a background startup parse is still populating the metaDB
+// (nil: the metaDB is always complete).
+func runGCTasks(conf *config.Config, storeController storage.StoreController, metaDB mTypes.MetaDB,
+	taskScheduler *scheduler.Scheduler, logger log.Logger, audit *log.Logger, metrics monitoring.MetricServer,
+	metaDBReady func() bool,
+) map[string]*gc.OnDemand {
 	gcOnDemand := make(map[string]*gc.OnDemand)
 
 	gc.RunSyncSessionReaperPeriodically(conf, storeController, taskScheduler, logger)
@@ -805,6 +855,7 @@ func RunGCTasks(conf *config.Config, storeController storage.StoreController, me
 			ImageRetention:    storageConfig.Retention,
 			StagingRoot:       storeController.SyncStagingRootForImageStore(storeController.DefaultStore),
 			Cluster:           conf.Cluster,
+			MetaDBReady:       metaDBReady,
 		}, audit, logger, metrics)
 
 		gcOnDemand["/"] = gc.CleanImageStorePeriodically(storageConfig.GCInterval, taskScheduler)
@@ -823,7 +874,8 @@ func RunGCTasks(conf *config.Config, storeController storage.StoreController, me
 						ImageRetention:    subStorageConfig.Retention,
 						StagingRoot: storeController.SyncStagingRootForImageStore(
 							storeController.SubStore[route]),
-						Cluster: conf.Cluster,
+						Cluster:     conf.Cluster,
+						MetaDBReady: metaDBReady,
 					}, audit, logger, metrics)
 
 				gcOnDemand[route] = gc.CleanImageStorePeriodically(subStorageConfig.GCInterval, taskScheduler)

@@ -715,6 +715,35 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 	return nil
 }
 
+// validateMetaDBStartupParse accepts the storage.metaDBStartupParse modes; unset means blocking.
+func validateMetaDBStartupParse(cfg *config.Config, logger zlog.Logger) error {
+	mode := cfg.CopyStorageConfig().MetaDBStartupParse
+
+	switch mode {
+	case "", config.MetaDBStartupParseBlocking:
+		return nil
+	case config.MetaDBStartupParseBackground:
+		// Quota checks count repos and sum their sizes from the metaDB; while a
+		// background parse is still filling it those totals are low, so pushes
+		// could exceed maxRepos or maxRepoBytes for good.
+		if cfg.IsQuotaEnabled() {
+			msg := fmt.Sprintf("storage.metaDBStartupParse %q cannot be combined with storage quotas "+
+				"(maxRepos, maxRepoBytes): quota checks need a fully parsed metaDB", mode)
+			logger.Error().Err(zerr.ErrBadConfig).Str("metaDBStartupParse", mode).Msg(msg)
+
+			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
+		}
+
+		return nil
+	default:
+		msg := fmt.Sprintf("invalid storage.metaDBStartupParse %q, must be %q or %q", mode,
+			config.MetaDBStartupParseBlocking, config.MetaDBStartupParseBackground)
+		logger.Error().Err(zerr.ErrBadConfig).Str("metaDBStartupParse", mode).Msg(msg)
+
+		return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
+	}
+}
+
 func validateStorageConfigSection(
 	cfg *config.Config, logger zlog.Logger, storageConfig config.GlobalStorageConfig,
 ) error {
@@ -823,6 +852,10 @@ func validateConfiguration(config *config.Config, logger zlog.Logger) error {
 	}
 
 	if err := validateStorageConfig(config, logger); err != nil {
+		return err
+	}
+
+	if err := validateMetaDBStartupParse(config, logger); err != nil {
 		return err
 	}
 

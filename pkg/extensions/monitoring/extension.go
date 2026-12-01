@@ -162,6 +162,14 @@ var (
 		},
 		[]string{"type"},
 	)
+	metaParseProgress = promauto.NewGaugeVec( //nolint: gochecknoglobals
+		prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Name:      "meta_parse_progress",
+			Help:      "Startup storage->metaDB parse progress (measure: complete, repositories, processed, failed)",
+		},
+		[]string{"measure"},
+	)
 )
 
 type metricServer struct {
@@ -286,6 +294,28 @@ func ObserveStorageLockLatency(ms MetricServer, latency time.Duration, storageNa
 func ObserveStorageOperationTime(ms MetricServer, duration time.Duration, operation, part string) {
 	ms.SendMetric(func() {
 		storageOperationTime.WithLabelValues(operation, part).Observe(duration.Seconds())
+	})
+}
+
+// SetMetaParseProgress publishes the startup storage->metaDB parse progress:
+// complete (1 once the walk finished), repositories (found in storage),
+// processed (repos handled so far) and failed (repos that failed to sync).
+// Force-sent: the parse starts before any scrape has enabled metrics.
+func SetMetaParseProgress(ms MetricServer, complete, repositories, processed, failed int64) {
+	for measure, value := range map[string]int64{
+		"complete": complete, "repositories": repositories, "processed": processed, "failed": failed,
+	} {
+		ms.ForceSendMetric(func() {
+			metaParseProgress.WithLabelValues(measure).Set(float64(value))
+		})
+	}
+}
+
+// SetMetaParseComplete marks the startup parse complete without a walk (the
+// fast-restart stamp matched).
+func SetMetaParseComplete(ms MetricServer) {
+	ms.ForceSendMetric(func() {
+		metaParseProgress.WithLabelValues("complete").Set(1)
 	})
 }
 

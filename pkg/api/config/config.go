@@ -581,7 +581,23 @@ type GlobalStorageConfig struct {
 	// forces a full reparse. It is a top-level storage setting only and is not
 	// honored under subPaths. Defaults to false.
 	FastRestart *bool `mapstructure:",omitempty"`
+
+	// MetaDBStartupParse selects how the startup storage->metaDB parse runs:
+	// "blocking" (default) finishes it before the server opens its port;
+	// "background" opens the port right away and parses in the background, so
+	// a large store (which can take hours to walk on remote storage) keeps
+	// serving through a restart. While a background parse runs, tag and
+	// keepUntagged retention keep everything; the rest of GC proceeds. It is a
+	// top-level storage setting only and is not honored under subPaths.
+	// "background" is rejected together with storage quotas (maxRepos,
+	// maxRepoBytes), which count against the metaDB.
+	MetaDBStartupParse string `mapstructure:",omitempty"`
 }
+
+const (
+	MetaDBStartupParseBlocking   = "blocking"
+	MetaDBStartupParseBackground = "background"
+)
 
 // LargestGCDelay returns the largest GCDelay across the default store and substores,
 // falling back to DefaultGCDelay when none is configured.
@@ -1536,11 +1552,24 @@ func (c *Config) IsFastRestartEnabled() bool {
 	return *c.Storage.FastRestart
 }
 
+// IsMetaDBStartupParseBackground reports whether the startup storage->metaDB
+// parse runs in the background (storage.metaDBStartupParse: background).
+func (c *Config) IsMetaDBStartupParseBackground() bool {
+	if c == nil {
+		return false
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.Storage.MetaDBStartupParse == MetaDBStartupParseBackground
+}
+
 // StorageFingerprint returns a stable SHA-256 of the storage config that influences the
 // storage->metaDB walk. It is combined with this binary's identity (see meta.FastRestartStamp)
 // into the fast-restart stamp: when it changes, the metaDB may no longer match storage and a full
-// reparse is forced. FastRestart and the runtime-only GCMaxSchedulerDelay are excluded so
-// toggling them never spuriously invalidates the stamp.
+// reparse is forced. FastRestart, MetaDBStartupParse and the runtime-only GCMaxSchedulerDelay are
+// excluded so toggling them never spuriously invalidates the stamp.
 func (c *Config) StorageFingerprint() string {
 	if c == nil {
 		return ""
@@ -1555,6 +1584,7 @@ func (c *Config) StorageFingerprint() string {
 	}
 
 	norm.FastRestart = nil
+	norm.MetaDBStartupParse = ""
 	norm.GCMaxSchedulerDelay = 0
 
 	for name, subPath := range norm.SubPaths {
