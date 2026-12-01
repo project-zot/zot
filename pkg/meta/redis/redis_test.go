@@ -29,6 +29,29 @@ const keyPrefix = "zot"
 
 var ErrTestError = errors.New("TestError")
 
+// failingCommands makes a client fail the commands it names (lower case) with ErrTestError.
+type failingCommands map[string]bool
+
+func (hook failingCommands) DialHook(next goredis.DialHook) goredis.DialHook {
+	return next
+}
+
+func (hook failingCommands) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		if hook[cmd.Name()] {
+			cmd.SetErr(ErrTestError)
+
+			return ErrTestError
+		}
+
+		return next(ctx, cmd)
+	}
+}
+
+func (hook failingCommands) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return next
+}
+
 type imgTrustStore struct{}
 
 func (its imgTrustStore) VerifySignatureLayer(
@@ -1565,6 +1588,96 @@ func TestWrapperErrors(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			err = metaDB.SetUserGroups(ctx, []string{})
+			So(err, ShouldNotBeNil)
+		})
+
+		Convey("SetUserGroups with unchanged groups doesn't take the user lock", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			ctx := userAc.DeriveContext(context.Background())
+
+			err := metaDB.SetUserGroups(ctx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			// another request of the same user holds the lock
+			lock := metaDB.RS.NewMutex(metaDB.LocksKey + ":User:shared")
+			So(lock.Lock(), ShouldBeNil)
+
+			defer func() { _, _ = lock.Unlock() }()
+
+			sameCtx, cancelSame := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancelSame()
+
+			err = metaDB.SetUserGroups(sameCtx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			changedCtx, cancelChanged := context.WithTimeout(ctx, 200*time.Millisecond)
+			defer cancelChanged()
+
+			err = metaDB.SetUserGroups(changedCtx, []string{"group3"})
+			So(err, ShouldNotBeNil)
+
+			groups, err := metaDB.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
+
+			_, err = lock.Unlock()
+			So(err, ShouldBeNil)
+
+			err = metaDB.SetUserGroups(ctx, []string{"group3"})
+			So(err, ShouldBeNil)
+
+			groups, err = metaDB.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group3"})
+		})
+
+		Convey("SetUserGroups fails on a failed write unless the groups are unchanged", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("shared")
+
+			sharedCtx := userAc.DeriveContext(context.Background())
+
+			err := metaDB.SetUserGroups(sharedCtx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			failingClient := goredis.NewClient(opts)
+			defer failingClient.Close()
+
+			failingDB, err := redis.New(failingClient, params, log)
+			So(err, ShouldBeNil)
+
+			failingClient.AddHook(failingCommands{"hset": true})
+
+			// nothing to write, so no write is tried
+			err = failingDB.SetUserGroups(sharedCtx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			err = failingDB.SetUserGroups(sharedCtx, []string{"group3"})
+			So(err, ShouldNotBeNil)
+
+			newAc := reqCtx.NewUserAccessControl()
+			newAc.SetUsername("new")
+
+			err = failingDB.SetUserGroups(newAc.DeriveContext(context.Background()), []string{"group1"})
+			So(err, ShouldNotBeNil)
+
+			groups, err := metaDB.GetUserGroups(sharedCtx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
+		})
+
+		Convey("SetUserGroups fails on a failed read", func() {
+			failingClient := goredis.NewClient(opts)
+			defer failingClient.Close()
+
+			failingDB, err := redis.New(failingClient, params, log)
+			So(err, ShouldBeNil)
+
+			failingClient.AddHook(failingCommands{"hget": true})
+
+			err = failingDB.SetUserGroups(ctx, []string{"group1"})
 			So(err, ShouldNotBeNil)
 		})
 

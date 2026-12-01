@@ -1059,6 +1059,83 @@ func TestWrapperErrors(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
+		Convey("SetUserGroups with unchanged groups doesn't open a write transaction", func() {
+			userAc := reqCtx.NewUserAccessControl()
+			userAc.SetUsername("username")
+
+			ctx := userAc.DeriveContext(context.Background())
+
+			// the id of a read transaction is the id of the last committed write
+			lastWrite := func() int {
+				var txID int
+
+				err := boltdbWrapper.DB.View(func(tx *bbolt.Tx) error {
+					txID = tx.ID()
+
+					return nil
+				})
+				So(err, ShouldBeNil)
+
+				return txID
+			}
+
+			err := boltdbWrapper.SetUserGroups(ctx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			before := lastWrite()
+
+			err = boltdbWrapper.SetUserGroups(ctx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+			So(lastWrite(), ShouldEqual, before)
+
+			err = boltdbWrapper.SetUserGroups(ctx, []string{"group3"})
+			So(err, ShouldBeNil)
+			So(lastWrite(), ShouldEqual, before+1)
+
+			groups, err := boltdbWrapper.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group3"})
+		})
+
+		Convey("SetUserGroups fails on a read-only database unless the groups are unchanged", func() {
+			err := boltdbWrapper.SetUserGroups(ctx, []string{"group1", "group2"})
+			So(err, ShouldBeNil)
+
+			dbPath := boltdbWrapper.DB.Path()
+			So(boltdbWrapper.DB.Close(), ShouldBeNil)
+
+			readOnlyDB, err := bbolt.Open(dbPath, 0o600, &bbolt.Options{ReadOnly: true})
+			So(err, ShouldBeNil)
+
+			defer readOnlyDB.Close()
+
+			boltdbWrapper.DB = readOnlyDB
+
+			// nothing to write, so no write transaction is opened
+			err = boltdbWrapper.SetUserGroups(ctx, []string{"group2", "group1"})
+			So(err, ShouldBeNil)
+
+			err = boltdbWrapper.SetUserGroups(ctx, []string{"group3"})
+			So(err, ShouldNotBeNil)
+
+			newAc := reqCtx.NewUserAccessControl()
+			newAc.SetUsername("new")
+
+			err = boltdbWrapper.SetUserGroups(newAc.DeriveContext(context.Background()), []string{"group1"})
+			So(err, ShouldNotBeNil)
+
+			groups, err := boltdbWrapper.GetUserGroups(ctx)
+			So(err, ShouldBeNil)
+			So(groups, ShouldResemble, []string{"group1", "group2"})
+		})
+
+		Convey("SetUserGroups fails on a closed database", func() {
+			So(boltdbWrapper.DB.Close(), ShouldBeNil)
+
+			err := boltdbWrapper.SetUserGroups(ctx, []string{"group1"})
+			So(err, ShouldNotBeNil)
+		})
+
 		Convey("ToggleStarRepo bad context errors", func() {
 			uacKey := reqCtx.GetContextKey()
 			ctx := context.WithValue(context.Background(), uacKey, "bad context")

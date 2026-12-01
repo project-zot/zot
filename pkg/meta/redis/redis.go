@@ -351,6 +351,15 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 
 	userid := userAc.GetUsername()
 
+	userData, err := rc.getUserData(ctx, userid)
+	if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {
+		return err
+	}
+
+	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+		return nil
+	}
+
 	err = rc.withRSLocks(ctx, []string{rc.getUserLockKey(userid)}, func() error {
 		userData, err := rc.GetUserData(ctx)
 		if err != nil && !errors.Is(err, zerr.ErrUserDataNotFound) {

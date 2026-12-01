@@ -39,6 +39,20 @@ func TestUtils(t *testing.T) {
 		So(platform, ShouldBeNil)
 	})
 
+	Convey("SameUserGroups", t, func() {
+		So(common.SameUserGroups(nil, nil), ShouldBeTrue)
+		So(common.SameUserGroups(nil, []string{}), ShouldBeTrue)
+		So(common.SameUserGroups([]string{"a"}, nil), ShouldBeFalse)
+		So(common.SameUserGroups([]string{"a"}, []string{"b"}), ShouldBeFalse)
+		So(common.SameUserGroups([]string{"a"}, []string{"a", "b"}), ShouldBeFalse)
+		So(common.SameUserGroups([]string{"a", "a", "b"}, []string{"a", "b", "b"}), ShouldBeFalse)
+
+		stored, groups := []string{"b", "a", "c"}, []string{"c", "b", "a"}
+		So(common.SameUserGroups(stored, groups), ShouldBeTrue)
+		So(stored, ShouldResemble, []string{"b", "a", "c"})
+		So(groups, ShouldResemble, []string{"c", "b", "a"})
+	})
+
 	Convey("ValidateRepoReferenceInput", t, func() {
 		err := common.ValidateRepoReferenceInput("", "tag", "digest")
 		So(err, ShouldNotBeNil)
