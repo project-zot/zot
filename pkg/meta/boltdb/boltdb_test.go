@@ -1136,6 +1136,16 @@ func TestWrapperErrors(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
+		Convey("SetUserGroups fails on a stored profile it cannot read", func() {
+			err := boltdbWrapper.DB.Update(func(tx *bbolt.Tx) error {
+				return tx.Bucket([]byte(boltdb.UserDataBucket)).Put([]byte("test"), []byte("bad userdata"))
+			})
+			So(err, ShouldBeNil)
+
+			err = boltdbWrapper.SetUserGroups(ctx, []string{"group1"})
+			So(err, ShouldNotBeNil)
+		})
+
 		Convey("ToggleStarRepo bad context errors", func() {
 			uacKey := reqCtx.GetContextKey()
 			ctx := context.WithValue(context.Background(), uacKey, "bad context")
