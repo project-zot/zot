@@ -1975,6 +1975,8 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 			Build()
 		multiArchImage := CreateMultiarchWith().Images([]Image{image, CreateRandomImage(), CreateRandomImage()}).
 			Build()
+		// The best matching base image isn't the first one in this index.
+		multiArchBaseNotFirst := CreateMultiarchWith().Images([]Image{otherImage, baseImage}).Build()
 
 		getCveResults := func(digestStr string) map[string]zcommon.CVE {
 			switch digestStr {
@@ -2084,6 +2086,13 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 					{MultiarchImage: multiArchImage, Reference: "multi-img"},
 				},
 			},
+			ociutils.Repo{
+				Name: "repo-multi-not-first",
+				MultiArchImages: []ociutils.RepoMultiArchImage{
+					{MultiarchImage: multiArchBaseNotFirst, Reference: "multi-base"},
+					{MultiarchImage: multiArchImage, Reference: "multi-img"},
+				},
+			},
 		)
 		So(err, ShouldBeNil)
 
@@ -2098,6 +2107,8 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 		diffResult, err = getCVEDiffListForImages(ctx, minuend, subtrahend, metaDB, cveInfo, pageInput, "", "", log)
 		So(err, ShouldBeNil)
 		So(len(diffResult.CVEList), ShouldEqual, 1)
+		So(diffResult.Page.TotalCount, ShouldEqual, 1)
+		So(diffResult.Page.ItemCount, ShouldEqual, 1)
 
 		minuend = gql_generated.ImageInput{Repo: "repo", Tag: "base-image"}
 		subtrahend = gql_generated.ImageInput{Repo: "repo", Tag: "image"}
@@ -2120,6 +2131,23 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 		So(len(diffResult.CVEList), ShouldEqual, 1)
 		So(diffResult.Subtrahend.Repo, ShouldEqual, "repo-multi")
 		So(diffResult.Subtrahend.Tag, ShouldEqual, "multi-base")
+		So(dderef(diffResult.Subtrahend.Platform.Os), ShouldResemble, "testOs")
+		So(dderef(diffResult.Subtrahend.Platform.Arch), ShouldResemble, "testArch")
+
+		minuend = gql_generated.ImageInput{
+			Repo: "repo-multi-not-first",
+			Tag:  "multi-img",
+			Platform: &gql_generated.PlatformInput{
+				Os:   ref("testOs"),
+				Arch: ref("testArch"),
+			},
+		}
+		subtrahend = gql_generated.ImageInput{}
+		diffResult, err = getCVEDiffListForImages(ctx, minuend, subtrahend, metaDB, cveInfo, pageInput, "", "", log)
+		So(err, ShouldBeNil)
+		So(len(diffResult.CVEList), ShouldEqual, 1)
+		So(diffResult.Subtrahend.Tag, ShouldEqual, "multi-base")
+		So(dderef(diffResult.Subtrahend.Digest), ShouldEqual, baseImage.DigestStr())
 		So(dderef(diffResult.Subtrahend.Platform.Os), ShouldResemble, "testOs")
 		So(dderef(diffResult.Subtrahend.Platform.Arch), ShouldResemble, "testArch")
 

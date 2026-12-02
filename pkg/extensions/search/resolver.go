@@ -386,15 +386,15 @@ func getCVEDiffListForImages(
 					resultSubtrahend = gql_generated.ImageIdentifier{
 						Repo:   baseImage.Repo,
 						Tag:    baseImage.Tag,
-						Digest: ref(baseImage.Manifests[0].Digest.String()),
+						Digest: ref(baseManifest.Digest.String()),
 						Platform: &gql_generated.Platform{
-							Os:   ref(baseImage.Manifests[0].Config.OS),
-							Arch: ref(getArch(baseImage.Manifests[0].Config.Platform)),
+							Os:   ref(baseManifest.Config.OS),
+							Arch: ref(getArch(baseManifest.Config.Platform)),
 						},
 					}
 					subtrahend.Repo = baseImage.Repo
 					subtrahend.Tag = baseImage.Tag
-					subtrahend.Digest = ref(baseImage.Manifests[0].Digest.String())
+					subtrahend.Digest = ref(baseManifest.Digest.String())
 				}
 			}
 		}
@@ -404,8 +404,8 @@ func getCVEDiffListForImages(
 	subtrahendRepoRef := subtrahend.Repo + "@" + deref(subtrahend.Digest, "")
 	page := dderef(requestedPage)
 
-	diffCVEs, diffSummary, _, err := cveInfo.GetCVEDiffListForImages(ctx, minuendRepoRef, subtrahendRepoRef, searchedCVE,
-		excludedCVE, zcommon.PageInput{
+	diffCVEs, diffSummary, pageInfo, err := cveInfo.GetCVEDiffListForImages(ctx, minuendRepoRef, subtrahendRepoRef,
+		searchedCVE, excludedCVE, zcommon.PageInput{
 			Limit:  deref(page.Limit, 0),
 			Offset: deref(page.Offset, 0),
 			SortBy: zcommon.SortCriteria(deref(page.SortBy, gql_generated.SortCriteriaSeverity)),
@@ -460,7 +460,10 @@ func getCVEDiffListForImages(
 			MaxSeverity:   &diffSummary.MaxSeverity,
 		},
 		CVEList: cveids,
-		Page:    &gql_generated.PageInfo{},
+		Page: &gql_generated.PageInfo{
+			TotalCount: pageInfo.TotalCount,
+			ItemCount:  pageInfo.ItemCount,
+		},
 	}, nil
 }
 
