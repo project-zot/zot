@@ -63,6 +63,21 @@ func TestContentManager(t *testing.T) {
 			content:  syncconf.Content{Prefix: "zot-fold/**", Destination: "/", StripPrefix: false},
 			expected: "zot-fold/alpine",
 		},
+		{
+			repo:     "alpine",
+			content:  syncconf.Content{Prefix: "zot-fold/alp*", Destination: "/", StripPrefix: true},
+			expected: "zot-fold/alpine",
+		},
+		{
+			repo:     "mirror/alpine",
+			content:  syncconf.Content{Prefix: "/zot-fold/alp*", Destination: "/mirror", StripPrefix: true},
+			expected: "zot-fold/alpine",
+		},
+		{
+			repo:     "mirror/alpine/edge",
+			content:  syncconf.Content{Prefix: "zot-fold/alp*/**", Destination: "/mirror", StripPrefix: true},
+			expected: "zot-fold/alpine/edge",
+		},
 	}
 
 	Convey("Test GetRepoDestination()", t, func() {
