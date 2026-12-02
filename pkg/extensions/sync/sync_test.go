@@ -852,7 +852,7 @@ func TestOnDemand(t *testing.T) {
 
 			dctlr := api.NewController(destConfig)
 
-			// metadb fails for syncReferrersTag"
+			// metadb fails for syncReferrersTag
 			dctlr.MetaDB = mocks.MetaDBMock{
 				SetRepoReferenceFn: func(ctx context.Context, repo, reference string, imageMeta mTypes.ImageMeta) error {
 					if imageMeta.Digest.String() == ociRefImage.ManifestDescriptor.Digest.String() {

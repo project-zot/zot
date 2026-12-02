@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,6 +49,41 @@ func startByteQuotaServer(t *testing.T, maxRepoBytes int64) (string, func()) {
 	baseURL := ctlrManager.StartAndWait()
 
 	return baseURL, func() { ctlrManager.StopServer() }
+}
+
+// uploadImageBlobs stores an image's config and layers without a manifest, so the
+// bytes are on disk and outside the tag-rooted repository size.
+func uploadImageBlobs(baseURL, repo string, img Image) error {
+	blobs := make([][]byte, 0, len(img.Layers)+1)
+	blobs = append(blobs, img.Layers...)
+	blobs = append(blobs, img.ConfigDescriptor.Data)
+
+	for _, blob := range blobs {
+		resp, err := resty.R().Post(baseURL + "/v2/" + repo + "/blobs/uploads/")
+		if err != nil {
+			return err
+		}
+
+		if resp.StatusCode() != http.StatusAccepted {
+			return ErrPostBlob
+		}
+
+		resp, err = resty.R().
+			SetHeader("Content-Length", strconv.Itoa(len(blob))).
+			SetHeader("Content-Type", "application/octet-stream").
+			SetQueryParam("digest", godigest.FromBytes(blob).String()).
+			SetBody(blob).
+			Put(baseURL + resp.Header().Get("Location"))
+		if err != nil {
+			return err
+		}
+
+		if resp.StatusCode() != http.StatusCreated {
+			return ErrPutBlob
+		}
+	}
+
+	return nil
 }
 
 func TestQuotaEnforcement(t *testing.T) {
@@ -233,8 +269,7 @@ func TestRepoByteQuotaUsesDeclaredForeignLayerSize(t *testing.T) {
 		baseURL, stop := startByteQuotaServer(t, limit)
 		defer stop()
 
-		referrersTag := "sha256-" + strings.Repeat("a", 64)
-		So(UploadImage(image, baseURL, "foreign-layer", referrersTag), ShouldBeNil)
+		So(uploadImageBlobs(baseURL, "foreign-layer", image), ShouldBeNil)
 
 		resp, err := resty.R().
 			SetHeader("Content-Type", ispec.MediaTypeImageManifest).
@@ -289,7 +324,6 @@ func TestRepoByteQuotaUsesManifestDescriptorSizes(t *testing.T) {
 	Convey("Given a repository with a quota equal to current usage plus a candidate manifest", t, func() {
 		first := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
 		second := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
-		referrersTag := "sha256-" + strings.Repeat("a", 64)
 
 		manifest := second.Manifest
 		manifest.Config.Size = 0
@@ -303,8 +337,8 @@ func TestRepoByteQuotaUsesManifestDescriptorSizes(t *testing.T) {
 		baseURL, stop := startByteQuotaServer(t, limit)
 		defer stop()
 
+		So(uploadImageBlobs(baseURL, "actual-size", second), ShouldBeNil)
 		So(UploadImage(first, baseURL, "actual-size", "v1"), ShouldBeNil)
-		So(UploadImage(second, baseURL, "actual-size", referrersTag), ShouldBeNil)
 
 		resp, err := resty.R().
 			SetHeader("Content-Type", ispec.MediaTypeImageManifest).

@@ -433,17 +433,9 @@ func quotaImageMeta(reference, mediaType string, body []byte) (mTypes.ImageMeta,
 }
 
 func quotaReferences(repo, reference, mediaType string, body []byte, extraTags []string) ([]string, bool, bool) {
-	if zcommon.IsReferrersTag(reference) {
-		return nil, false, true
-	}
-
 	if len(extraTags) > 0 {
 		references := make([]string, 0, len(extraTags))
 		for _, tag := range extraTags {
-			if zcommon.IsReferrersTag(tag) {
-				continue
-			}
-
 			isSignature, err := quotaIsImageSignature(repo, mediaType, body, tag)
 			if err != nil {
 				return nil, false, false
