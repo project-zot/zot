@@ -39,6 +39,41 @@ func TestIntegration(t *testing.T) {
 	})
 }
 
+func TestRootCmdArgs(t *testing.T) {
+	Convey("--version exits without running the benchmark", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--version", "http://127.0.0.1:1"})
+		So(cl.Execute(), ShouldBeNil)
+	})
+
+	Convey("--list-tests lists the tests without a URL", t, func() {
+		stdout := os.Stdout
+		reader, writer, err := os.Pipe()
+		So(err, ShouldBeNil)
+
+		os.Stdout = writer
+
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--list-tests", "--test-regex", "^Pull 1MB$"})
+		cl.SetOut(io.Discard)
+		execErr := cl.Execute()
+
+		os.Stdout = stdout
+		So(writer.Close(), ShouldBeNil)
+
+		out, err := io.ReadAll(reader)
+		So(err, ShouldBeNil)
+		So(execErr, ShouldBeNil)
+		So(strings.TrimSpace(string(out)), ShouldEqual, "Pull 1MB")
+	})
+
+	Convey("a concurrency below 1 is rejected", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--concurrency", "0", "http://127.0.0.1:1"})
+		So(func() { _ = cl.Execute() }, ShouldPanicWith, "concurrency must be at least 1")
+	})
+}
+
 func TestMaxTimeoutFailuresFlag(t *testing.T) {
 	Convey("max-timeout-failures flag is registered with default 0", t, func() {
 		cl := NewPerfRootCmd()
