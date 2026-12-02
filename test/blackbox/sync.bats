@@ -895,4 +895,23 @@ EOF
     [ "${manifest_lines}" -ge 1 ]
     [ "${referrers_lines}" -ge 1 ]
     [ "${error_lines}" -eq 0 ]
+
+    # the sync service says that its rules leave the repository out at debug level only
+    run jq -Rnr '[
+        inputs
+        | fromjson?
+        | objects
+        | select((.repo // .repository) == "local/golang" and (.message | startswith("will not sync")))
+    ] | [
+        (map(select(.message | startswith("will not sync image"))) | length),
+        (map(select(.message | startswith("will not sync reference"))) | length),
+        (map(select(.level != "debug")) | length)
+    ] | @tsv' "${zot_log}"
+    [ "$status" -eq 0 ]
+    local filtered_manifest_lines=$(echo "${output}" | cut -f1)
+    local filtered_referrers_lines=$(echo "${output}" | cut -f2)
+    local filtered_above_debug=$(echo "${output}" | cut -f3)
+    [ "${filtered_manifest_lines}" -ge 1 ]
+    [ "${filtered_referrers_lines}" -ge 1 ]
+    [ "${filtered_above_debug}" -eq 0 ]
 }
