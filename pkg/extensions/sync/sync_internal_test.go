@@ -1007,6 +1007,37 @@ func writeOAuth2SigningFile(t *testing.T) string {
 	return signingFile
 }
 
+func TestEnforceOnlySignedRejectsDigestNamedTag(t *testing.T) {
+	Convey("OnlySigned rejects an unsigned tag named with its own digest", t, func() {
+		onlySigned := true
+		conf := syncconf.RegistryConfig{
+			URLs:       []string{"http://localhost"},
+			OnlySigned: &onlySigned,
+		}
+
+		root := t.TempDir()
+		imgStore := local.NewImageStore(root, true, true, log.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imgStore}
+
+		image := CreateRandomImage()
+		tag := "sha256-" + image.Digest().Encoded()
+		So(common.IsReferrersTag(tag), ShouldBeTrue)
+		So(WriteImageToFileSystem(image, "repo", tag, storeController), ShouldBeNil)
+
+		service, err := New(conf, "", nil, t.TempDir(), storage.StoreController{}, nil, mocks.MetaDBMock{}, log.NewTestLogger())
+		So(err, ShouldBeNil)
+		service.rc = regclient.New()
+
+		remoteRef, err := ref.New(fmt.Sprintf("ocidir://%s/repo:%s", root, tag))
+		So(err, ShouldBeNil)
+
+		err = service.enforceOnlySigned(context.Background(), "repo", tag, remoteRef,
+			image.Digest(), []string{tag}, false)
+		So(errors.Is(err, zerr.ErrSyncImageNotSigned), ShouldBeTrue)
+	})
+}
+
 func TestServiceGCPCredentialHelper(t *testing.T) {
 	Convey("New wires the gcp credential helper", t, func() {
 		/* point the application default credentials at a file that is not there, so that the

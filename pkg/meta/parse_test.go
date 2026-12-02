@@ -158,22 +158,46 @@ func TestParseStorageErrors(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
-		Convey("zcommon.IsReferrersTag", func() {
+		Convey("an image tagged with its own digest is recorded like any other tag", func() {
+			manifestDigest := godigest.FromString("digest")
+			referrersTag := "sha256-" + manifestDigest.Encoded()
+			manifestBlob, err := json.Marshal(ispec.Manifest{
+				SchemaVersion: 2,
+				MediaType:     ispec.MediaTypeImageManifest,
+				Config: ispec.Descriptor{
+					MediaType: "application/vnd.example.config",
+					Digest:    godigest.FromString("config"),
+					Size:      1,
+				},
+			})
+			So(err, ShouldBeNil)
+
+			var recorded string
 			imageStore.GetIndexContentFn = func(repo string) ([]byte, error) {
 				return getIndexBlob(ispec.Index{
 					Manifests: []ispec.Descriptor{
 						{
 							MediaType: ispec.MediaTypeImageManifest,
-							Digest:    godigest.FromString("digest"),
+							Digest:    manifestDigest,
 							Annotations: map[string]string{
-								ispec.AnnotationRefName: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+								ispec.AnnotationRefName: referrersTag,
 							},
 						},
 					},
 				}), nil
 			}
-			err := meta.ParseRepo("repo", metaDB, storeController, log)
+			imageStore.GetBlobContentFn = func(repo string, digest godigest.Digest) ([]byte, error) {
+				return manifestBlob, nil
+			}
+			metaDB.SetRepoReferenceFn = func(ctx context.Context, repo, reference string, imageMeta mTypes.ImageMeta) error {
+				recorded = reference
+
+				return nil
+			}
+
+			err = meta.ParseRepo("repo", metaDB, storeController, log)
 			So(err, ShouldBeNil)
+			So(recorded, ShouldEqual, referrersTag)
 		})
 
 		Convey("imageStore.GetBlobContent non-missing error", func() {
@@ -1176,8 +1200,7 @@ func RunParseStorageTests(rootDir string, metaDB mTypes.MetaDB, log log.Logger) 
 		signatureTag, err := signature.GetCosignSignatureTagForManifest(present.Manifest)
 		So(err, ShouldBeNil)
 
-		// A referrers tag is ignored by a full parse, so it must not force another sync.
-		const referrerTag = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		referrerTag := "sha256-" + referrer.Digest().Encoded()
 
 		So(WriteImageToFileSystem(missing, repoName, "missing", storeController), ShouldBeNil)
 		So(WriteImageToFileSystem(untagged, repoName, untagged.DigestStr(), storeController), ShouldBeNil)
@@ -1206,7 +1229,7 @@ func RunParseStorageTests(rootDir string, metaDB mTypes.MetaDB, log log.Logger) 
 		So(repoMeta.Statistics, ShouldContainKey, untagged.DigestStr())
 		So(repoMeta.Statistics[present.DigestStr()].DownloadCount, ShouldEqual, 1)
 		So(repoMeta.Signatures[present.DigestStr()][meta.CosignType], ShouldHaveLength, 1)
-		So(repoMeta.Tags, ShouldNotContainKey, referrerTag)
+		So(repoMeta.Tags[referrerTag].Digest, ShouldEqual, referrer.DigestStr())
 
 		// Once the metadata covers the index, the next walk leaves it alone.
 		lastUpdated := metaDB.GetRepoLastUpdated(repoName)

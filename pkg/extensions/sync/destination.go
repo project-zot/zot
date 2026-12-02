@@ -200,6 +200,10 @@ func (registry *DestinationRegistry) copyManifest(repo string, desc ispec.Descri
 	*seen = append(*seen, desc.Digest)
 
 	imageStore := registry.storeController.GetImageStore(repo)
+
+	// regclient writes a referrer list at this tag in the temp OCI directory whenever it stores
+	// a manifest that has a subject, and that write cannot be turned off. Do not publish the tag.
+	// An index still copies its children below; the index itself is not stored.
 	isReferrersRef := common.IsReferrersTag(reference)
 
 	// mark the manifest writes as synced content, so that lint can be configured to skip them
@@ -334,8 +338,6 @@ func (registry *DestinationRegistry) copyManifest(repo string, desc ispec.Descri
 			}
 		}
 
-		// Referrers indexes are a transport convention in the temp ocidir layout; persist child
-		// manifests only, not the referrers index entry itself.
 		if isReferrersRef {
 			return nil
 		}

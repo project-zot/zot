@@ -4672,6 +4672,93 @@ func TestGlobalSearchWithInvalidInput(t *testing.T) {
 	})
 }
 
+func TestDigestNamedTagIsSearchable(t *testing.T) {
+	Convey("ImageList and GlobalSearch return an image tagged with its own digest", t, func() {
+		conf := config.New()
+		conf.HTTP.Port = "0"
+		conf.Storage.RootDirectory = t.TempDir()
+		enabled := true
+		conf.Extensions = &extconf.ExtensionConfig{
+			Search: &extconf.SearchConfig{Enable: &enabled},
+		}
+
+		ctlr := api.NewController(conf)
+		cm := NewControllerManager(ctlr)
+		baseURL := cm.StartAndWait()
+		defer cm.StopServer()
+
+		image := CreateImageWith().RandomLayers(1, 10).RandomConfig().Build()
+		tag := "sha256-" + image.Digest().Encoded()
+		repo := "digest-named"
+		So(UploadImage(image, baseURL, repo, tag), ShouldBeNil)
+
+		resp, err := resty.R().Get(baseURL + "/v2/" + repo + "/manifests/" + tag)
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		resp, err = resty.R().Get(baseURL + "/v2/" + repo + "/tags/list")
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		var tags zcommon.ImageTags
+		So(json.Unmarshal(resp.Body(), &tags), ShouldBeNil)
+		So(tags.Tags, ShouldContain, tag)
+
+		imageQuery := `{
+			ImageList(repo:"digest-named") {
+				Results { RepoName Tag Digest }
+			}
+		}`
+		resp, err = resty.R().Get(baseURL + graphqlQueryPrefix + "?query=" + url.QueryEscape(imageQuery))
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		var imageList zcommon.ImageListResponse
+		So(json.Unmarshal(resp.Body(), &imageList), ShouldBeNil)
+		So(imageList.Errors, ShouldBeEmpty)
+		So(imageList.Results, ShouldHaveLength, 1)
+		So(imageList.Results[0].RepoName, ShouldEqual, repo)
+		So(imageList.Results[0].Tag, ShouldEqual, tag)
+		So(imageList.Results[0].Digest, ShouldEqual, image.DigestStr())
+
+		repoQuery := `{
+			GlobalSearch(query:"digest-named") {
+				Repos { Name }
+			}
+		}`
+		resp, err = resty.R().Get(baseURL + graphqlQueryPrefix + "?query=" + url.QueryEscape(repoQuery))
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		var repoResult zcommon.GlobalSearchResultResp
+		So(json.Unmarshal(resp.Body(), &repoResult), ShouldBeNil)
+		So(repoResult.Errors, ShouldBeEmpty)
+		So(repoResult.Repos, ShouldNotBeEmpty)
+		So(repoResult.Repos[0].Name, ShouldEqual, repo)
+
+		tagQuery := `{
+			GlobalSearch(query:"digest-named:` + tag + `") {
+				Images { RepoName Tag }
+			}
+		}`
+		resp, err = resty.R().Get(baseURL + graphqlQueryPrefix + "?query=" + url.QueryEscape(tagQuery))
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		var tagResult zcommon.GlobalSearchResultResp
+		So(json.Unmarshal(resp.Body(), &tagResult), ShouldBeNil)
+		So(tagResult.Errors, ShouldBeEmpty)
+		foundTag := false
+
+		for _, summary := range tagResult.Images {
+			if summary.RepoName == repo && summary.Tag == tag {
+				foundTag = true
+			}
+		}
+		So(foundTag, ShouldBeTrue)
+	})
+}
+
 func TestImageList(t *testing.T) {
 	Convey("Test ImageList", t, func() {
 		rootDir := t.TempDir()

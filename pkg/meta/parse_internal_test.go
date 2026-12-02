@@ -316,7 +316,8 @@ func TestMetadataCoverageCheck(t *testing.T) {
 	logger := log.NewTestLogger()
 	indexTime := time.Now().Add(-time.Hour)
 	present := godigest.FromString("present")
-	referrerTag := "sha256-" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	referrerDigest := godigest.FromString("referrer")
+	referrerTag := "sha256-" + referrerDigest.Encoded()
 
 	manifests := []ispec.Descriptor{
 		{
@@ -326,7 +327,7 @@ func TestMetadataCoverageCheck(t *testing.T) {
 		},
 		{
 			MediaType:   ispec.MediaTypeImageManifest,
-			Digest:      godigest.FromString("referrer"),
+			Digest:      referrerDigest,
 			Annotations: map[string]string{ispec.AnnotationRefName: referrerTag},
 		},
 		{
@@ -343,10 +344,12 @@ func TestMetadataCoverageCheck(t *testing.T) {
 
 	coveredMeta := mTypes.RepoMeta{
 		Tags: map[mTypes.Tag]mTypes.Descriptor{
-			"present": {Digest: present.String()},
+			"present":   {Digest: present.String()},
+			referrerTag: {Digest: referrerDigest.String()},
 		},
 		Statistics: map[mTypes.ImageDigest]mTypes.DescriptorStatistics{
-			present.String(): {DownloadCount: 1},
+			present.String():        {DownloadCount: 1},
+			referrerDigest.String(): {DownloadCount: 0},
 		},
 	}
 
@@ -357,11 +360,22 @@ func TestMetadataCoverageCheck(t *testing.T) {
 				return true, 0, indexTime, nil
 			},
 			GetIndexContentFn: func(string) ([]byte, error) { return indexBlob, nil },
-			StatBlobFn:        statBlob,
+			GetBlobContentFn: func(string, godigest.Digest) ([]byte, error) {
+				return json.Marshal(ispec.Manifest{
+					SchemaVersion: 2,
+					MediaType:     ispec.MediaTypeImageManifest,
+					Config: ispec.Descriptor{
+						MediaType: "application/vnd.example.config",
+						Digest:    godigest.FromString("config"),
+						Size:      1,
+					},
+				})
+			},
+			StatBlobFn: statBlob,
 		}
 	}
 
-	Convey("a covered repo is not rewritten when referrers and non-image descriptors are present", t, func() {
+	Convey("a covered repo is not rewritten when a digest-named tag and a non-image descriptor are present", t, func() {
 		reset := false
 		store := storage.StoreController{DefaultStore: newerStore(func(string, godigest.Digest) (bool, int64, time.Time, error) {
 			return true, 0, time.Time{}, nil

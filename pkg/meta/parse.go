@@ -301,7 +301,7 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 
 		for _, manifest := range indexContent.Manifests {
 			tag := manifest.Annotations[ispec.AnnotationRefName]
-			if tag != "" && !zcommon.IsReferrersTag(tag) {
+			if tag != "" {
 				tagsToKeep[tag] = true
 			}
 		}
@@ -319,10 +319,6 @@ func parseRepo(repo string, metaDB mTypes.MetaDB, storeController stypes.StoreCo
 
 		for _, manifest := range indexContent.Manifests {
 			tag := manifest.Annotations[ispec.AnnotationRefName]
-
-			if zcommon.IsReferrersTag(tag) {
-				continue
-			}
 
 			manifestBlob, err := imageStore.GetBlobContent(repo, manifest.Digest)
 			if err != nil {
@@ -489,15 +485,10 @@ func collectLegacyCosignDigests(manifests []ispec.Descriptor) map[string]struct{
 }
 
 // parseSkipsDescriptor reports whether a full parse skips this index entry.
-// Referrers tags are not image tags, and SetImageMetaFromInput returns without
-// writing anything for a media type that is neither an image manifest nor an index.
-// Counting either as missing would reparse the repo on every start.
+// SetImageMetaFromInput returns without writing anything for a media type that is
+// neither an image manifest nor an index. Counting that as missing would reparse
+// the repo on every start.
 func parseSkipsDescriptor(manifest ispec.Descriptor) bool {
-	tag := manifest.Annotations[ispec.AnnotationRefName]
-	if zcommon.IsReferrersTag(tag) {
-		return true
-	}
-
 	return !compat.IsImageManifestMediaType(manifest.MediaType) && !compat.IsImageIndexMediaType(manifest.MediaType)
 }
 

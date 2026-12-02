@@ -168,10 +168,6 @@ func OnUpdateManifest(ctx context.Context, repo, reference, mediaType string, di
 func onUpdateManifest(ctx context.Context, repo, reference, mediaType string, digest godigest.Digest, body []byte,
 	storeController storage.StoreController, metaDB mTypes.MetaDB, log log.Logger, priorDigest *godigest.Digest,
 ) error {
-	if zcommon.IsReferrersTag(reference) {
-		return nil
-	}
-
 	imgStore := storeController.GetImageStore(repo)
 
 	var prior godigest.Digest
@@ -275,14 +271,6 @@ func OnUpdateManifestDigestTags(ctx context.Context, repo string, tags []string,
 func OnDeleteManifest(repo, reference, mediaType string, digest godigest.Digest, manifestBlob []byte,
 	storeController storage.StoreController, metaDB mTypes.MetaDB, log log.Logger,
 ) error {
-	if zcommon.IsReferrersTag(reference) {
-		// The store already deleted the referrers tag entry, which may have emptied the
-		// index; still attempt idle release (a no-op while content remains).
-		releaseIdleRepository(repo, storeController, metaDB, log)
-
-		return nil
-	}
-
 	imgStore := storeController.GetImageStore(repo)
 
 	isSignature, signatureType, signedManifestDigest, err := storage.CheckIsImageSignature(repo, manifestBlob,
@@ -398,7 +386,7 @@ func OnGetManifest(name, reference, mediaType string, body []byte,
 		return err
 	}
 
-	if isSignature || zcommon.IsReferrersTag(reference) {
+	if isSignature {
 		return nil
 	}
 

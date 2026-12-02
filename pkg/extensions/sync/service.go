@@ -836,8 +836,8 @@ func (service *BaseService) SyncRepo(ctx context.Context, repo string) error {
 			return ctx.Err()
 		}
 
-		// skip referrers tags and cosign tags here; they are synced via syncReferrers in syncImage.
-		if common.IsCosignTag(tag) || common.IsReferrersTag(tag) {
+		// skip cosign tags here; they are synced via syncReferrers in syncImage.
+		if common.IsCosignTag(tag) {
 			continue
 		}
 
@@ -1369,15 +1369,15 @@ func (service *BaseService) rejectUnsupportedRootMedia(repo, reference, mediaTyp
 }
 
 // enforceOnlySigned returns zerr.ErrSyncImageNotSigned when OnlySigned is set and tag has no
-// signature (referrer, or legacy cosign tag when those are synced). Signature and referrer tags
-// themselves, and skipOnlySigned, skip it. FetchManifest runs it too, so a streamed manifest is
+// signature (referrer, or legacy cosign tag when those are synced). A legacy cosign signature
+// tag, and skipOnlySigned, skip the check. FetchManifest runs it too, so a streamed manifest is
 // checked before it reaches the client.
 func (service *BaseService) enforceOnlySigned(ctx context.Context, remoteRepo, tag string,
 	remoteImageRef ref.Ref, remoteDigest godigest.Digest, repoTags []string, skipOnlySigned bool,
 ) error {
 	checkIsSigned := service.config.OnlySigned != nil && *service.config.OnlySigned &&
 		!skipOnlySigned &&
-		!common.IsCosignSignature(tag) && !common.IsReferrersTag(tag)
+		!common.IsCosignSignature(tag)
 
 	if !checkIsSigned {
 		return nil

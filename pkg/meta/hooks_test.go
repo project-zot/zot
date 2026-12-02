@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"strings"
 	"testing"
 
 	godigest "github.com/opencontainers/go-digest"
@@ -749,24 +748,43 @@ func TestOnUpdateManifest_TagOverwriteKeepsPriorDigestStats(t *testing.T) {
 	})
 }
 
-func TestUpdateErrors(t *testing.T) {
-	Convey("Update operations", t, func() {
-		imageStore := mocks.MockedImageStore{}
-		storeController := storage.StoreController{DefaultStore: &imageStore}
-		metaDB := mocks.MetaDBMock{}
+func TestDigestNamedTagFollowsNormalTagPath(t *testing.T) {
+	Convey("An image tagged with its own digest is indexed and deleted like any other tag", t, func() {
+		rootDir := t.TempDir()
+		storeController := storage.StoreController{}
 		log := log.NewTestLogger()
-		referrersTag := "sha256-" + strings.Repeat("a", 64)
+		metrics := monitoring.NewNopMetricServer()
 
-		Convey("IsReferrersTag true update", func() {
-			err := meta.OnUpdateManifest(context.Background(), "repo", referrersTag, "digest", "media", []byte("bad"),
-				storeController, metaDB, log)
-			So(err, ShouldBeNil)
-		})
-		Convey("IsReferrersTag true delete", func() {
-			err := meta.OnDeleteManifest("repo", referrersTag, "digest", "media", []byte("bad"),
-				storeController, metaDB, log)
-			So(err, ShouldBeNil)
-		})
+		storeController.DefaultStore = local.NewImageStore(rootDir, true, true, log, metrics, nil, nil, nil, nil)
+
+		params := boltdb.DBParameters{RootDir: rootDir}
+		boltDriver, err := boltdb.GetBoltDriver(params)
+		So(err, ShouldBeNil)
+
+		metaDB, err := boltdb.New(boltDriver, log)
+		So(err, ShouldBeNil)
+
+		ctx := context.Background()
+		repo := "repo"
+		image := CreateDefaultImage()
+		digest := image.Digest()
+		body := image.ManifestDescriptor.Data
+		tag := "sha256-" + digest.Encoded()
+
+		So(WriteImageToFileSystem(image, repo, tag, storeController), ShouldBeNil)
+		So(meta.OnUpdateManifest(ctx, repo, tag, ispec.MediaTypeImageManifest, digest, body,
+			storeController, metaDB, log), ShouldBeNil)
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags[tag].Digest, ShouldEqual, digest.String())
+		So(repoMeta.Statistics, ShouldContainKey, digest.String())
+
+		So(meta.OnDeleteManifest(repo, tag, ispec.MediaTypeImageManifest, digest, body,
+			storeController, metaDB, log), ShouldBeNil)
+		repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(repoMeta.Tags, ShouldNotContainKey, tag)
 	})
 }
 
