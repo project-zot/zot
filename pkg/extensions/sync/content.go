@@ -216,7 +216,7 @@ func isRepoExcluded(localRepo string, patterns []string, log log.Logger) bool {
 func getRepoSource(localRepo string, content syncconf.Content) string {
 	localRepo = strings.Trim(localRepo, "/")
 	destination := strings.Trim(content.Destination, "/")
-	prefix := strings.Trim(content.Prefix, "/*")
+	prefix := staticPrefix(content.Prefix)
 
 	var localRepoSlice []string
 
@@ -237,16 +237,34 @@ func getRepoSource(localRepo string, content syncconf.Content) string {
 	return strings.Trim(repoSource, "/")
 }
 
+// staticPrefix returns the part of a content prefix before the path segment holding the first glob
+// meta character, i.e. what stripPrefix removes. It's the same split GetContentByLocalRepo uses,
+// so getRepoDestination and getRepoSource stay inverse even with a glob inside a path segment.
+func staticPrefix(prefix string) string {
+	base, _ := glob.SplitPattern(strings.Trim(prefix, "/") + "/")
+	if base == "." {
+		return ""
+	}
+
+	return strings.Trim(base, "/")
+}
+
 // getRepoDestination returns the local storage path of the synced repo based on the specified destination.
 func getRepoDestination(remoteRepo string, content syncconf.Content) string {
 	remoteRepo = strings.Trim(remoteRepo, "/")
 	destination := strings.Trim(content.Destination, "/")
-	prefix := strings.Trim(content.Prefix, "/*")
+	prefix := staticPrefix(content.Prefix)
 
 	var repoDestSlice []string
 
 	if content.StripPrefix {
-		remoteRepo = strings.TrimPrefix(remoteRepo, prefix)
+		// Only strip whole path segments, so "repo1/repo*" doesn't turn "repo1/repo-a" into "-a".
+		if remoteRepo == prefix {
+			remoteRepo = ""
+		} else if prefix != "" {
+			remoteRepo = strings.TrimPrefix(remoteRepo, prefix+"/")
+		}
+
 		remoteRepo = strings.Trim(remoteRepo, "/")
 		repoDestSlice = append(repoDestSlice, destination, remoteRepo)
 	} else {
