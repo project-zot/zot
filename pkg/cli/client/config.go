@@ -384,23 +384,25 @@ func (c *ZliConfig) SetVar(key, value string) error {
 		return zerr.ErrIllegalConfigKey
 	}
 
-	boolVal, parseErr := strconv.ParseBool(value)
-	out := any(value)
-	if parseErr == nil {
-		out = boolVal
-	}
-
-	switch key {
-	case URLFlag:
+	if key == URLFlag {
 		if err := validateURL(value); err != nil {
 			return err
 		}
 
 		c.URL = value
-	case showspinnerConfig:
-		c.ShowSpinner = out
-	case verifyTLSConfig:
-		c.VerifyTLS = out
+
+		return nil
+	}
+
+	boolVal, err := strconv.ParseBool(value)
+	if err != nil {
+		return fmt.Errorf("%w: %s must be true or false", zerr.ErrCliBadConfig, key)
+	}
+
+	if key == showspinnerConfig {
+		c.ShowSpinner = boolVal
+	} else {
+		c.VerifyTLS = boolVal
 	}
 
 	return nil
