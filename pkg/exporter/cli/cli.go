@@ -29,10 +29,9 @@ func NewExporterCmd() *cobra.Command {
 		Aliases: []string{"config"},
 		Short:   "`config` node exporter properties",
 		Long:    "`config` node exporter properties",
+		Args:    cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
-			if len(args) > 0 {
-				loadConfiguration(config, args[0])
-			}
+			loadConfiguration(config, args[0])
 
 			c := api.NewController(config)
 			c.Run()
