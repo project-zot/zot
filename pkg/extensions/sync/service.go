@@ -575,7 +575,7 @@ func (service *BaseService) FetchManifest(ctx context.Context, repo, reference s
 
 	remoteRepo := service.getRemoteRepo(repo)
 	if remoteRepo == "" {
-		service.log.Info().Str("remote", remoteURL).Str("repo", repo).Str("reference", reference).
+		service.log.Debug().Str("remote", remoteURL).Str("repo", repo).Str("reference", reference).
 			Msg("will not sync image, filtered out by content or exclude rules")
 
 		return nil, zerr.ErrSyncImageFilteredOut
@@ -634,7 +634,7 @@ func (service *BaseService) SyncImage(ctx context.Context, repo, reference strin
 	// Content and exclude rules are local config — apply them before credential refresh or upstream I/O.
 	remoteRepo := service.getRemoteRepo(repo)
 	if remoteRepo == "" {
-		service.log.Info().Str("remote", service.remoteHostName()).Str("repo", repo).Str("reference", reference).
+		service.log.Debug().Str("remote", service.remoteHostName()).Str("repo", repo).Str("reference", reference).
 			Msg("will not sync image, filtered out by content or exclude rules")
 
 		return zerr.ErrSyncImageFilteredOut
@@ -679,7 +679,7 @@ func (service *BaseService) SyncImageForStream(ctx context.Context, repo, tag st
 	// Content and exclude rules are local config — apply them before credential refresh or upstream I/O.
 	remoteRepo := service.getRemoteRepo(repo)
 	if remoteRepo == "" {
-		service.log.Info().Str("remote", service.remoteHostName()).Str("repo", repo).Str("reference", tag).
+		service.log.Debug().Str("remote", service.remoteHostName()).Str("repo", repo).Str("reference", tag).
 			Msg("will not sync image, filtered out by content or exclude rules")
 
 		return zerr.ErrSyncImageFilteredOut
@@ -724,7 +724,7 @@ func (service *BaseService) SyncReferrers(ctx context.Context, repo string,
 	// Content and exclude rules are local config — apply them before credential refresh or upstream I/O.
 	remoteRepo := service.getRemoteRepo(repo)
 	if remoteRepo == "" {
-		service.log.Info().Str("remote", service.remoteHostName()).Str("repository", repo).
+		service.log.Debug().Str("remote", service.remoteHostName()).Str("repository", repo).
 			Str("subject", subjectDigestStr).Interface("reference types", referenceTypes).
 			Msg("will not sync reference for image, filtered out by content or exclude rules")
 

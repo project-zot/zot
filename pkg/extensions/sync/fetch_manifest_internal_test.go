@@ -3,7 +3,10 @@
 package sync //nolint:testpackage // white-box test for BaseService.FetchManifest against a local ocidir "remote"
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -118,6 +121,55 @@ func TestFetchManifestContentFilteredOut(t *testing.T) {
 
 	_, err := service.FetchManifest(context.Background(), "repo-a", predictTestTag)
 	require.ErrorIs(t, err, zerr.ErrSyncImageFilteredOut)
+}
+
+// TestContentFilteredOutLogLevel: next to an on-demand mirror, a request for a repository the content
+// rules leave out is the normal case. The four entry points say so at debug level.
+func TestContentFilteredOutLogLevel(t *testing.T) {
+	t.Parallel()
+
+	const repo = "repo-a"
+
+	content := []syncconf.Content{{Prefix: "some-other-prefix/**"}}
+	subject := godigest.FromString("subject")
+
+	var logs bytes.Buffer
+
+	service := newFetchManifestTestService(t.TempDir(), content, nil)
+	service.log = log.NewLoggerWithWriter("debug", &logs)
+
+	_, err := service.FetchManifest(context.Background(), repo, predictTestTag)
+	require.ErrorIs(t, err, zerr.ErrSyncImageFilteredOut)
+
+	err = service.SyncImage(context.Background(), repo, predictTestTag)
+	require.ErrorIs(t, err, zerr.ErrSyncImageFilteredOut)
+
+	err = service.SyncImageForStream(context.Background(), repo, predictTestTag, subject)
+	require.ErrorIs(t, err, zerr.ErrSyncImageFilteredOut)
+
+	err = service.SyncReferrers(context.Background(), repo, subject.String(), nil)
+	require.ErrorIs(t, err, zerr.ErrSyncImageFilteredOut)
+
+	levels := map[string][]string{}
+
+	scanner := bufio.NewScanner(&logs)
+	for scanner.Scan() {
+		var line struct {
+			Level   string `json:"level"`
+			Message string `json:"message"`
+		}
+
+		require.NoError(t, json.Unmarshal(scanner.Bytes(), &line))
+
+		levels[line.Message] = append(levels[line.Message], line.Level)
+	}
+
+	require.NoError(t, scanner.Err())
+
+	assert.Equal(t, map[string][]string{
+		"will not sync image, filtered out by content or exclude rules":               {"debug", "debug", "debug"},
+		"will not sync reference for image, filtered out by content or exclude rules": {"debug"},
+	}, levels)
 }
 
 func TestFetchManifestOnlySignedRejectsUnsigned(t *testing.T) {
