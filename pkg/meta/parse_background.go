@@ -15,7 +15,10 @@ import (
 	stypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
-var errStorageParsePanic = errors.New("storage parse panicked")
+var (
+	errStorageParsePanic      = errors.New("storage parse panicked")
+	errStorageParseIncomplete = errors.New("storage parse incomplete")
+)
 
 // StorageParseStatus reports the state of the startup storage->metaDB parse.
 // With storage.metaDBStartupParse: background the parse runs after Init
@@ -93,7 +96,9 @@ func (s *StorageParseStatus) Err() error {
 //
 // Cancelling ctx stops the walk between repos; wait on Done before closing the
 // metaDB. The fast-restart stamp is written only after a complete walk, as in
-// the blocking path. A panic in the walk is recovered and reported as an error.
+// the blocking path. A panic in the walk is recovered and reported as an error,
+// and so is a walk with failed or partial repos, so Ready stays false and
+// retention stays held until a restart reparses.
 func StartBackgroundParseStorage(ctx context.Context, metaDB mTypes.MetaDB, storeController stypes.StoreController,
 	fastRestart bool, fastRestartStamp string, log log.Logger, metrics monitoring.MetricServer,
 ) *StorageParseStatus {

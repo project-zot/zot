@@ -105,6 +105,12 @@ func parseStorageWith(ctx context.Context, metaDB mTypes.MetaDB, storeController
 	}
 
 	for _, repo := range getReposToBeDeleted(allStorageRepos, allMetaDBRepos) {
+		if err := ctx.Err(); err != nil {
+			log.Warn().Err(err).Str("component", "metadb").Msg("storage parse cancelled")
+
+			return parseStats{}, err
+		}
+
 		recreated, err := deleteStaleRepoMeta(repo, metaDB, storeController, log, opts)
 		if err != nil {
 			log.Error().Err(err).Str("rootDir", storeController.GetImageStore(repo).RootDir()).Str("component", "metadb").
@@ -350,6 +356,19 @@ func maybeParseStorage(ctx context.Context, metaDB mTypes.MetaDB, storeControlle
 	stats, err := parseStorageWith(ctx, metaDB, storeController, log, metrics, opts)
 	if err != nil {
 		return err
+	}
+
+	// A background walk serves writers while it runs, so a failed or partial
+	// repo may hold RepoMeta that maps a tag to an older digest. Report it as
+	// an error so the parse never becomes Ready and retention stays held; the
+	// blocking path keeps returning nil, as before.
+	if opts.background && !stats.complete() {
+		log.Warn().Str("component", "metadb").
+			Int("failedRepos", stats.failedRepos).Int("partialRepos", stats.partialRepos).
+			Msg("background storage parse incomplete; skipping fast-restart stamp so the next restart reparses")
+
+		return fmt.Errorf("%w: %d failed, %d partial repos", errStorageParseIncomplete,
+			stats.failedRepos, stats.partialRepos)
 	}
 
 	if fastRestartStamp == "" {

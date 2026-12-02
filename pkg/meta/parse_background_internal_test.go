@@ -298,9 +298,10 @@ func TestStartBackgroundParseIncompleteDoesNotStamp(t *testing.T) {
 		storage.StoreController{DefaultStore: store}, false, "v1", log.NewTestLogger(), nil)
 	<-status.Done()
 
-	// Incomplete, but finished: retention proceeds as after a blocking parse with failed repos.
-	require.NoError(t, status.Err())
-	require.True(t, status.Ready())
+	// A failed repo may still map a tag to an older digest in RepoMeta, so an
+	// incomplete background walk is an error and retention stays held.
+	require.ErrorIs(t, status.Err(), errStorageParseIncomplete)
+	require.False(t, status.Ready())
 }
 
 func TestStartBackgroundParseStopsOnCancel(t *testing.T) {
@@ -348,6 +349,33 @@ func TestStartBackgroundParseStopsOnCancel(t *testing.T) {
 	require.False(t, status.Ready())
 	// Only the repos already in flight when ctx was cancelled were touched.
 	require.Less(t, int(statted.Load()), len(repos))
+}
+
+func TestParseStorageStopsStaleCleanupOnCancel(t *testing.T) {
+	stale := []string{"gone1", "gone2", "gone3", "gone4"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var deleted atomic.Int32
+
+	metaDB := mocks.MetaDBMock{
+		GetAllRepoNamesFn: func() ([]string, error) { return stale, nil },
+		DeleteRepoMetaFn: func(string) error {
+			deleted.Add(1)
+			cancel()
+
+			return nil
+		},
+	}
+
+	store := mocks.MockedImageStore{GetRepositoriesFn: func() ([]string, error) { return nil, nil }}
+
+	_, err := parseStorageWith(ctx, metaDB, storage.StoreController{DefaultStore: store},
+		log.NewTestLogger(), nil, parseOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	// Cancellation is checked before each stale repo, so only the first is deleted.
+	require.Equal(t, int32(1), deleted.Load())
 }
 
 func TestStartBackgroundParseRecoversPanic(t *testing.T) {

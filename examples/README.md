@@ -294,8 +294,10 @@ While the background parse runs:
 - progress is exported as `zot_meta_parse_progress{measure="complete|repositories|processed|failed"}`.
 
 The fast-restart stamp is written only after a complete walk, as in blocking
-mode. If the background parse fails, retention stays held until the next
-restart. `metaDBStartupParse` is a top-level storage setting; it is not honored
+mode. If the background parse fails, or finishes with any repo it could not
+fully parse (logged and counted in the `failed` measure), retention stays held
+until the next restart, since that repo's metaDB tags may still point at older
+digests. `metaDBStartupParse` is a top-level storage setting; it is not honored
 under `subPaths` and does not invalidate the fast-restart stamp.
 
 `background` cannot be combined with storage quotas (`maxRepos`, or

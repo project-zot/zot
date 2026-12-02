@@ -80,6 +80,12 @@ type Controller struct {
 	metaDBParseCancel context.CancelFunc
 }
 
+// backgroundParseStore returns the store controller the background startup
+// parse walks; tests replace it to hold the walk in flight.
+var backgroundParseStore = func(sc storage.StoreController) storage.StoreController { //nolint:gochecknoglobals // test hook
+	return sc
+}
+
 // MetaDBParseStatus reports the startup storage->metaDB parse. With
 // storage.metaDBStartupParse: background it may still be running after Init
 // returns; Ready() turns true once the metaDB holds every repo in storage.
@@ -505,7 +511,7 @@ func (c *Controller) InitMetaDB() error {
 
 			c.MetaDB = driver
 			c.metaDBParseCancel = cancel
-			c.metaDBParse = meta.StartBackgroundParseStorage(ctx, driver, c.StoreController, //nolint:contextcheck
+			c.metaDBParse = meta.StartBackgroundParseStorage(ctx, driver, backgroundParseStore(c.StoreController), //nolint:contextcheck
 				fastRestart, stamp, c.Log, c.Metrics)
 
 			return nil
