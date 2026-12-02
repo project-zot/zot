@@ -1372,6 +1372,61 @@ func TestSyncLegacyCosignTagsSyncReferrers(t *testing.T) {
 	})
 }
 
+func TestSyncReferrersSkipsLegacyTagOnHeadError(t *testing.T) {
+	Convey("A failed legacy tag lookup does not prevent syncing the next tag", t, func() {
+		const repo = "repo"
+
+		ctx := t.Context()
+		logger := log.NewTestLogger()
+		upstream := storage.StoreController{DefaultStore: getImageStore(t.TempDir(), logger)}
+		downstream := getImageStore(t.TempDir(), logger)
+		subject := CreateDefaultImage()
+		signature := CreateMockCosignSignature(nil)
+		prefix := strings.Replace(subject.DigestStr(), ":", "-", 1)
+		failedTag, validTag := prefix+".sbom", prefix+".sig"
+
+		So(WriteImageToFileSystem(subject, repo, "latest", upstream), ShouldBeNil)
+		// Keep both manifests on disk so an accidental copy of the failed tag would succeed.
+		So(WriteImageToFileSystem(CreateRandomImage(), repo, failedTag, upstream), ShouldBeNil)
+		// The filesystem fixture helper writes the image config, not the empty artifact config.
+		_, _, err := upstream.DefaultStore.FullBlobUpload(ctx, repo,
+			bytes.NewReader(signature.ConfigDescriptor.Data), signature.ConfigDescriptor.Digest)
+		So(err, ShouldBeNil)
+		So(WriteImageToFileSystem(signature, repo, validTag, upstream), ShouldBeNil)
+
+		remoteRef, err := ref.New("ocidir://" + path.Join(upstream.DefaultStore.RootDir(), repo) + "@" + subject.DigestStr())
+		So(err, ShouldBeNil)
+		localRef, err := ref.New("ocidir://" + path.Join(downstream.RootDir(), repo) + "@" + subject.DigestStr())
+		So(err, ShouldBeNil)
+
+		service := BaseService{
+			log: logger,
+			rc:  regclient.New(),
+			remote: &mocks.SyncRemoteMock{
+				HeadManifestRefFn: func(_ context.Context, imageRef ref.Ref) (godigest.Digest, string, error) {
+					switch imageRef.Tag {
+					case failedTag:
+						return "", "", errors.New("legacy tag lookup failed")
+					case validTag:
+						return signature.Digest(), ispec.MediaTypeImageManifest, nil
+					default:
+						return "", "", fmt.Errorf("unexpected legacy tag %q", imageRef.Tag)
+					}
+				},
+			},
+			destination: &mocks.SyncDestinationMock{},
+		}
+
+		err = service.syncReferrers(ctx, []string{failedTag, validTag}, repo, repo, localRef, remoteRef, false)
+		So(err, ShouldBeNil)
+		_, digest, _, err := downstream.GetImageManifest(repo, validTag)
+		So(err, ShouldBeNil)
+		So(digest, ShouldEqual, signature.Digest())
+		_, _, _, err = downstream.GetImageManifest(repo, failedTag)
+		So(errors.Is(err, zerr.ErrManifestNotFound), ShouldBeTrue)
+	})
+}
+
 func TestOnDemandSyncReferrersNonRecursive(t *testing.T) {
 	Convey("SyncReferrers (on-demand) uses non-recursive sync", t, func() {
 		// Verify that recursive calls are not made.
