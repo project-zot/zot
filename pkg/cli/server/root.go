@@ -155,19 +155,12 @@ func newScrubCmd(conf *config.Config) *cobra.Command {
 		Aliases: []string{"scrub"},
 		Short:   "`scrub` checks manifest/blob integrity",
 		Long:    "`scrub` checks manifest/blob integrity",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			logger := zlog.NewLogger("info", "")
 
-			if len(args) > 0 {
-				if err := LoadConfiguration(conf, args[0]); err != nil {
-					return err
-				}
-			} else {
-				if err := cmd.Usage(); err != nil {
-					return err
-				}
-
-				return nil
+			if err := LoadConfiguration(conf, args[0]); err != nil {
+				return err
 			}
 
 			// Do not show usage on errors which are not related to cummand line arguments

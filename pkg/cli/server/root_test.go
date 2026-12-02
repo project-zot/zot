@@ -3287,7 +3287,8 @@ func TestScrub(t *testing.T) {
 	Convey("Test scrub no args", t, func(c C) {
 		os.Args = []string{"cli_test", "scrub"}
 		err := cli.NewServerRootCmd().Execute()
-		So(err, ShouldBeNil)
+		So(err, ShouldNotBeNil)
+		So(err.Error(), ShouldContainSubstring, "accepts 1 arg(s), received 0")
 	})
 
 	Convey("Test scrub config", t, func(c C) {
