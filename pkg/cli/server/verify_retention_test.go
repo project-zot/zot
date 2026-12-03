@@ -282,7 +282,9 @@ func TestRetentionCheckNegative(t *testing.T) {
 				err := cli.NewServerRootCmd().Execute()
 				// Flag parsing should fail before reaching RunE
 				So(err, ShouldNotBeNil)
-				So(err.Error(), ShouldContainSubstring, "invalid duration")
+				So(err.Error(), ShouldContainSubstring, testCase.flag)
+				So(err.Error(), ShouldContainSubstring, testCase.flagValue)
+				So(err.Error(), ShouldContainSubstring, "must be a duration like")
 			})
 		}
 	})
