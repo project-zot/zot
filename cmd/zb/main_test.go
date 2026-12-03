@@ -3,6 +3,7 @@ package main //nolint:testpackage // separate binary
 import (
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -36,6 +37,47 @@ func TestIntegration(t *testing.T) {
 		So(cl, ShouldNotBeNil)
 
 		So(cl.Execute(), ShouldBeNil)
+	})
+}
+
+func TestRootCmdArgs(t *testing.T) {
+	Convey("--version exits without running the benchmark", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--version", "http://127.0.0.1:1"})
+		So(cl.Execute(), ShouldBeNil)
+	})
+
+	Convey("--list-tests lists the tests without a URL", t, func() {
+		stdout, logOut, logFlags := os.Stdout, log.Writer(), log.Flags()
+		reader, writer, err := os.Pipe()
+		So(err, ShouldBeNil)
+
+		defer func() {
+			os.Stdout = stdout
+			log.SetOutput(logOut)
+			log.SetFlags(logFlags)
+			_ = writer.Close()
+		}()
+
+		os.Stdout = writer
+
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--list-tests", "--test-regex", "^Pull 1MB$"})
+		cl.SetOut(io.Discard)
+		execErr := cl.Execute()
+
+		So(writer.Close(), ShouldBeNil)
+
+		out, err := io.ReadAll(reader)
+		So(err, ShouldBeNil)
+		So(execErr, ShouldBeNil)
+		So(strings.TrimSpace(string(out)), ShouldEqual, "Pull 1MB")
+	})
+
+	Convey("a concurrency below 1 is rejected", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--concurrency", "0", "http://127.0.0.1:1"})
+		So(func() { _ = cl.Execute() }, ShouldPanicWith, "concurrency must be at least 1")
 	})
 }
 

@@ -30,33 +30,15 @@ func NewPerfRootCmd() *cobra.Command {
 				logger := log.NewLogger("info", "")
 				logger.Info().Str("distribution-spec", distspec.Version).Str("commit", buildinfo.Commit).
 					Str("binary-type", buildinfo.BinaryType).Str("go version", buildinfo.GoVersion).Msg("version")
-			}
-
-			if len(args) == 0 {
-				_ = cmd.Usage()
-				cmd.SilenceErrors = false
 
 				return
-			}
-
-			url := ""
-			if len(args) > 0 {
-				url = args[0]
-			}
-
-			var err error
-
-			if requests < concurrency {
-				panic("requests cannot be less than concurrency")
-			}
-
-			if maxTimeoutFailures < 0 {
-				panic("max-timeout-failures cannot be negative")
 			}
 
 			var testRegex *regexp.Regexp
 
 			if testRegexStr != "" {
+				var err error
+
 				testRegex, err = regexp.Compile(testRegexStr)
 				if err != nil {
 					panic("Test filter regex was invalid: " + err.Error())
@@ -67,6 +49,27 @@ func NewPerfRootCmd() *cobra.Command {
 				ListTests(testRegex)
 
 				return
+			}
+
+			if len(args) == 0 {
+				_ = cmd.Usage()
+				cmd.SilenceErrors = false
+
+				return
+			}
+
+			url := args[0]
+
+			if concurrency < 1 {
+				panic("concurrency must be at least 1")
+			}
+
+			if requests < concurrency {
+				panic("requests cannot be less than concurrency")
+			}
+
+			if maxTimeoutFailures < 0 {
+				panic("max-timeout-failures cannot be negative")
 			}
 
 			requests = concurrency * (requests / concurrency)
