@@ -1390,7 +1390,7 @@ func TestGarbageCollectAndRetentionMetaDB(t *testing.T) {
 						}, audit, log, metrics)
 					}
 
-					blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 
 					content := []byte("test-data3")
@@ -2759,7 +2759,7 @@ func TestGarbageCollectAndRetentionNoMetaDB(t *testing.T) {
 						}, audit, log, metrics)
 					}
 
-					blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 
 					content := []byte("test-data3")
@@ -3666,7 +3666,7 @@ func TestGCRemoveRepoAfterAllBlobsGCed(t *testing.T) {
 		// it stays younger than the GC delay and is not deleted before RemoveIdleRepository.
 		time.Sleep(1 * time.Second)
 
-		uploadID, err := imgStore.NewBlobUpload(ctx, repoName)
+		uploadID, err := imgStore.NewBlobUpload(ctx, repoName, godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		gcInstance := gc.NewGarbageCollect(imgStore, nil, gc.Options{
@@ -3709,7 +3709,7 @@ func TestGCRemoveRepoAfterAllBlobsGCed(t *testing.T) {
 		err = imgStore.DeleteImageManifest(ctx, repoName, "v1", true)
 		So(err, ShouldBeNil)
 
-		_, err = imgStore.NewBlobUpload(ctx, repoName)
+		_, err = imgStore.NewBlobUpload(ctx, repoName, godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		// Blobs and the upload are both older than the delay: deleteBlobUploads

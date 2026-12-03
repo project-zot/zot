@@ -114,6 +114,25 @@ func (b *blockedUploadBody) unblock() {
 	b.releaseOnce.Do(func() { close(b.release) })
 }
 
+// writeUploadOutsideStore appends data to an upload directly through the
+// storage driver, as another zot instance sharing the storage would.
+func writeUploadOutsideStore(t *testing.T, driver storageTypes.Driver, uploadPath string, data []byte) {
+	t.Helper()
+
+	writer, err := driver.Writer(uploadPath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newUploadHashGateStore(t *testing.T) (storageTypes.ImageStore, *uploadHashGateDriver, string) {
 	t.Helper()
 
@@ -139,14 +158,14 @@ func TestFinalizeSealsUploadBeforeDigest(t *testing.T) {
 	verified := []byte("verified-content")
 	digest := godigest.FromBytes(verified)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutBlobChunkStreamed(ctx, repo, uuid, bytes.NewReader(verified)); err != nil {
-		t.Fatal(err)
-	}
 	driver.path = path.Join(root, repo, storageConstants.BlobUploadDir, uuid)
+	// Written outside the store so the session has no digest of it and
+	// finalization reads the upload back, which is where the gate blocks.
+	writeUploadOutsideStore(t, driver, driver.path, verified)
 
 	finishErr := make(chan error, 1)
 	go func() {
@@ -207,14 +226,14 @@ func TestFinalizeWaitsForActiveUploadWriter(t *testing.T) {
 	appended := []byte("active-content")
 	digest := godigest.FromBytes(verified)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutBlobChunkStreamed(ctx, repo, uuid, bytes.NewReader(verified)); err != nil {
-		t.Fatal(err)
-	}
 	driver.path = path.Join(root, repo, storageConstants.BlobUploadDir, uuid)
+	// Written outside the store so the session has no digest of it and
+	// finalization reads the upload back, which is where the gate blocks.
+	writeUploadOutsideStore(t, driver, driver.path, verified)
 
 	body := &blockedUploadBody{
 		data:    appended,
@@ -291,7 +310,7 @@ func TestFinalizeKeepsSealedSessionWhenSourceRemains(t *testing.T) {
 	repo := "source-remains"
 	content := []byte("sealed-content")
 	digest := godigest.FromBytes(content)
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +353,7 @@ func TestDeleteBlobUploadIfIdleCleansSealedSource(t *testing.T) {
 	repo := "idle-sealed-source"
 	content := []byte("sealed-content")
 	digest := godigest.FromBytes(content)
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +389,7 @@ func TestDeleteBlobUploadIfIdleDoesNotWaitForActiveWriter(t *testing.T) {
 
 	ctx := context.Background()
 	repo := "gc-busy-upload"
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +463,7 @@ func TestRemoveIdleRepositoryKeepsRepoDuringUnlistedUpload(t *testing.T) {
 	ctx := context.Background()
 	repo := "unlisted-upload"
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,7 +828,7 @@ func TestRemoveIdleRepositoryKeepsRepoDuringUnlistedFinish(t *testing.T) {
 	data := []byte("committed")
 	digest := godigest.FromBytes(data)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -874,7 +893,7 @@ func TestRemoveIdleRepositoryKeepsParentWhileChildUploadIsUnlisted(t *testing.T)
 		t.Fatal(err)
 	}
 
-	uuid, err := store.NewBlobUpload(ctx, child)
+	uuid, err := store.NewBlobUpload(ctx, child, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}

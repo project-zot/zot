@@ -1528,7 +1528,7 @@ func TestDestinationRegistry(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// create a blob/layer
-		upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -1554,7 +1554,7 @@ func TestDestinationRegistry(t *testing.T) {
 
 		for i := 0; i < 4; i++ {
 			// upload image config blob
-			upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -1741,7 +1741,7 @@ func TestDestinationRegistry(t *testing.T) {
 				So(digest, ShouldNotBeNil)
 
 				// Upload blob
-				upload, err := tempImgStore.NewBlobUpload(context.Background(), repoName)
+				upload, err := tempImgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -1757,7 +1757,7 @@ func TestDestinationRegistry(t *testing.T) {
 				cdigest := godigest.FromBytes(cblob)
 				So(cdigest, ShouldNotBeNil)
 
-				upload, err = tempImgStore.NewBlobUpload(context.Background(), repoName)
+				upload, err = tempImgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -1850,7 +1850,7 @@ func TestDestinationRegistry(t *testing.T) {
 			// upload image
 
 			// create a blob/layer
-			upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -1870,7 +1870,7 @@ func TestDestinationRegistry(t *testing.T) {
 			So(blob, ShouldEqual, buflen)
 
 			// upload image config blob
-			upload, err = imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 

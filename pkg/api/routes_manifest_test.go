@@ -672,7 +672,7 @@ func TestHTTPStorageClassStatusMapping(t *testing.T) {
 		Convey("CreateBlobUpload", func() {
 			run := func(newErr error) (int, string) {
 				handler := newHandler(mocks.MockedImageStore{
-					NewBlobUploadFn: func(_ context.Context, _ string) (string, error) {
+					NewBlobUploadFn: func(_ context.Context, _ string, _ godigest.Algorithm) (string, error) {
 						return "", newErr
 					},
 				})

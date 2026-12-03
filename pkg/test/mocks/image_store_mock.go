@@ -31,7 +31,7 @@ type MockedImageStore struct {
 	BlobUploadPathFn       func(repo string, uuid string) string
 	StatBlobUploadFn       func(repo string, uuid string) (bool, int64, time.Time, error)
 	ListBlobUploadsFn      func(repo string) ([]string, error)
-	NewBlobUploadFn        func(ctx context.Context, repo string) (string, error)
+	NewBlobUploadFn        func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error)
 	GetBlobUploadFn        func(repo string, uuid string) (int64, error)
 	BlobUploadInfoFn       func(repo string, uuid string) (int64, error)
 	PutBlobChunkStreamedFn func(ctx context.Context, repo string, uuid string, body io.Reader) (int64, error)
@@ -258,9 +258,11 @@ func (is MockedImageStore) StatBlobUpload(repo string, uuid string) (bool, int64
 	return true, 0, time.Time{}, nil
 }
 
-func (is MockedImageStore) NewBlobUpload(ctx context.Context, repo string) (string, error) {
+func (is MockedImageStore) NewBlobUpload(
+	ctx context.Context, repo string, algorithm godigest.Algorithm,
+) (string, error) {
 	if is.NewBlobUploadFn != nil {
-		return is.NewBlobUploadFn(ctx, repo)
+		return is.NewBlobUploadFn(ctx, repo, algorithm)
 	}
 
 	return "", nil

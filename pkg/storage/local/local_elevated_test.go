@@ -36,7 +36,7 @@ func TestElevatedPrivilegesInvalidDedupe(t *testing.T) {
 		}, log)
 		imgStore := local.NewImageStore(dir, true, true, log, metrics, nil, cacheDriver, nil, nil)
 
-		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -69,7 +69,7 @@ func TestElevatedPrivilegesInvalidDedupe(t *testing.T) {
 			panic(err)
 		}
 
-		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2")
+		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 

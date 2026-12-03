@@ -107,7 +107,7 @@ func TestAzurePullRange(t *testing.T) {
 		So(err, ShouldBeNil)
 		defer cleanupAzureStorage(storeDriver, testDir)
 
-		upload, err := imgStore.NewBlobUpload(context.Background(), "test")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 

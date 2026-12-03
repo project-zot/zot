@@ -389,7 +389,7 @@ func TestRemoveIdleRepository(t *testing.T) {
 		store := newStore(rootDir)
 		ctx := context.Background()
 
-		_, err := store.NewBlobUpload(ctx, "repo")
+		_, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		removed, err := removeIdle(store, "repo", 0)
@@ -2779,7 +2779,7 @@ func TestBlobUploadWriterMissing(t *testing.T) {
 		So(store, ShouldNotBeNil)
 
 		Convey("NewBlobUpload → ErrRepoNotFound", func() {
-			uid, err := store.NewBlobUpload(context.Background(), repo)
+			uid, err := store.NewBlobUpload(context.Background(), repo, godigest.Canonical)
 			So(uid, ShouldEqual, "")
 			So(errors.Is(err, zerr.ErrRepoNotFound), ShouldBeTrue)
 			So(errclass.IsStorageObjectMissing(err), ShouldBeFalse)

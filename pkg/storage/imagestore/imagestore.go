@@ -1447,8 +1447,18 @@ func (is *ImageStore) StatBlobUpload(repo, uuid string) (bool, int64, time.Time,
 	return true, binfo.Size(), binfo.ModTime(), nil
 }
 
-// NewBlobUpload returns the unique ID for an upload in progress.
-func (is *ImageStore) NewBlobUpload(ctx context.Context, repo string) (string, error) {
+// NewBlobUpload returns the unique ID for an upload in progress and records
+// algorithm on the session for hash-while-write. An empty algorithm means
+// Canonical for hashing only; FinishBlobUpload does not require the PUT digest
+// to match unless the client passed a concrete algorithm (POST digest-algorithm).
+func (is *ImageStore) NewBlobUpload(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
+	enforce := algorithm != ""
+	if algorithm == "" {
+		algorithm = godigest.Canonical
+	} else if !algorithm.Available() {
+		return "", zerr.ErrBadBlobDigest
+	}
+
 	if err := is.InitRepo(ctx, repo); err != nil {
 		is.log.Error().Err(err).Msg("failed to initialize repo")
 
@@ -1477,6 +1487,8 @@ func (is *ImageStore) NewBlobUpload(ctx context.Context, repo string) (string, e
 	}
 
 	defer writer.Close()
+
+	is.uploads.create(blobUploadPath, algorithm, enforce)
 
 	return uid, nil
 }
@@ -1594,10 +1606,15 @@ func (is *ImageStore) PutBlobChunkStreamed(ctx context.Context, repo, uuid strin
 		}
 
 		fsize := file.Size()
-		n, copyErr := io.Copy(file, body)
+		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
 
-		return closeAfterWrite(file, copyErr)
+		err = closeAfterWrite(file, copyErr)
+		if err != nil {
+			session.dropHash()
+		}
+
+		return err
 	})
 	if errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1641,10 +1658,15 @@ func (is *ImageStore) PutBlobChunk(ctx context.Context, repo, uuid string, from,
 			return zerr.ErrBadUploadRange
 		}
 
-		n, copyErr := io.Copy(file, body)
+		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
 		total = n + fsize
 
-		return closeAfterWrite(file, copyErr)
+		err = closeAfterWrite(file, copyErr)
+		if err != nil {
+			session.dropHash()
+		}
+
+		return err
 	})
 	if errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1691,8 +1713,18 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 
 	session := is.uploads.get(src)
 
+	// When the client sent POST digest-algorithm, PUT must use that algorithm.
+	// A defaulted Canonical session hash is only an optimization; a different
+	// PUT algorithm falls through to getBlobDigest inside finishBlobUpload.
+	if session.digestAlgorithmMismatch(dstDigest.Algorithm()) {
+		is.log.Error().Str("sessionAlgorithm", session.digestAlgorithm.String()).
+			Str("dstDigest", dstDigest.String()).Msg("upload digest algorithm does not match session")
+
+		return zerr.ErrBadBlobDigest
+	}
+
 	err := session.finalize(func() error {
-		return is.finishBlobUpload(repo, src, dstDigest)
+		return is.finishBlobUpload(repo, src, dstDigest, session)
 	})
 	if err == nil || errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1701,7 +1733,7 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 	return err
 }
 
-func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest) error {
+func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession) error {
 	// complete multiUploadPart
 	fileWriter, err := is.storeDriver.Writer(src, true)
 	if err != nil {
@@ -1713,6 +1745,8 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 
 		return err
 	}
+
+	uploadSize := fileWriter.Size()
 
 	if err := fileWriter.Commit(context.Background()); err != nil {
 		is.log.Error().Err(err).Msg("failed to commit file")
@@ -1730,11 +1764,16 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 		return err
 	}
 
-	srcDigest, err := getBlobDigest(is, src, dstDigest.Algorithm())
-	if err != nil {
-		is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
+	// Use the digest of the bytes this instance wrote when it covers the whole
+	// upload with the PUT digest algorithm; otherwise read the upload back.
+	srcDigest, ok := session.writtenDigest(uploadSize, dstDigest.Algorithm())
+	if !ok {
+		srcDigest, err = getBlobDigest(is, src, dstDigest.Algorithm())
+		if err != nil {
+			is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
 
-		return err
+			return err
+		}
 	}
 
 	if srcDigest != dstDigest {
