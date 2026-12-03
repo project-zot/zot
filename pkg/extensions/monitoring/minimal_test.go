@@ -60,6 +60,13 @@ func TestMetricHelpersUpdateWhenEnabled(t *testing.T) {
 			}, "zot.gc.deleted", []string{artifactType}, 3)
 		})
 
+		Convey("IncDedupeCacheFull", func() {
+			operation := uniqueMetricLabel("operation")
+			assertMinimalCounterDelta(logger, func(metricsServer monitoring.MetricServer) {
+				monitoring.IncDedupeCacheFull(metricsServer, operation)
+			}, "zot.dedupe.cache.full", []string{operation}, 1)
+		})
+
 		Convey("SetSchedulerWorkers", func() {
 			state := uniqueMetricLabel("state")
 			assertMinimalGaugeSet(logger, func(metricsServer monitoring.MetricServer) {

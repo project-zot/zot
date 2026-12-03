@@ -832,6 +832,13 @@ func TestMetricHelpersUpdateWhenEnabled(t *testing.T) {
 			}, "zot_gc_deleted_total", map[string]string{"type": artifactType}, 3)
 		})
 
+		Convey("IncDedupeCacheFull", func() {
+			operation := uniqueMetricLabel("operation")
+			assertCounterDelta(logger, func(metricsServer monitoring.MetricServer) {
+				monitoring.IncDedupeCacheFull(metricsServer, operation)
+			}, "zot_dedupe_cache_full_total", map[string]string{"operation": operation}, 1)
+		})
+
 		Convey("SetSchedulerWorkers", func() {
 			state := uniqueMetricLabel("state")
 			assertGaugeSet(logger, func(metricsServer monitoring.MetricServer) {

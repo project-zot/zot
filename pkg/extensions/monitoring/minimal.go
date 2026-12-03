@@ -40,6 +40,8 @@ const (
 	gcRuns     = metricsNamespace + ".gc.runs"
 	gcDuration = metricsNamespace + ".gc.duration.seconds"
 	gcDeleted  = metricsNamespace + ".gc.deleted"
+	// Dedupe metrics.
+	dedupeCacheFull = metricsNamespace + ".dedupe.cache.full"
 
 	metricsScrapeTimeout       = 2 * time.Minute
 	metricsScrapeCheckInterval = 30 * time.Second
@@ -236,6 +238,7 @@ func GetCounters() map[string][]string {
 		schedulerGenerators: {},
 		gcRuns:              {"error"},
 		gcDeleted:           {"type"},
+		dedupeCacheFull:     {"operation"},
 	}
 }
 
@@ -635,6 +638,15 @@ func ObserveGCDuration(ms MetricServer, latency time.Duration) {
 		Sum:  latency.Seconds(),
 	}
 	ms.SendMetric(sv)
+}
+
+func IncDedupeCacheFull(ms MetricServer, operation string) {
+	req := CounterValue{
+		Name:        dedupeCacheFull,
+		LabelNames:  []string{"operation"},
+		LabelValues: []string{operation},
+	}
+	ms.SendMetric(req)
 }
 
 func IncGCDeleted(ms MetricServer, artifactType string, count int) {
