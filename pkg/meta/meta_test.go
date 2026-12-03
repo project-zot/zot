@@ -2008,6 +2008,39 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 			So(fullImageMeta.Signatures["cosign"][1].LayersInfo[0].LayerDigest, ShouldResemble, "layer-digest")
 		})
 
+		Convey("Test AddImageSignature keeps the .sig entry when a .sbom tag follows", func() {
+			var (
+				repo1  = "repo1"
+				tag1   = "0.0.1"
+				image1 = CreateRandomImage().AsImageMeta()
+			)
+
+			err := metaDB.SetRepoReference(ctx, repo1, tag1, image1)
+			So(err, ShouldBeNil)
+
+			err = metaDB.AddManifestSignature(repo1, image1.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    fmt.Sprintf("sha256-%s.sig", image1.Digest.Encoded()),
+				SignatureDigest: "sig-digest",
+			})
+			So(err, ShouldBeNil)
+
+			err = metaDB.AddManifestSignature(repo1, image1.Digest, mTypes.SignatureMetadata{
+				SignatureType:   "cosign",
+				SignatureTag:    fmt.Sprintf("sha256-%s.sbom", image1.Digest.Encoded()),
+				SignatureDigest: "sbom-digest",
+			})
+			So(err, ShouldBeNil)
+
+			repoMeta, err := metaDB.GetRepoMeta(ctx, repo1)
+			So(err, ShouldBeNil)
+			So(repoMeta.Signatures[image1.Digest.String()]["cosign"], ShouldHaveLength, 2)
+			So(repoMeta.Signatures[image1.Digest.String()]["cosign"][0].SignatureManifestDigest,
+				ShouldResemble, "sig-digest")
+			So(repoMeta.Signatures[image1.Digest.String()]["cosign"][1].SignatureManifestDigest,
+				ShouldResemble, "sbom-digest")
+		})
+
 		Convey("Test RefreshSignaturesValidity", func() {
 			Convey("a signed index is verified when a child row is corrupt", func() {
 				repo := "repo1"
