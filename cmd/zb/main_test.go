@@ -3,6 +3,7 @@ package main //nolint:testpackage // separate binary
 import (
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,9 +48,16 @@ func TestRootCmdArgs(t *testing.T) {
 	})
 
 	Convey("--list-tests lists the tests without a URL", t, func() {
-		stdout := os.Stdout
+		stdout, logOut, logFlags := os.Stdout, log.Writer(), log.Flags()
 		reader, writer, err := os.Pipe()
 		So(err, ShouldBeNil)
+
+		defer func() {
+			os.Stdout = stdout
+			log.SetOutput(logOut)
+			log.SetFlags(logFlags)
+			_ = writer.Close()
+		}()
 
 		os.Stdout = writer
 
@@ -58,7 +66,6 @@ func TestRootCmdArgs(t *testing.T) {
 		cl.SetOut(io.Discard)
 		execErr := cl.Execute()
 
-		os.Stdout = stdout
 		So(writer.Close(), ShouldBeNil)
 
 		out, err := io.ReadAll(reader)
