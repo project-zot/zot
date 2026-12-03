@@ -284,7 +284,7 @@ func TestRetentionCheckNegative(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldContainSubstring, testCase.flag)
 				So(err.Error(), ShouldContainSubstring, testCase.flagValue)
-				So(err.Error(), ShouldContainSubstring, "must be a duration")
+				So(err.Error(), ShouldContainSubstring, "must be a duration like")
 			})
 		}
 	})
