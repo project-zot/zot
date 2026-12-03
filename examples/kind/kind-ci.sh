@@ -76,7 +76,9 @@ make oci-image
 # copy the image
 COMMIT_HASH=$(git describe --always --tags --long)
 echo "deploy zot-build:${COMMIT_HASH} image to local registry"
-skopeo copy --format=oci --dest-tls-verify=false oci:oci docker://localhost:5001/zot-build:${COMMIT_HASH}
+# The OCI layout also contains zot-nonroot-linux-amd64. Name the image this
+# deployment runs; skopeo refuses an unnamed source when more than one exists.
+skopeo copy --format=oci --dest-tls-verify=false oci:oci:zot-linux-amd64 docker://localhost:5001/zot-build:${COMMIT_HASH}
 
 # deploy the image
 kubectl apply -f examples/metrics/kubernetes/zot-extended/deployment.yaml
