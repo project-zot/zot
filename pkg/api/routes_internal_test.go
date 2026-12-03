@@ -83,12 +83,19 @@ func newFinalizeRouteHandler(t *testing.T, driver *finalizeReaderFaultDriver) (
 	repo := "repo"
 	content := []byte("finalize-content")
 	digest := godigest.FromBytes(content)
-	uuid, err := store.NewBlobUpload(ctx, repo)
-	require.NoError(t, err)
-	_, err = store.PutBlobChunkStreamed(ctx, repo, uuid, bytes.NewReader(content))
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	require.NoError(t, err)
 
-	driver.path = store.BlobUploadPath(repo, uuid)
+	// Write through the driver so the session has no cached digest and finish
+	// takes getBlobDigest (the path these storage-error cases exercise).
+	uploadPath := store.BlobUploadPath(repo, uuid)
+	writer, err := driver.Writer(uploadPath, true)
+	require.NoError(t, err)
+	_, err = writer.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	driver.path = uploadPath
 	controller := &Controller{
 		Config:          config.New(),
 		Log:             log.NewTestLogger(),

@@ -74,7 +74,10 @@ type ImageStore interface { //nolint:interfacebloat
 	BlobUploadPath(repo, uuid string) string
 	StatBlobUpload(repo, uuid string) (bool, int64, time.Time, error)
 	ListBlobUploads(repo string) ([]string, error)
-	NewBlobUpload(ctx context.Context, repo string) (string, error)
+	// NewBlobUpload starts an upload session that hashes chunks with algorithm.
+	// An empty algorithm means Canonical for hashing only; a concrete value
+	// (POST digest-algorithm) must match the PUT digest algorithm.
+	NewBlobUpload(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error)
 	GetBlobUpload(repo, uuid string) (int64, error)
 	PutBlobChunkStreamed(ctx context.Context, repo, uuid string, body io.Reader) (int64, error)
 	PutBlobChunk(ctx context.Context, repo, uuid string, from, to int64, body io.Reader) (int64, error)

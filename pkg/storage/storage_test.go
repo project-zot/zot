@@ -1300,14 +1300,14 @@ func TestStorageAPIs(t *testing.T) {
 				})
 
 				Convey("New blob upload", func() {
-					upload, err := imgStore.NewBlobUpload(context.Background(), "test")
+					upload, err := imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
 					err = imgStore.DeleteBlobUpload("test", upload)
 					So(err, ShouldBeNil)
 
-					upload, err = imgStore.NewBlobUpload(context.Background(), "test")
+					upload, err = imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -1570,7 +1570,7 @@ func TestStorageAPIs(t *testing.T) {
 				})
 
 				Convey("New blob upload streamed", func() {
-					bupload, err := imgStore.NewBlobUpload(context.Background(), "test")
+					bupload, err := imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(bupload, ShouldNotBeEmpty)
 
@@ -1751,7 +1751,7 @@ func TestStorageAPIs(t *testing.T) {
 
 				Convey("Modify manifest in-place", func() {
 					// original blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), "replace")
+					upload, err := imgStore.NewBlobUpload(context.Background(), "replace", godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -1807,7 +1807,7 @@ func TestStorageAPIs(t *testing.T) {
 					So(err, ShouldBeNil)
 
 					// new blob to replace
-					upload, err = imgStore.NewBlobUpload(context.Background(), "replace")
+					upload, err = imgStore.NewBlobUpload(context.Background(), "replace", godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -2405,7 +2405,7 @@ func TestDeleteBlobsInUse(t *testing.T) {
 				So(err, ShouldBeNil)
 
 				// create a blob/layer
-				upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+				upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -2437,7 +2437,7 @@ func TestDeleteBlobsInUse(t *testing.T) {
 				//nolint: dupl
 				for range 4 {
 					// upload image config blob
-					upload, err = imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3314,7 +3314,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 
 					repoName := "gc-long"
 
-					upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3495,7 +3495,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 					}, audit, log, metrics)
 
 					// upload orphan blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3515,7 +3515,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 					time.Sleep(1 * time.Second)
 
 					// upload blob
-					upload, err = imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3788,7 +3788,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 					repo1Name := "gc1"
 
 					// upload blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), repo1Name)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repo1Name, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3855,7 +3855,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 
 					repo2Name := "gc2"
 
-					upload, err = imgStore.NewBlobUpload(context.Background(), repo2Name)
+					upload, err = imgStore.NewBlobUpload(context.Background(), repo2Name, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -3911,7 +3911,7 @@ func TestGarbageCollectImageManifest(t *testing.T) {
 
 					// immediately upload any other image to second repo which should invoke GC inline, but expect layers to persist
 
-					upload, err = imgStore.NewBlobUpload(context.Background(), repo2Name)
+					upload, err = imgStore.NewBlobUpload(context.Background(), repo2Name, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -4200,7 +4200,7 @@ func TestGarbageCollectImageIndex(t *testing.T) {
 					}, audit, log, metrics)
 
 					// upload orphan blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -4514,7 +4514,7 @@ func TestGarbageCollectChainedImageIndexes(t *testing.T) {
 				}, audit, log, metrics)
 
 				// upload orphan blob
-				upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+				upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -4559,7 +4559,7 @@ func TestGarbageCollectChainedImageIndexes(t *testing.T) {
 
 				for range 4 { //nolint: dupl
 					// upload image config blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -4646,7 +4646,7 @@ func TestGarbageCollectChainedImageIndexes(t *testing.T) {
 
 				for range 3 { //nolint: dupl
 					// upload image config blob
-					upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+					upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 					So(err, ShouldBeNil)
 					So(upload, ShouldNotBeEmpty)
 
@@ -4961,7 +4961,7 @@ func pushRandomImageIndex(imgStore storageTypes.ImageStore, repoName string,
 
 	for range 4 { //nolint: dupl
 		// upload image config blob
-		upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -5349,7 +5349,7 @@ func TestCheckBlobEmptyBlob(t *testing.T) {
 	emptyContent := []byte{}
 	emptyDigest := godigest.FromBytes(emptyContent)
 
-	upload, err := imgStore.NewBlobUpload(ctx, repo)
+	upload, err := imgStore.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatalf("NewBlobUpload: %v", err)
 	}

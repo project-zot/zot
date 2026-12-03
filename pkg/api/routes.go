@@ -2171,7 +2171,7 @@ func (rh *RouteHandler) CreateBlobUpload(response http.ResponseWriter, request *
 		}
 
 		if err != nil || !userCanMount {
-			upload, err := imgStore.NewBlobUpload(ctx, name)
+			upload, err := imgStore.NewBlobUpload(ctx, name, digestAlgorithm)
 			if err != nil {
 				if writeStorageClassError(response, err) {
 					rh.c.Log.Error().Err(err).Msg("failed to start blob upload due to storage failure")
@@ -2215,7 +2215,7 @@ func (rh *RouteHandler) CreateBlobUpload(response http.ResponseWriter, request *
 		return
 	}
 
-	upload, err := imgStore.NewBlobUpload(ctx, name)
+	upload, err := imgStore.NewBlobUpload(ctx, name, digestAlgorithm)
 	if err != nil {
 		if writeStorageClassError(response, err) {
 			rh.c.Log.Error().Err(err).Msg("failed to start blob upload due to storage failure")

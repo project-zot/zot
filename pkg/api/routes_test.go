@@ -1318,7 +1318,7 @@ func TestRoutes(t *testing.T) {
 				},
 				map[string]string{},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", zerr.ErrRepoNotFound
 					},
 					CheckBlobFn: func(ctx context.Context, repo string, digest godigest.Digest) (bool, int64, error) {
@@ -1337,7 +1337,7 @@ func TestRoutes(t *testing.T) {
 					CheckBlobFn: func(ctx context.Context, repo string, digest godigest.Digest) (bool, int64, error) {
 						return false, 0, zerr.ErrBlobNotFound
 					},
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", ErrUnexpectedError
 					},
 				})
@@ -1351,7 +1351,7 @@ func TestRoutes(t *testing.T) {
 				},
 				map[string]string{},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", zerr.ErrRepoNotFound
 					},
 					CheckBlobFn: func(ctx context.Context, repo string, digest godigest.Digest) (bool, int64, error) {
@@ -1369,7 +1369,7 @@ func TestRoutes(t *testing.T) {
 					"Content-Type": "badContentType",
 				},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", zerr.ErrRepoNotFound
 					},
 					CheckBlobFn: func(ctx context.Context, repo string, digest godigest.Digest) (bool, int64, error) {
@@ -1450,7 +1450,7 @@ func TestRoutes(t *testing.T) {
 					"Content-Length": "100",
 				},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", zerr.ErrRepoNotFound
 					},
 				})
@@ -1464,7 +1464,7 @@ func TestRoutes(t *testing.T) {
 					"Content-Length": "100",
 				},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", zerr.ErrInvalidRepositoryName
 					},
 				})
@@ -1496,7 +1496,7 @@ func TestRoutes(t *testing.T) {
 					"Content-Length": "100",
 				},
 				&mocks.MockedImageStore{
-					NewBlobUploadFn: func(ctx context.Context, repo string) (string, error) {
+					NewBlobUploadFn: func(ctx context.Context, repo string, algorithm godigest.Algorithm) (string, error) {
 						return "", ErrUnexpectedError
 					},
 				})

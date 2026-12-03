@@ -321,7 +321,7 @@ func TestGetOCIReferrers(t *testing.T) {
 		layers := image.Layers
 
 		for _, content := range layers {
-			upload, err := imgStore.NewBlobUpload(context.Background(), repo)
+			upload, err := imgStore.NewBlobUpload(context.Background(), repo, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -603,7 +603,7 @@ func TestNegativeCasesObjectsStorage(t *testing.T) {
 			So(imgStore, ShouldNotBeNil)
 
 			So(imgStore.InitRepo(context.Background(), testImage), ShouldBeNil)
-			upload, err := imgStore.NewBlobUpload(context.Background(), testImage)
+			upload, err := imgStore.NewBlobUpload(context.Background(), testImage, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -666,7 +666,7 @@ func TestNegativeCasesObjectsStorage(t *testing.T) {
 			_, err := imgStore.ValidateRepo(testImage)
 			So(err, ShouldNotBeNil)
 
-			upload, err := imgStore.NewBlobUpload(context.Background(), testImage)
+			upload, err := imgStore.NewBlobUpload(context.Background(), testImage, godigest.Canonical)
 			So(err, ShouldNotBeNil)
 
 			content := []byte("test-data1")
@@ -761,7 +761,7 @@ func TestNegativeCasesObjectsStorage(t *testing.T) {
 					return nil, errS3
 				},
 			})
-			_, err := imgStore.NewBlobUpload(context.Background(), testImage)
+			_, err := imgStore.NewBlobUpload(context.Background(), testImage, godigest.Canonical)
 			So(err, ShouldNotBeNil)
 		})
 
@@ -1004,7 +1004,7 @@ func TestS3Dedupe(t *testing.T) {
 		defer cleanupStorage(storeDriver, testDir)
 
 		// manifest1
-		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -1078,7 +1078,7 @@ func TestS3Dedupe(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// manifest2
-		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2")
+		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -1253,7 +1253,7 @@ func TestS3Dedupe(t *testing.T) {
 			defer cleanupStorage(storeDriver, testDir)
 
 			// manifest3 without dedupe
-			upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe3")
+			upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe3", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -1449,7 +1449,7 @@ func TestS3Dedupe(t *testing.T) {
 		defer cleanupStorage(storeDriver, testDir)
 
 		// manifest1
-		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -1517,7 +1517,7 @@ func TestS3Dedupe(t *testing.T) {
 		So(err, ShouldBeNil)
 
 		// manifest2
-		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2")
+		upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -3308,7 +3308,7 @@ func TestS3PullRange(t *testing.T) {
 		defer cleanupStorage(storeDriver, testDir)
 
 		// create a blob/layer
-		upload, err := imgStore.NewBlobUpload(context.Background(), "index")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -3379,7 +3379,7 @@ func TestS3PullRange(t *testing.T) {
 
 		Convey("With Dedupe", func() {
 			// create a blob/layer with same content
-			upload, err := imgStore.NewBlobUpload(context.Background(), "dupindex")
+			upload, err := imgStore.NewBlobUpload(context.Background(), "dupindex", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -3486,7 +3486,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 		defer cleanupStorage(storeDriver, testDir)
 
 		// create a blob/layer
-		upload, err := imgStore.NewBlobUpload(context.Background(), "index")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -3508,7 +3508,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 		So(blob, ShouldEqual, buflen)
 
 		// upload image config blob
-		upload, err = imgStore.NewBlobUpload(context.Background(), "index")
+		upload, err = imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -3555,7 +3555,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 		// create another manifest but upload using its sha256 reference
 
 		// upload image config blob
-		upload, err = imgStore.NewBlobUpload(context.Background(), "index")
+		upload, err = imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -3601,7 +3601,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 
 		Convey("Image index", func() {
 			// upload image config blob
-			upload, err = imgStore.NewBlobUpload(context.Background(), "index")
+			upload, err = imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -3672,7 +3672,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			// upload another image config blob
-			upload, err = imgStore.NewBlobUpload(context.Background(), "index")
+			upload, err = imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -3834,7 +3834,7 @@ func TestS3ManifestImageIndex(t *testing.T) {
 
 			Convey("Update an index tag with different manifest", func() {
 				// create a blob/layer
-				upload, err := imgStore.NewBlobUpload(context.Background(), "index")
+				upload, err := imgStore.NewBlobUpload(context.Background(), "index", godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 

@@ -272,7 +272,7 @@ func TestDedupeBlobKeepsUploadUntilLinked(t *testing.T) {
 
 		So(imgStore.InitRepo(ctx, "repo-push"), ShouldBeNil)
 
-		uuid, err := imgStore.NewBlobUpload(ctx, "repo-push")
+		uuid, err := imgStore.NewBlobUpload(ctx, "repo-push", godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		_, err = imgStore.PutBlobChunkStreamed(ctx, "repo-push", uuid, bytes.NewReader(content))
@@ -431,7 +431,7 @@ func TestDedupeBlobRepairSnapshot(t *testing.T) {
 
 		So(imgStore.InitRepo(ctx, "repo-push"), ShouldBeNil)
 
-		uuid, err := imgStore.NewBlobUpload(ctx, "repo-push")
+		uuid, err := imgStore.NewBlobUpload(ctx, "repo-push", godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		_, err = imgStore.PutBlobChunkStreamed(ctx, "repo-push", uuid, bytes.NewReader(content))

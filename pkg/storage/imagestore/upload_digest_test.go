@@ -59,7 +59,7 @@ func newUploadDigestStore(t *testing.T) (storageTypes.ImageStore, *uploadReadCou
 	logger := log.NewTestLogger()
 	driver := &uploadReadCounter{Driver: local.New(true)}
 	store := imagestore.NewImageStore(t.TempDir(), "", false, false, logger,
-		monitoring.NewMetricsServer(false, logger), nil, driver, nil, nil, nil)
+		monitoring.NewNopMetricServer(), nil, driver, nil, nil, nil)
 
 	return store, driver
 }
@@ -86,7 +86,7 @@ func TestFinishBlobUploadUsesWrittenDigest(t *testing.T) {
 	t.Run("one monolithic chunk", func(t *testing.T) {
 		store, driver := newUploadDigestStore(t)
 
-		uuid, err := store.NewBlobUpload(ctx, "repo")
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		require.NoError(t, err)
 
 		_, err = store.PutBlobChunk(ctx, "repo", uuid, 0, int64(len(content)), bytes.NewReader(content))
@@ -97,10 +97,52 @@ func TestFinishBlobUploadUsesWrittenDigest(t *testing.T) {
 		requireStoredBlob(t, store, digest, content)
 	})
 
+	t.Run("sha512 session digest skips read-back", func(t *testing.T) {
+		store, driver := newUploadDigestStore(t)
+		sha512Digest := godigest.SHA512.FromBytes(content)
+
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.SHA512)
+		require.NoError(t, err)
+
+		_, err = store.PutBlobChunkStreamed(ctx, "repo", uuid, bytes.NewReader(content))
+		require.NoError(t, err)
+		require.NoError(t, store.FinishBlobUpload("repo", uuid, nil, sha512Digest))
+
+		require.Zero(t, driver.uploadReads.Load(), "upload was read back from storage")
+		requireStoredBlob(t, store, sha512Digest, content)
+	})
+
+	t.Run("defaulted canonical falls back for sha512 put", func(t *testing.T) {
+		store, driver := newUploadDigestStore(t)
+		sha512Digest := godigest.SHA512.FromBytes(content)
+
+		// Empty algorithm matches POST without digest-algorithm (OCI conformance).
+		uuid, err := store.NewBlobUpload(ctx, "repo", "")
+		require.NoError(t, err)
+
+		_, err = store.PutBlobChunkStreamed(ctx, "repo", uuid, bytes.NewReader(content))
+		require.NoError(t, err)
+		require.NoError(t, store.FinishBlobUpload("repo", uuid, nil, sha512Digest))
+		require.Positive(t, driver.uploadReads.Load(), "sha512 put should read back after canonical hash")
+		requireStoredBlob(t, store, sha512Digest, content)
+	})
+
+	t.Run("explicit session algorithm must match put", func(t *testing.T) {
+		store, driver := newUploadDigestStore(t)
+
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.SHA512)
+		require.NoError(t, err)
+
+		_, err = store.PutBlobChunkStreamed(ctx, "repo", uuid, bytes.NewReader(content))
+		require.NoError(t, err)
+		require.ErrorIs(t, store.FinishBlobUpload("repo", uuid, nil, digest), zerr.ErrBadBlobDigest)
+		require.Zero(t, driver.uploadReads.Load(), "explicit mismatch must not fall back to read-back")
+	})
+
 	t.Run("ranged and streamed chunks", func(t *testing.T) {
 		store, driver := newUploadDigestStore(t)
 
-		uuid, err := store.NewBlobUpload(ctx, "repo")
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		require.NoError(t, err)
 
 		_, err = store.PutBlobChunk(ctx, "repo", uuid, 0, int64(third), bytes.NewReader(content[:third]))
@@ -119,7 +161,7 @@ func TestFinishBlobUploadUsesWrittenDigest(t *testing.T) {
 	t.Run("wrong digest is rejected", func(t *testing.T) {
 		store, _ := newUploadDigestStore(t)
 
-		uuid, err := store.NewBlobUpload(ctx, "repo")
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		require.NoError(t, err)
 
 		_, err = store.PutBlobChunkStreamed(ctx, "repo", uuid, bytes.NewReader(content))
@@ -135,7 +177,7 @@ func TestFinishBlobUploadUsesWrittenDigest(t *testing.T) {
 	t.Run("bytes written elsewhere fall back to reading the upload", func(t *testing.T) {
 		store, driver := newUploadDigestStore(t)
 
-		uuid, err := store.NewBlobUpload(ctx, "repo")
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		require.NoError(t, err)
 
 		_, err = store.PutBlobChunk(ctx, "repo", uuid, 0, int64(third), bytes.NewReader(content[:third]))
@@ -156,7 +198,7 @@ func TestFinishBlobUploadUsesWrittenDigest(t *testing.T) {
 	t.Run("a failed chunk falls back to reading the upload", func(t *testing.T) {
 		store, driver := newUploadDigestStore(t)
 
-		uuid, err := store.NewBlobUpload(ctx, "repo")
+		uuid, err := store.NewBlobUpload(ctx, "repo", godigest.Canonical)
 		require.NoError(t, err)
 
 		_, err = store.PutBlobChunkStreamed(ctx, "repo", uuid, &cutReader{data: content[:third]})

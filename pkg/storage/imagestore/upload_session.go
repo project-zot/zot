@@ -1,8 +1,6 @@
 package imagestore
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"hash"
 	"io"
 	"strings"
@@ -32,6 +30,15 @@ type uploadSession struct {
 	state       atomic.Uint32
 	operationMu sync.Mutex
 
+	// digestAlgorithm is the algorithm used for digester. NewBlobUpload sets
+	// Canonical when POST omits digest-algorithm. Empty only for a session
+	// recreated after restart with no recorded hint; those fall back to read-back.
+	digestAlgorithm godigest.Algorithm
+	// enforceDigestAlgorithm is true when the client sent POST digest-algorithm.
+	// Only then must FinishBlobUpload's digest use the same algorithm. A defaulted
+	// Canonical hash is an optimization; a different PUT algorithm falls back to
+	// reading the upload (OCI conformance sha512 session uploads omit the hint).
+	enforceDigestAlgorithm bool
 	// digester hashes the bytes this instance wrote to the upload, so that
 	// finalization does not have to read them back from storage. hashed is
 	// the number of bytes it covers. Both are only used while operationMu is
@@ -40,14 +47,21 @@ type uploadSession struct {
 	hashed   int64
 }
 
+// digestAlgorithmMismatch is true when the client sent POST digest-algorithm
+// and want (the PUT digest algorithm) is different. A defaulted Canonical hash
+// does not mismatch.
+func (session *uploadSession) digestAlgorithmMismatch(want godigest.Algorithm) bool {
+	return session.enforceDigestAlgorithm && session.digestAlgorithm != want
+}
+
 // hashingWriter returns a writer that hashes what it writes to dst, when the
 // session hash covers exactly the offset bytes already in the upload. A fresh
-// upload (offset 0) starts a new hash. Otherwise, e.g. another instance wrote
-// part of the upload, the hash is dropped and dst is returned unchanged.
-// The caller must hold operationMu (withOpen does).
+// upload (offset 0) starts a new hash when digestAlgorithm is set. Otherwise,
+// e.g. another instance wrote part of the upload, the hash is dropped and dst
+// is returned unchanged. The caller must hold operationMu (withOpen does).
 func (session *uploadSession) hashingWriter(dst io.Writer, offset int64) io.Writer {
-	if offset == 0 {
-		session.digester = sha256.New()
+	if offset == 0 && session.digestAlgorithm != "" && session.digestAlgorithm.Available() {
+		session.digester = session.digestAlgorithm.Hash()
 		session.hashed = 0
 	}
 
@@ -61,21 +75,24 @@ func (session *uploadSession) hashingWriter(dst io.Writer, offset int64) io.Writ
 }
 
 // dropHash forgets the session hash, after a failed write or when it no longer
-// matches what is stored. The caller must hold operationMu.
+// matches what is stored. The digest algorithm is kept. The caller must hold
+// operationMu.
 func (session *uploadSession) dropHash() {
 	session.digester = nil
 	session.hashed = 0
 }
 
 // writtenDigest returns the digest of the upload when the session hash covers
-// exactly size bytes and the algorithm is sha256. The caller must hold
-// operationMu (finalize does).
-func (session *uploadSession) writtenDigest(size int64, algorithm godigest.Algorithm) (godigest.Digest, bool) {
-	if session.digester == nil || session.hashed != size || algorithm != godigest.SHA256 {
+// exactly size bytes and matches want. A different want (for example defaulted
+// Canonical hashing with a sha512 PUT) returns false so the caller can read
+// the upload back. The caller must hold operationMu (finalize does).
+func (session *uploadSession) writtenDigest(size int64, want godigest.Algorithm) (godigest.Digest, bool) {
+	if session.digester == nil || session.hashed != size || session.digestAlgorithm == "" ||
+		want == "" || want != session.digestAlgorithm {
 		return "", false
 	}
 
-	return godigest.NewDigestFromEncoded(godigest.SHA256, hex.EncodeToString(session.digester.Sum(nil))), true
+	return godigest.NewDigest(session.digestAlgorithm, session.digester), true
 }
 
 type sessionHashWriter struct {
@@ -93,8 +110,11 @@ func (hw *sessionHashWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func newUploadSession() *uploadSession {
-	session := &uploadSession{}
+func newUploadSession(algorithm godigest.Algorithm, enforce bool) *uploadSession {
+	session := &uploadSession{
+		digestAlgorithm:        algorithm,
+		enforceDigestAlgorithm: enforce,
+	}
 	session.state.Store(uint32(uploadSessionOpen))
 
 	return session
@@ -237,11 +257,22 @@ func (registry *uploadSessionRegistry) get(key string) *uploadSession {
 
 	session, ok := registry.sessions[key]
 	if !ok {
-		session = newUploadSession()
+		// Empty algorithm: session recreated without the POST hint (e.g. after restart).
+		session = newUploadSession("", false)
 		registry.sessions[key] = session
 	}
 
 	return session
+}
+
+// create stores a new session for key with algorithm set at construction.
+// NewBlobUpload uses this for a fresh upload UUID. enforce is true when the
+// client sent POST digest-algorithm.
+func (registry *uploadSessionRegistry) create(key string, algorithm godigest.Algorithm, enforce bool) {
+	registry.lock.Lock()
+	defer registry.lock.Unlock()
+
+	registry.sessions[key] = newUploadSession(algorithm, enforce)
 }
 
 func (registry *uploadSessionRegistry) delete(key string, session *uploadSession) {

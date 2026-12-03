@@ -95,7 +95,7 @@ func TestStorageFSAPIs(t *testing.T) {
 
 	Convey("Repo layout", t, func(c C) {
 		Convey("Bad image manifest", func() {
-			upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -230,7 +230,7 @@ func FuzzNewBlobUpload(f *testing.F) {
 
 		imgStore := local.NewImageStore(dir, true, true, log, metrics, nil, cacheDriver, nil, nil)
 
-		_, err := imgStore.NewBlobUpload(context.Background(), data)
+		_, err := imgStore.NewBlobUpload(context.Background(), data, godigest.Canonical)
 		if err != nil {
 			if isKnownErr(err) {
 				return
@@ -259,7 +259,7 @@ func FuzzPutBlobChunk(f *testing.F) {
 
 		repoName := data
 
-		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		if err != nil {
 			if isKnownErr(err) {
 				return
@@ -295,7 +295,7 @@ func FuzzPutBlobChunkStreamed(f *testing.F) {
 
 		repoName := data
 
-		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		if err != nil {
 			if isKnownErr(err) {
 				return
@@ -672,7 +672,7 @@ func FuzzFinishBlobUpload(f *testing.F) {
 
 		repoName := data
 
-		upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		if err != nil {
 			if isKnownErr(err) {
 				return
@@ -840,7 +840,7 @@ func FuzzDeleteBlobUpload(f *testing.F) {
 		}, *log)
 		imgStore := local.NewImageStore(dir, true, true, *log, metrics, nil, cacheDriver, nil, nil)
 
-		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		uuid, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		if err != nil {
 			if isKnownErr(err) {
 				return
@@ -1225,7 +1225,7 @@ func TestDedupeLinks(t *testing.T) {
 			taskScheduler.Shutdown()
 
 			// manifest1
-			upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1")
+			upload, err := imgStore.NewBlobUpload(context.Background(), "dedupe1", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -1290,7 +1290,7 @@ func TestDedupeLinks(t *testing.T) {
 			So(err, ShouldBeNil)
 
 			// manifest2
-			upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2")
+			upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe2", godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -1590,7 +1590,7 @@ func TestDedupeLinks(t *testing.T) {
 				So(err, ShouldBeNil)
 
 				// now cache is inconsistent with storage (blobs present in cache but not in storage)
-				upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe3")
+				upload, err = imgStore.NewBlobUpload(context.Background(), "dedupe3", godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -2247,7 +2247,7 @@ func TestNegativeCases(t *testing.T) {
 			panic(err)
 		}
 
-		_, err = imgStore.NewBlobUpload(context.Background(), "test")
+		_, err = imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldNotBeNil)
 
 		err = os.Chmod(path.Join(dir, "test"), 0o000)
@@ -2255,7 +2255,7 @@ func TestNegativeCases(t *testing.T) {
 			panic(err)
 		}
 
-		_, err = imgStore.NewBlobUpload(context.Background(), "test")
+		_, err = imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldNotBeNil)
 
 		err = os.Chmod(path.Join(dir, "test"), 0o755)
@@ -2265,7 +2265,7 @@ func TestNegativeCases(t *testing.T) {
 
 		So(imgStore.InitRepo(context.Background(), "test"), ShouldBeNil)
 
-		_, err = imgStore.NewBlobUpload(context.Background(), "test")
+		_, err = imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldNotBeNil)
 
 		err = os.Chmod(path.Join(dir, "test", ".uploads"), 0o755)
@@ -2273,7 +2273,7 @@ func TestNegativeCases(t *testing.T) {
 			panic(err)
 		}
 
-		upload, err := imgStore.NewBlobUpload(context.Background(), "test")
+		upload, err := imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		err = os.Chmod(path.Join(dir, "test", ".uploads"), 0o000)
@@ -2615,7 +2615,7 @@ func TestGarbageCollectForImageStore(t *testing.T) {
 				ImageRetention: DeleteReferrers,
 			}, audit, log, metrics)
 
-			blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			blobUploadID, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			err = gc.CleanRepo(ctx, repoName)
@@ -2877,7 +2877,7 @@ func TestGarbageCollectErrors(t *testing.T) {
 		}, audit, log, metrics)
 
 		// create a blob/layer
-		upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+		upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 		So(err, ShouldBeNil)
 		So(upload, ShouldNotBeEmpty)
 
@@ -2905,7 +2905,7 @@ func TestGarbageCollectErrors(t *testing.T) {
 
 			for range 4 {
 				// upload image config blob
-				upload, err = imgStore.NewBlobUpload(context.Background(), repoName)
+				upload, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 				So(err, ShouldBeNil)
 				So(upload, ShouldNotBeEmpty)
 
@@ -3004,7 +3004,7 @@ func TestGarbageCollectErrors(t *testing.T) {
 
 		Convey("Trigger manifest conflict error", func() {
 			// upload image config blob
-			upload, err = imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -3066,7 +3066,7 @@ func TestGarbageCollectErrors(t *testing.T) {
 func putUntaggedManifestForGCErrors(imgStore storageTypes.ImageStore, repoName string,
 	layerDigest godigest.Digest, layerSize int,
 ) godigest.Digest {
-	upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+	upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 	So(err, ShouldBeNil)
 	So(upload, ShouldNotBeEmpty)
 
@@ -3622,7 +3622,7 @@ func TestPutBlobChunkStreamed(t *testing.T) {
 
 		imgStore := local.NewImageStore(dir, true, true, log, metrics, nil, cacheDriver, nil, nil)
 
-		uuid, err := imgStore.NewBlobUpload(context.Background(), "test")
+		uuid, err := imgStore.NewBlobUpload(context.Background(), "test", godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		var reader io.Reader
@@ -3672,7 +3672,7 @@ func TestBlobChunkUploadDoesNotBlockOnStoreLock(t *testing.T) {
 		}
 
 		Convey("PutBlobChunkStreamed", func() {
-			uuid, err := imgStore.NewBlobUpload(ctx, repo)
+			uuid, err := imgStore.NewBlobUpload(ctx, repo, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			content := []byte("streamed-under-lock")
@@ -3682,7 +3682,7 @@ func TestBlobChunkUploadDoesNotBlockOnStoreLock(t *testing.T) {
 		})
 
 		Convey("PutBlobChunk", func() {
-			uuid, err := imgStore.NewBlobUpload(ctx, repo)
+			uuid, err := imgStore.NewBlobUpload(ctx, repo, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			content := []byte("chunk-under-lock")
@@ -3702,7 +3702,7 @@ func TestFinishBlobUploadRecreatesRepoLayout(t *testing.T) {
 		ctx := context.Background()
 		repo := "finish-after-gc"
 
-		uuid, err := imgStore.NewBlobUpload(ctx, repo)
+		uuid, err := imgStore.NewBlobUpload(ctx, repo, godigest.Canonical)
 		So(err, ShouldBeNil)
 
 		content := []byte("blob-survives-gc-layout-delete")
@@ -3876,7 +3876,7 @@ func TestBlobUploadPrepareAndInitRepoErrors(t *testing.T) {
 			ctx := context.Background()
 			repo := "finish-init-fail"
 
-			uuid, err := imgStore.NewBlobUpload(ctx, repo)
+			uuid, err := imgStore.NewBlobUpload(ctx, repo, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			n, err := imgStore.PutBlobChunk(ctx, repo, uuid, 0, int64(len(content)), bytes.NewReader(content))
@@ -3928,7 +3928,7 @@ func TestPullRange(t *testing.T) {
 			imgStore := local.NewImageStore(dir, true, true, log, metrics, nil, cacheDriver, nil, nil)
 			repoName := "pull-range"
 
-			upload, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			upload, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 			So(upload, ShouldNotBeEmpty)
 
@@ -4001,14 +4001,14 @@ func TestStorageDriverErr(t *testing.T) {
 			err := os.Chmod(path.Join(imgStore.RootDir(), repoName, storageConstants.BlobUploadDir), 0o000)
 			So(err, ShouldBeNil)
 
-			_, err = imgStore.NewBlobUpload(context.Background(), repoName)
+			_, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldNotBeNil)
 
 			err = os.Chmod(path.Join(imgStore.RootDir(), repoName, storageConstants.BlobUploadDir),
 				storageConstants.DefaultDirPerms)
 			So(err, ShouldBeNil)
 
-			uuid, err := imgStore.NewBlobUpload(context.Background(), repoName)
+			uuid, err := imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			size, err := imgStore.GetBlobUpload(repoName, uuid)
@@ -4040,7 +4040,7 @@ func TestStorageDriverErr(t *testing.T) {
 			// push again
 			buf = bytes.NewBuffer(content)
 
-			uuid, err = imgStore.NewBlobUpload(context.Background(), repoName)
+			uuid, err = imgStore.NewBlobUpload(context.Background(), repoName, godigest.Canonical)
 			So(err, ShouldBeNil)
 
 			size, err = imgStore.PutBlobChunkStreamed(context.Background(), repoName, uuid, buf)

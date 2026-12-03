@@ -158,7 +158,7 @@ func TestFinalizeSealsUploadBeforeDigest(t *testing.T) {
 	verified := []byte("verified-content")
 	digest := godigest.FromBytes(verified)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestFinalizeWaitsForActiveUploadWriter(t *testing.T) {
 	appended := []byte("active-content")
 	digest := godigest.FromBytes(verified)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestFinalizeKeepsSealedSessionWhenSourceRemains(t *testing.T) {
 	repo := "source-remains"
 	content := []byte("sealed-content")
 	digest := godigest.FromBytes(content)
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestDeleteBlobUploadIfIdleCleansSealedSource(t *testing.T) {
 	repo := "idle-sealed-source"
 	content := []byte("sealed-content")
 	digest := godigest.FromBytes(content)
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestDeleteBlobUploadIfIdleDoesNotWaitForActiveWriter(t *testing.T) {
 
 	ctx := context.Background()
 	repo := "gc-busy-upload"
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +463,7 @@ func TestRemoveIdleRepositoryKeepsRepoDuringUnlistedUpload(t *testing.T) {
 	ctx := context.Background()
 	repo := "unlisted-upload"
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -828,7 +828,7 @@ func TestRemoveIdleRepositoryKeepsRepoDuringUnlistedFinish(t *testing.T) {
 	data := []byte("committed")
 	digest := godigest.FromBytes(data)
 
-	uuid, err := store.NewBlobUpload(ctx, repo)
+	uuid, err := store.NewBlobUpload(ctx, repo, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestRemoveIdleRepositoryKeepsParentWhileChildUploadIsUnlisted(t *testing.T)
 		t.Fatal(err)
 	}
 
-	uuid, err := store.NewBlobUpload(ctx, child)
+	uuid, err := store.NewBlobUpload(ctx, child, godigest.Canonical)
 	if err != nil {
 		t.Fatal(err)
 	}
