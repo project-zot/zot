@@ -899,3 +899,52 @@ func TestProjectRepoSizeWithBlob(t *testing.T) {
 		So(errors.Is(err, zerr.ErrInvalidRepoSize), ShouldBeTrue)
 	})
 }
+
+func TestAddImageMetaToRepoMetaRetagOlderImage(t *testing.T) {
+	newImage := func(name string, created time.Time) mTypes.ImageMeta {
+		return mTypes.ImageMeta{
+			MediaType: ispec.MediaTypeImageManifest,
+			Digest:    godigest.FromString(name),
+			Size:      100,
+			Manifests: []mTypes.ManifestMeta{{
+				Manifest: ispec.Manifest{Config: ispec.Descriptor{Digest: godigest.FromString(name + "-config")}},
+				Config:   ispec.Image{Created: &created},
+			}},
+		}
+	}
+
+	// tagImage mirrors what the MetaDB backends do: point the tag at the image, then add its meta.
+	tagImage := func(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, tag string, image mTypes.ImageMeta) {
+		repoMeta.Tags[tag] = &proto_go.TagDescriptor{Digest: image.Digest.String(), MediaType: image.MediaType}
+		common.AddImageMetaToRepoMeta(repoMeta, repoBlobs, tag, image)
+	}
+
+	june := newImage("june", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	march := newImage("march", time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	january := newImage("january", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	Convey("Moving the tag of the newest image to an older image", t, func() {
+		repoMeta := &proto_go.RepoMeta{Name: "repo", Tags: map[string]*proto_go.TagDescriptor{}}
+		repoBlobs := &proto_go.RepoBlobs{Blobs: map[string]*proto_go.BlobInfo{}}
+
+		tagImage(repoMeta, repoBlobs, "latest", june)
+		So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, june.Digest.String())
+
+		Convey("updates the last updated image when it's the only tag", func() {
+			tagImage(repoMeta, repoBlobs, "latest", january)
+
+			So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, january.Digest.String())
+			So(repoMeta.LastUpdatedImage.Tag, ShouldEqual, "latest")
+		})
+
+		Convey("falls back to the newest image of the other tags", func() {
+			tagImage(repoMeta, repoBlobs, "v1", march)
+			So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, june.Digest.String())
+
+			tagImage(repoMeta, repoBlobs, "latest", january)
+
+			So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, march.Digest.String())
+			So(repoMeta.LastUpdatedImage.Tag, ShouldEqual, "v1")
+		})
+	})
+}
