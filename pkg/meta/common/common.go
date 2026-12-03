@@ -336,6 +336,15 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 
 	imageBlobInfo := repoBlobs.Blobs[imageMeta.Digest.String()]
 
+	// The tag of the current last updated image now points somewhere else, e.g. it was moved back to an
+	// older image, so that image may not be the newest tagged one anymore. Rebuild it from all tags.
+	if last := repoMeta.LastUpdatedImage; last != nil && last.Tag == reference &&
+		last.Digest != imageMeta.Digest.String() {
+		repoMeta.LastUpdatedImage = lastUpdatedImageFromTags(repoMeta, repoBlobs)
+
+		return repoMeta, repoBlobs
+	}
+
 	repoMeta.LastUpdatedImage = mConvert.GetProtoEarlierUpdatedImage(repoMeta.LastUpdatedImage,
 		&proto_go.RepoLastUpdatedImage{
 			LastUpdated: imageBlobInfo.LastUpdated,
@@ -345,6 +354,28 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 		})
 
 	return repoMeta, repoBlobs
+}
+
+// lastUpdatedImageFromTags returns the most recently updated image among the repo's tags.
+func lastUpdatedImageFromTags(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
+) *proto_go.RepoLastUpdatedImage {
+	var lastUpdatedImage *proto_go.RepoLastUpdatedImage
+
+	for tag, descriptor := range repoMeta.Tags {
+		blobInfo := repoBlobs.Blobs[descriptor.Digest]
+		if descriptor.Digest == "" || blobInfo == nil {
+			continue
+		}
+
+		lastUpdatedImage = mConvert.GetProtoEarlierUpdatedImage(lastUpdatedImage, &proto_go.RepoLastUpdatedImage{
+			LastUpdated: blobInfo.LastUpdated,
+			MediaType:   descriptor.MediaType,
+			Digest:      descriptor.Digest,
+			Tag:         tag,
+		})
+	}
+
+	return lastUpdatedImage
 }
 
 // ProjectRepoSize applies an image candidate to already-loaded repository metadata and returns
