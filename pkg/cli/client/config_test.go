@@ -241,6 +241,8 @@ func TestZliConfig_SetVar(t *testing.T) {
 		{"cannot_set_name", "_name", "other", zerr.ErrIllegalConfigKey},
 		{"illegal_key", "bogus", "x", zerr.ErrIllegalConfigKey},
 		{"invalid_url", client.URLFlag, "not-a-valid-url", zerr.ErrInvalidURL},
+		{"showspinner_not_bool", "showspinner", "7", zerr.ErrCliBadConfig},
+		{"verify_tls_not_bool", "verify-tls", "maybe", zerr.ErrCliBadConfig},
 	}
 
 	for _, errCase := range errCases {
