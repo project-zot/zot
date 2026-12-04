@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	zotapi "zotregistry.dev/zot/v2/pkg/api"
+	"zotregistry.dev/zot/v2/pkg/api/config"
 	monitoring "zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 	"zotregistry.dev/zot/v2/pkg/log"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
@@ -137,6 +138,53 @@ func TestSessionAuditLogger(t *testing.T) {
 			assert.Equal(t, "session", payload["component"])
 			assert.Equal(t, "127.0.0.1:12345", payload["clientIP"])
 			assert.Equal(t, "/v2/repo/test/uploads", payload["object"])
+		})
+	}
+}
+
+func TestSessionAuditLogger_writesWhenMainLogLevelIsAboveInfo(t *testing.T) {
+	t.Parallel()
+
+	for _, logLevel := range []string{"warn", "error"} {
+		t.Run(logLevel, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			auditPath := filepath.Join(dir, "audit.log")
+
+			conf := config.New()
+			conf.Log.Level = logLevel
+			conf.Log.Output = filepath.Join(dir, "zot.log")
+			conf.Log.Audit = auditPath
+
+			ctlr := zotapi.NewController(conf)
+			require.NotNil(t, ctlr.Audit)
+
+			inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+			})
+
+			wrapped := zotapi.SessionAuditLogger(ctlr.Audit)(inner)
+
+			req := httptest.NewRequestWithContext(
+				context.Background(),
+				http.MethodPost,
+				"/v2/repo/test/blobs/uploads/",
+				http.NoBody,
+			)
+
+			recorder := httptest.NewRecorder()
+			wrapped.ServeHTTP(recorder, req)
+
+			data, err := os.ReadFile(auditPath)
+			require.NoError(t, err)
+			require.NotEmpty(t, strings.TrimSpace(string(data)))
+
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &payload))
+			assert.Equal(t, "HTTP API Audit", payload["message"])
+			assert.Equal(t, http.MethodPost, payload["action"])
+			assert.Equal(t, "/v2/repo/test/blobs/uploads/", payload["object"])
 		})
 	}
 }
