@@ -1089,6 +1089,10 @@ func (gc GarbageCollect) removeManifestIfOlderThan(repo string, index *ispec.Ind
 
 	canGC, err := isBlobOlderThan(gc.imgStore, repo, desc.Digest, delay, gc.log)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false, err
+		}
+
 		// Do not abort CleanRepo: age checks fail closed on any StatBlobEntry error
 		// (Missing, Transient, or Permanent). Skip this row and let
 		// removeStaleManifestEntries (GetAllBlobs inventory) drop truly absent
@@ -1451,6 +1455,10 @@ func (gc GarbageCollect) deleteUnreferencedBlobs(ctx context.Context, repo strin
 		if _, ok := refBlobs[digest]; !ok {
 			canGC, err := isBlobOlderThan(gc.imgStore, repo, digest, delay, log)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return 0, err
+				}
+
 				// Skip this candidate; do not abort orphan cleanup for the rest of the repo.
 				log.Warn().Err(err).Str("module", "gc").Str("repository", repo).
 					Str("digest", digest.String()).Msg("skipping orphan blob after StatBlobEntry failure, continuing GC")

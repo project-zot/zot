@@ -144,12 +144,27 @@ func checkRepo(ctx context.Context, imageName string, imgStore storageTypes.Imag
 
 		// checkImage holds the lock
 		layers, err := checkImage(manifest, readStore, imageName, tag, scrubbedManifests)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return results, ctxErr
+		}
+
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return results, err
+		}
+
 		if err == nil && len(layers) > 0 {
 			// CheckLayers doesn't use locks
 			// Only update result if current status is not "affected" to preserve subject/blob issues
 			currentRes, exists := scrubbedManifests[manifest.Digest]
 
-			imgRes := CheckLayers(imageName, tag, layers, imgStore)
+			imgRes, layerErr := checkLayers(imageName, tag, layers, readStore)
+			if errors.Is(layerErr, context.Canceled) || errors.Is(layerErr, context.DeadlineExceeded) {
+				return results, layerErr
+			}
+
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return results, ctxErr
+			}
 
 			if !exists || currentRes.Status != statusAffected {
 				scrubbedManifests[manifest.Digest] = imgRes
@@ -421,11 +436,22 @@ func CheckManifestAndConfig(
 func CheckLayers(
 	imageName, tagName string, layers []ispec.Descriptor, imgStore storageTypes.ImageStore,
 ) ScrubImageResult {
+	imageRes, _ := checkLayers(imageName, tagName, layers, imgStore)
+
+	return imageRes
+}
+
+func checkLayers(
+	imageName, tagName string, layers []ispec.Descriptor, imgStore storageTypes.ImageStore,
+) (ScrubImageResult, error) {
 	imageRes := ScrubImageResult{}
 
 	for _, layer := range layers {
 		if err := imgStore.VerifyBlobDigestValue(imageName, layer.Digest); err != nil {
 			imageRes = getResult(imageName, tagName, layer.Digest, err)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return imageRes, err
+			}
 
 			break
 		}
@@ -433,7 +459,7 @@ func CheckLayers(
 		imageRes = getResult(imageName, tagName, "", nil)
 	}
 
-	return imageRes
+	return imageRes, nil
 }
 
 func getResult(imageName, tag string, affectedBlobDigest godigest.Digest, err error) ScrubImageResult {
