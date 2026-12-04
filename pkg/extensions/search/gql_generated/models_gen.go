@@ -88,8 +88,8 @@ type GlobalSearchResult struct {
 	Images []*ImageSummary `json:"Images,omitempty"`
 	// List of repositories matching the search criteria
 	Repos []*RepoSummary `json:"Repos,omitempty"`
-	// List of layers matching the search criteria
-	// NOTE: the actual search logic for layers is not implemented at the moment
+	// Layers whose digests match a digest query, from images on the returned page.
+	// Each digest and size pair appears once, in order of first appearance.
 	Layers []*LayerSummary `json:"Layers,omitempty"`
 }
 

@@ -1067,6 +1067,9 @@ func globalSearch(ctx context.Context, query string, metaDB mTypes.MetaDB, filte
 		}
 
 		images = imageSummaries
+		if preloads["Layers"] {
+			layers = matchingLayers(images, searchedDigest)
+		}
 
 		paginatedRepos.Page = &gql_generated.PageInfo{
 			TotalCount: pageInfo.TotalCount,
@@ -1077,6 +1080,33 @@ func globalSearch(ctx context.Context, query string, metaDB mTypes.MetaDB, filte
 	}
 
 	return &paginatedRepos, images, layers, nil
+}
+
+func matchingLayers(images []*gql_generated.ImageSummary, digest string) []*gql_generated.LayerSummary {
+	layers := []*gql_generated.LayerSummary{}
+	seen := make(map[[2]string]struct{})
+
+	// Use the returned page and preserve the first appearance of each layer.
+	for _, image := range images {
+		for _, manifest := range image.Manifests {
+			for _, layer := range manifest.Layers {
+				if !strings.Contains(*layer.Digest, digest) {
+					continue
+				}
+
+				key := [2]string{*layer.Digest, *layer.Size}
+				if _, exists := seen[key]; exists {
+					continue
+				}
+
+				seen[key] = struct{}{}
+
+				layers = append(layers, layer)
+			}
+		}
+	}
+
+	return layers
 }
 
 func getPageInput(requestedPage *gql_generated.PageInput) pagination.PageInput {
