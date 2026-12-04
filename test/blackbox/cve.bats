@@ -35,6 +35,11 @@ function setup_file() {
     mkdir -p ${zot_root_dir}
     zot_port=$(get_free_port_for_service "zot")
     echo ${zot_port} > ${BATS_FILE_TMPDIR}/zot.port
+    # readTimeout/writeTimeout must exceed a cold trivy scan of golang:1.20.
+    # The default 60s WriteTimeout closes the connection while CVEListForImage
+    # is still running. zli sends that query as a GET, and Go's HTTP client
+    # retries it, so this test can pass on the retry while the first handler
+    # is still in flight.
     cat >${zot_config_file} <<EOF
 {
     "distSpecVersion": "1.1.1",
@@ -43,7 +48,9 @@ function setup_file() {
     },
     "http": {
         "address": "0.0.0.0",
-        "port": "${zot_port}"
+        "port": "${zot_port}",
+        "readTimeout": "5m",
+        "writeTimeout": "5m"
     },
     "log": {
         "level": "debug",

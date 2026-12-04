@@ -39,6 +39,11 @@ function setup_file() {
     zot_port=$(get_free_port_for_service "zot")
     echo ${zot_port} > ${BATS_FILE_TMPDIR}/zot.port
 
+    # readTimeout/writeTimeout must exceed a cold trivy scan of golang:1.20.
+    # The default 60s WriteTimeout closes the connection while CVEListForImage
+    # is still blocked on the DB download and scan. curl's POST is not retried,
+    # so the client sees "Empty reply from server" even though the handler
+    # later writes 200.
     cat >${zot_config_file} <<EOF
 {
     "distSpecVersion": "1.1.1",
@@ -47,7 +52,9 @@ function setup_file() {
     },
     "http": {
         "address": "0.0.0.0",
-        "port": "${zot_port}"
+        "port": "${zot_port}",
+        "readTimeout": "5m",
+        "writeTimeout": "5m"
     },
     "log": {
         "level": "debug",
