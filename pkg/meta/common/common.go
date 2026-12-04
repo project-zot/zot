@@ -267,7 +267,7 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 			repoBlobs.Blobs[layer.Digest.String()] = &proto_go.BlobInfo{Size: layer.Size}
 		}
 
-		lastUpdated := zcommon.GetImageLastUpdated(manifestData.Config)
+		lastUpdated := zcommon.GetManifestLastUpdated(manifestData.Manifest, manifestData.Config)
 
 		repoBlobs.Blobs[imageMeta.Digest.String()] = &proto_go.BlobInfo{
 			Size:        imageMeta.Size,

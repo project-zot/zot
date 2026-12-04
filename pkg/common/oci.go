@@ -84,6 +84,23 @@ func GetImageLastUpdated(imageInfo ispec.Image) time.Time {
 	return *timeStamp
 }
 
+// GetManifestLastUpdated returns the last updated timestamp of an image manifest.
+// The timestamp of the image config is used (see GetImageLastUpdated), but if it is missing,
+// e.g. the config of an artifact such as a Helm chart is not an image config and is not parsed,
+// fall back to the org.opencontainers.image.created annotation of the manifest.
+func GetManifestLastUpdated(manifest ispec.Manifest, config ispec.Image) time.Time {
+	if lastUpdated := GetImageLastUpdated(config); !lastUpdated.IsZero() {
+		return lastUpdated
+	}
+
+	created, err := time.Parse(time.RFC3339, manifest.Annotations[ispec.AnnotationCreated])
+	if err != nil {
+		return time.Time{}
+	}
+
+	return created
+}
+
 // GetRepoReference returns the components of a repoName:tag or repoName@digest string. If the format is wrong
 // an error is returned.
 // The returned values have the following meaning:

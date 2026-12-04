@@ -900,6 +900,50 @@ func TestProjectRepoSizeWithBlob(t *testing.T) {
 	})
 }
 
+func TestAddImageMetaToRepoMetaArtifactCreatedAnnotation(t *testing.T) {
+	// A Helm chart: its config is not an image config, so it is not parsed and carries no time,
+	// only the manifest has the org.opencontainers.image.created annotation.
+	newChart := func(version string, created time.Time) mTypes.ImageMeta {
+		return mTypes.ImageMeta{
+			MediaType: ispec.MediaTypeImageManifest,
+			Digest:    godigest.FromString(version),
+			Size:      100,
+			Manifests: []mTypes.ManifestMeta{{
+				Manifest: ispec.Manifest{
+					Config: ispec.Descriptor{
+						MediaType: "application/vnd.cncf.helm.config.v1+json",
+						Digest:    godigest.FromString(version + "-config"),
+					},
+					Annotations: map[string]string{ispec.AnnotationCreated: created.Format(time.RFC3339)},
+				},
+				Config: ispec.Image{},
+			}},
+		}
+	}
+
+	tagImage := func(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, tag string, image mTypes.ImageMeta) {
+		repoMeta.Tags[tag] = &proto_go.TagDescriptor{Digest: image.Digest.String(), MediaType: image.MediaType}
+		common.AddImageMetaToRepoMeta(repoMeta, repoBlobs, tag, image)
+	}
+
+	Convey("The last updated image of a repo of artifacts follows their created annotation", t, func() {
+		repoMeta := &proto_go.RepoMeta{Name: "charts/mychart", Tags: map[string]*proto_go.TagDescriptor{}}
+		repoBlobs := &proto_go.RepoBlobs{Blobs: map[string]*proto_go.BlobInfo{}}
+
+		v010 := newChart("0.1.0", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		v020 := newChart("0.2.0", time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+
+		tagImage(repoMeta, repoBlobs, "0.1.0", v010)
+		So(repoMeta.LastUpdatedImage.Tag, ShouldEqual, "0.1.0")
+
+		tagImage(repoMeta, repoBlobs, "0.2.0", v020)
+		So(repoMeta.LastUpdatedImage.Tag, ShouldEqual, "0.2.0")
+		So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, v020.Digest.String())
+		So(repoMeta.LastUpdatedImage.LastUpdated.AsTime().Equal(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
+			ShouldBeTrue)
+	})
+}
+
 func TestAddImageMetaToRepoMetaRetagOlderImage(t *testing.T) {
 	newImage := func(name string, created time.Time) mTypes.ImageMeta {
 		return mTypes.ImageMeta{
