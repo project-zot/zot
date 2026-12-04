@@ -72,6 +72,10 @@ func NewPerfRootCmd() *cobra.Command {
 				panic("max-timeout-failures cannot be negative")
 			}
 
+			if outFmt != "" && outFmt != "stdout" && outFmt != cicdFmt {
+				panic("output-format must be stdout or ci-cd")
+			}
+
 			requests = concurrency * (requests / concurrency)
 
 			Perf(
@@ -84,7 +88,7 @@ func NewPerfRootCmd() *cobra.Command {
 	rootCmd.Flags().StringVarP(&auth, "auth-creds", "A", "",
 		"Use colon-separated BASIC auth creds")
 	rootCmd.Flags().StringVarP(&srcIPs, "src-ips", "i", "",
-		"Use colon-separated ips to make requests from, src-ips and src-cidr are mutually exclusive")
+		"Use comma-separated ips to make requests from, src-ips and src-cidr are mutually exclusive")
 	rootCmd.Flags().StringVarP(&srcCIDR, "src-cidr", "s", "",
 		"Use specified cidr to obtain ips to make requests from, src-ips and src-cidr are mutually exclusive")
 	rootCmd.Flags().StringVarP(&workdir, "working-dir", "d", "",
@@ -98,7 +102,7 @@ func NewPerfRootCmd() *cobra.Command {
 	rootCmd.Flags().IntVar(&maxTimeoutFailures, "max-timeout-failures", 0,
 		"Max timeout failures allowed across the run (default 0); non-timeout failures always fail")
 	rootCmd.Flags().StringVarP(&outFmt, "output-format", "o", "",
-		"Output format of test results: stdout (default), json, ci-cd")
+		"Output format of test results: stdout (default), ci-cd")
 	rootCmd.Flags().BoolVar(&skipCleanup, "skip-cleanup", false,
 		"Skip clean up of pushed repos from remote registry after running benchmark (default false)")
 	rootCmd.Flags().StringVarP(&testRegexStr, "test-regex", "t", "",
@@ -107,6 +111,8 @@ func NewPerfRootCmd() *cobra.Command {
 		"Print a list of all available tests. When used together with test regex, lists the tests that match the regex.")
 	rootCmd.Flags().StringVarP(&upstreamServerURL, "upstream-server-url", "u", "",
 		"Sets the upstream server URL for sync tests. Must be provided for sync tests.")
+
+	rootCmd.MarkFlagsMutuallyExclusive("src-ips", "src-cidr")
 
 	// "version"
 	rootCmd.Flags().BoolVarP(&showVersion, "version", "v", false, "Show the version and exit")

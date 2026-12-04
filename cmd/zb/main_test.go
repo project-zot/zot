@@ -74,6 +74,20 @@ func TestRootCmdArgs(t *testing.T) {
 		So(strings.TrimSpace(string(out)), ShouldEqual, "Pull 1MB")
 	})
 
+	Convey("an unknown output format is rejected", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--output-format", "json", "http://127.0.0.1:1"})
+		So(func() { _ = cl.Execute() }, ShouldPanicWith, "output-format must be stdout or ci-cd")
+	})
+
+	Convey("src-ips and src-cidr can't be used together", t, func() {
+		cl := NewPerfRootCmd()
+		cl.SetArgs([]string{"--src-ips", "127.0.0.1", "--src-cidr", "127.0.0.0/30", "http://127.0.0.1:1"})
+		cl.SetOut(io.Discard)
+		cl.SetErr(io.Discard)
+		So(cl.Execute(), ShouldNotBeNil)
+	})
+
 	Convey("a concurrency below 1 is rejected", t, func() {
 		cl := NewPerfRootCmd()
 		cl.SetArgs([]string{"--concurrency", "0", "http://127.0.0.1:1"})

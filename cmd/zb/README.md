@@ -13,12 +13,12 @@ Flags:
   -h, --help                         help for zb
   -l, --list-tests                   Print a list of all available tests. When used together with test regex, lists the tests that match the regex.
       --max-timeout-failures int     Max timeout failures allowed across the run (default 0); non-timeout failures always fail
-  -o, --output-format string         Output format of test results: stdout (default), json, ci-cd
+  -o, --output-format string         Output format of test results: stdout (default), ci-cd
   -r, --repo string                  Use specified repo on remote registry for test data
   -n, --requests int                 Number of requests to perform (default 1)
       --skip-cleanup                 Skip clean up of pushed repos from remote registry after running benchmark (default false)
   -s, --src-cidr string              Use specified cidr to obtain ips to make requests from, src-ips and src-cidr are mutually exclusive
-  -i, --src-ips string               Use colon-separated ips to make requests from, src-ips and src-cidr are mutually exclusive
+  -i, --src-ips string               Use comma-separated ips to make requests from, src-ips and src-cidr are mutually exclusive
   -t, --test-regex string            Optional regex for selectively running tests. If blank, all tests are run by default.
   -u, --upstream-server-url string   Sets the upstream server URL for sync tests. Must be provided for sync tests.
   -v, --version                      Show the version and exit
