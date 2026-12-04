@@ -268,6 +268,11 @@ func AddImageMetaToRepoMeta(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.Rep
 		}
 
 		lastUpdated := zcommon.GetImageLastUpdated(manifestData.Config)
+		if lastUpdated.IsZero() {
+			// artifacts such as Helm charts have no image config, so fall back to the
+			// created annotation, as the image summary in the search extension does
+			lastUpdated = GetCreated(manifestData.Manifest.Annotations)
+		}
 
 		repoBlobs.Blobs[imageMeta.Digest.String()] = &proto_go.BlobInfo{
 			Size:        imageMeta.Size,
@@ -700,6 +705,18 @@ func getArch(arch string, variant string) string {
 
 func GetVendor(annotations map[string]string) string {
 	return GetAnnotationValue(annotations, ispec.AnnotationVendor, "org.label-schema.vendor")
+}
+
+// GetCreated returns the time in the created annotation, or the zero time if it is missing or invalid.
+func GetCreated(annotations map[string]string) time.Time {
+	createdStr := GetAnnotationValue(annotations, ispec.AnnotationCreated, "org.label-schema.build-date")
+
+	created, err := time.Parse(time.RFC3339, createdStr)
+	if err != nil {
+		return time.Time{}
+	}
+
+	return created
 }
 
 func GetAnnotationValue(annotations map[string]string, annotationKey, labelKey string) string {

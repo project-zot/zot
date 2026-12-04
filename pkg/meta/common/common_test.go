@@ -948,3 +948,45 @@ func TestAddImageMetaToRepoMetaRetagOlderImage(t *testing.T) {
 		})
 	})
 }
+
+func TestAddImageMetaToRepoMetaCreatedAnnotation(t *testing.T) {
+	// A Helm chart (or another artifact) whose config is not an image config has no created
+	// time or history, only the org.opencontainers.image.created manifest annotation.
+	newArtifact := func(name, created string) mTypes.ImageMeta {
+		return mTypes.ImageMeta{
+			MediaType: ispec.MediaTypeImageManifest,
+			Digest:    godigest.FromString(name),
+			Size:      100,
+			Manifests: []mTypes.ManifestMeta{{
+				Manifest: ispec.Manifest{
+					Config: ispec.Descriptor{
+						MediaType: "application/vnd.cncf.helm.config.v1+json",
+						Digest:    godigest.FromString(name + "-config"),
+					},
+					Annotations: map[string]string{ispec.AnnotationCreated: created},
+				},
+			}},
+		}
+	}
+
+	tagImage := func(repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs, tag string, image mTypes.ImageMeta) {
+		repoMeta.Tags[tag] = &proto_go.TagDescriptor{Digest: image.Digest.String(), MediaType: image.MediaType}
+		common.AddImageMetaToRepoMeta(repoMeta, repoBlobs, tag, image)
+	}
+
+	Convey("The last updated image of an artifact without an image config uses the created annotation", t, func() {
+		repoMeta := &proto_go.RepoMeta{Name: "charts/mychart", Tags: map[string]*proto_go.TagDescriptor{}}
+		repoBlobs := &proto_go.RepoBlobs{Blobs: map[string]*proto_go.BlobInfo{}}
+
+		first := newArtifact("0.1.0", "2026-01-01T00:00:00Z")
+		second := newArtifact("0.2.0", "2026-02-01T00:00:00Z")
+
+		tagImage(repoMeta, repoBlobs, "0.1.0", first)
+		tagImage(repoMeta, repoBlobs, "0.2.0", second)
+
+		So(repoMeta.LastUpdatedImage.Tag, ShouldEqual, "0.2.0")
+		So(repoMeta.LastUpdatedImage.Digest, ShouldEqual, second.Digest.String())
+		So(repoMeta.LastUpdatedImage.LastUpdated.AsTime(), ShouldEqual,
+			time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
+	})
+}
