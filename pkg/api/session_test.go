@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -142,23 +143,39 @@ func TestSessionAuditLogger(t *testing.T) {
 	}
 }
 
-func TestSessionAuditLogger_writesWhenMainLogLevelIsAboveInfo(t *testing.T) {
+func TestSessionAuditLogger_configuredLevel(t *testing.T) {
 	t.Parallel()
 
-	for _, logLevel := range []string{"warn", "error"} {
-		t.Run(logLevel, func(t *testing.T) {
+	tests := []struct {
+		name         string
+		logLevel     string
+		auditLevel   string
+		wantMainInfo bool
+		wantAudit    bool
+	}{
+		{name: "inherits debug", logLevel: "debug", wantMainInfo: true, wantAudit: true},
+		{name: "inherits warn", logLevel: "warn"},
+		{name: "overrides warn", logLevel: "warn", auditLevel: "info", wantAudit: true},
+		{name: "overrides error", logLevel: "error", auditLevel: "info", wantAudit: true},
+		{name: "stricter than main", logLevel: "info", auditLevel: "warn", wantMainInfo: true},
+	}
+
+	for _, testcase := range tests {
+		t.Run(testcase.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
 			auditPath := filepath.Join(dir, "audit.log")
 
 			conf := config.New()
-			conf.Log.Level = logLevel
+			conf.Log.Level = testcase.logLevel
 			conf.Log.Output = filepath.Join(dir, "zot.log")
 			conf.Log.Audit = auditPath
+			conf.Log.AuditLevel = testcase.auditLevel
 
 			ctlr := zotapi.NewController(conf)
 			require.NotNil(t, ctlr.Audit)
+			assert.Equal(t, testcase.wantMainInfo, ctlr.Log.Enabled(t.Context(), slog.LevelInfo))
 
 			inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusAccepted)
@@ -178,7 +195,11 @@ func TestSessionAuditLogger_writesWhenMainLogLevelIsAboveInfo(t *testing.T) {
 
 			data, err := os.ReadFile(auditPath)
 			require.NoError(t, err)
-			require.NotEmpty(t, strings.TrimSpace(string(data)))
+			if !testcase.wantAudit {
+				assert.Empty(t, data)
+
+				return
+			}
 
 			var payload map[string]any
 			require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &payload))

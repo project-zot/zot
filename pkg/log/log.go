@@ -294,7 +294,9 @@ func NewLogger(level, output string) Logger {
 }
 
 func NewAuditLogger(level, output string) *Logger {
-	if _, err := ParseLevel(level); err != nil {
+	// Parse log level
+	lvl, err := ParseLevel(level)
+	if err != nil {
 		panic(err)
 	}
 
@@ -310,7 +312,7 @@ func NewAuditLogger(level, output string) *Logger {
 		writer = auditFile
 	}
 
-	logger := slog.New(defaultJSONHandler(slog.LevelInfo, writer))
+	logger := slog.New(defaultJSONHandler(lvl, writer))
 
 	return &Logger{Logger: logger}
 }

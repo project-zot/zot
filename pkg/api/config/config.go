@@ -567,6 +567,8 @@ type LogConfig struct {
 	Level  string
 	Output string
 	Audit  string
+	// AuditLevel sets the audit logger's threshold. An empty value inherits Level.
+	AuditLevel string `json:"auditLevel,omitempty" mapstructure:"auditLevel"`
 }
 
 type GlobalStorageConfig struct {
