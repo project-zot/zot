@@ -507,3 +507,73 @@ func TestUpgradeToGlobalBlobstoreFailures(t *testing.T) {
 		So(markerExists(dir), ShouldBeFalse)
 	})
 }
+
+// TestMissingGlobalBlobIsRestored covers a read through a global blobstore payload that storage
+// lost while a repo copy still holds its content: the payload is rebuilt from that copy and stays
+// the origin. If the rebuild fails, the copy becomes the origin, so the content is still served.
+func TestMissingGlobalBlobIsRestored(t *testing.T) {
+	content := []byte("missing-global-blob")
+	digest := godigest.FromBytes(content)
+
+	setup := func() (storageTypes.ImageStore, *faultyDriver, storageTypes.Cache, string) {
+		dir := t.TempDir()
+		storeDriver := &faultyDriver{Driver: local.New(true)}
+		boltCache := newBoltCache(dir)
+
+		imgStore := openFaultyStore(dir, storeDriver, &blobstoreFaultyCache{Cache: boltCache})
+		So(imgStore, ShouldNotBeNil)
+
+		_, _, err := imgStore.FullBlobUpload(context.Background(), "repo-a", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+
+		payload := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+		So(os.Remove(payload), ShouldBeNil)
+
+		return imgStore, storeDriver, boltCache, payload
+	}
+
+	// origin returns the absolute path the cache names as digest's origin.
+	origin := func(imgStore storageTypes.ImageStore, boltCache storageTypes.Cache) string {
+		record, err := boltCache.GetBlob(digest)
+		So(err, ShouldBeNil)
+
+		if !path.IsAbs(record) {
+			record = path.Join(imgStore.RootDir(), record)
+		}
+
+		return record
+	}
+
+	Convey("The payload is rebuilt from the repo copy and stays the origin", t, func() {
+		imgStore, _, boltCache, payload := setup()
+
+		found, size, err := imgStore.CheckBlob(context.Background(), "repo-b", digest)
+		So(err, ShouldBeNil)
+		So(found, ShouldBeTrue)
+		So(size, ShouldEqual, len(content))
+
+		data, err := os.ReadFile(payload)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+		So(origin(imgStore, boltCache), ShouldEqual, payload)
+
+		data, err = imgStore.GetBlobContent("repo-b", digest)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+	})
+
+	Convey("A failed rebuild makes the repo copy the origin", t, func() {
+		imgStore, storeDriver, boltCache, payload := setup()
+
+		storeDriver.fail = func(op, blobPath string) bool { return op == "Link" && blobPath == payload }
+
+		found, size, err := imgStore.CheckBlob(context.Background(), "repo-b", digest)
+		So(err, ShouldBeNil)
+		So(found, ShouldBeTrue)
+		So(size, ShouldEqual, len(content))
+
+		_, err = os.Stat(payload)
+		So(os.IsNotExist(err), ShouldBeTrue)
+		So(origin(imgStore, boltCache), ShouldEqual, imgStore.BlobPath("repo-a", digest))
+	})
+}
