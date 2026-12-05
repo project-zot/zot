@@ -132,12 +132,8 @@ func NewController(appConfig *config.Config) *Controller {
 	controller.HTPasswdWatcher = htw
 
 	if appConfig.Log.Audit != "" {
-		auditLevel := appConfig.Log.AuditLevel
-		if auditLevel == "" {
-			auditLevel = appConfig.Log.Level
-		}
-
-		controller.Audit = log.NewAuditLogger(auditLevel, appConfig.Log.Audit)
+		audit := log.NewAuditLogger(appConfig.Log.Level, appConfig.Log.Audit)
+		controller.Audit = audit
 	}
 
 	// Pre-compile policy conditions. Errors were already surfaced by config

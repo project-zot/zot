@@ -492,12 +492,6 @@ func TestSchema(t *testing.T) {
 		So(httpProperties, ShouldContainKey, "port")
 		So(httpProperties, ShouldContainKey, "accessControl")
 
-		logSchema, ok := mustResolvePropertySchema(configProperties, "log", defs)
-		So(ok, ShouldBeTrue)
-		logProperties, ok := logSchema["properties"].(map[string]any)
-		So(ok, ShouldBeTrue)
-		So(logProperties, ShouldContainKey, "auditLevel")
-
 		extensionsSchema, ok := mustResolvePropertySchema(configProperties, "extensions", defs)
 		So(ok, ShouldBeTrue)
 		extensionsProperties, ok := extensionsSchema["properties"].(map[string]any)
@@ -699,30 +693,6 @@ storage:
 		err := cli.NewServerRootCmd().Execute()
 		So(err, ShouldNotBeNil)
 		So(err.Error(), ShouldContainSubstring, "invalid log level")
-		So(err.Error(), ShouldContainSubstring, "invalid")
-	})
-
-	Convey("Test verify config with a separate audit log level", t, func() {
-		content := `{"storage":{"rootDirectory":"/tmp/zot"},
-			"log":{"level":"warn","audit":"/tmp/zot-audit.log","auditLevel":"info"}}`
-		tmpfile := MakeTempFileWithContent(t, "zot-test.json", content)
-
-		conf := config.New()
-		err := cli.LoadConfiguration(conf, tmpfile)
-		So(err, ShouldBeNil)
-		So(conf.Log.Level, ShouldEqual, "warn")
-		So(conf.Log.AuditLevel, ShouldEqual, "info")
-	})
-
-	Convey("Test verify config with an invalid audit log level", t, func() {
-		content := `{"storage":{"rootDirectory":"/tmp/zot"},
-			"log":{"level":"warn","audit":"/tmp/zot-audit.log","auditLevel":"invalid"}}`
-		tmpfile := MakeTempFileWithContent(t, "zot-test.json", content)
-
-		os.Args = []string{"cli_test", "verify", tmpfile}
-		err := cli.NewServerRootCmd().Execute()
-		So(err, ShouldWrap, zerr.ErrBadConfig)
-		So(err.Error(), ShouldContainSubstring, "log.auditLevel")
 		So(err.Error(), ShouldContainSubstring, "invalid")
 	})
 

@@ -1248,22 +1248,11 @@ Set output file (default is _stdout_) with:
     "output":"/tmp/zot.log",
 ```
 
-Set `log.audit` to enable audit logging and select its output file. Audit entries
-are emitted at `info`. By default the audit logger inherits `log.level`.
-Set the optional `log.auditLevel` to apply a different threshold to the audit
-log. It accepts the same levels as `log.level`.
+Enable audit logs and set output file with:
 
-For example, to record audit entries while limiting the main log to warnings
-and higher:
-
-```json
-{
-  "log": {
-    "level": "warn",
-    "audit": "/tmp/zot-audit.log",
-    "auditLevel": "info"
+```
+    "audit": "/tmp/zot-audit.log"
   }
-}
 ```
 
 ## Metrics

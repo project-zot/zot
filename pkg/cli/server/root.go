@@ -1392,15 +1392,6 @@ func LoadConfiguration(config *config.Config, configPath string) error {
 		return err
 	}
 
-	if config.Log.AuditLevel != "" {
-		if _, err := zlog.ParseLevel(config.Log.AuditLevel); err != nil {
-			err = fmt.Errorf("log.auditLevel: %w", err)
-			logger.Error().Err(err).Msg("invalid audit log level")
-
-			return err
-		}
-	}
-
 	log := zlog.NewLogger(config.Log.Level, config.Log.Output)
 
 	if len(metaData.Keys) == 0 {
