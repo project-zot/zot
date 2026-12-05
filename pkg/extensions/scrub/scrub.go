@@ -17,7 +17,7 @@ func RunScrubRepo(ctx context.Context, imgStore storageTypes.ImageStore, repo st
 	execMsg := "executing scrub to check manifest/blob integrity for " + path.Join(imgStore.RootDir(), repo)
 	log.Info().Msg(execMsg)
 
-	results, err := storage.CheckRepo(ctx, repo, imgStore)
+	results, err := storage.CheckRepoWithLogger(ctx, repo, imgStore, log)
 	if err != nil {
 		errMessage := "failed to run scrub for " + path.Join(imgStore.RootDir(), repo)
 		log.Error().Err(err).Msg(errMessage)

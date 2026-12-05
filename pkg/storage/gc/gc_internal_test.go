@@ -2248,6 +2248,40 @@ func TestGarbageCollectWithMockedImageStore(t *testing.T) {
 			So(deleted, ShouldEqual, 0)
 		})
 
+		Convey("context cancellation during orphan age check aborts cleanup", func() {
+			blobDigest := godigest.FromBytes([]byte("blob-content"))
+			returnedIndexBuf, err := json.Marshal(ispec.Index{})
+			So(err, ShouldBeNil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cleanupCalls := 0
+			imgStore := mocks.MockedImageStore{
+				GetIndexContentFn: func(repo string) ([]byte, error) {
+					return returnedIndexBuf, nil
+				},
+				GetAllBlobsFn: func(repo string) ([]godigest.Digest, error) {
+					return []godigest.Digest{blobDigest}, nil
+				},
+				StatBlobEntryFn: func(repo string, digest godigest.Digest) (bool, int64, time.Time, error) {
+					cancel()
+
+					return false, 0, time.Time{}, errclass.MarkTransient(errors.New("temporary")) //nolint:err113
+				},
+				CleanupRepoFn: func(repo string, blobs []godigest.Digest) (int, error) {
+					cleanupCalls++
+
+					return 0, nil
+				},
+			}
+
+			gc := NewGarbageCollect(imgStore, mocks.MetaDBMock{}, gcOptions, audit, log, metrics)
+			err = NewGCTask(imgStore, gc, repoName).DoWork(ctx)
+
+			So(errors.Is(err, context.Canceled), ShouldBeTrue)
+			So(cleanupCalls, ShouldEqual, 0)
+		})
+
 		Convey("fresh StatBlobEntry keeps orphan even when StatBlob reports an old original", func() {
 			blobDigest := godigest.FromBytes([]byte("blob-content"))
 
@@ -4550,16 +4584,11 @@ func TestGCTaskGeneratorStorageErrClasses(t *testing.T) {
 				visited := map[string]int{}
 				err := runGCGenerator(ctx, gen, visited)
 
-				if backend.WalkAbortsOnNestedMissing {
-					So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
-					So(errors.Is(err, zerr.ErrStorageMissing), ShouldBeFalse)
-					So(gen.IsDone(), ShouldBeFalse)
-					So(visited, ShouldNotContainKey, "c/repo")
-				} else {
-					So(err, ShouldBeNil)
-					So(gen.IsDone(), ShouldBeTrue)
-					So(visited, ShouldContainKey, "c/repo")
-				}
+				// A one-shot nested deletion is recovered by the bounded read retry,
+				// including on backends whose first walk aborts on nested Missing.
+				So(err, ShouldBeNil)
+				So(gen.IsDone(), ShouldBeTrue)
+				So(visited, ShouldContainKey, "c/repo")
 
 				gen.Reset()
 
