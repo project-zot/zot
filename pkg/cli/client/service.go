@@ -174,7 +174,7 @@ func (service *searchService) getCVEDiffListGQL(ctx context.Context, config Sear
 				Subtrahend {Repo Tag Digest Platform {Os Arch}}
 				CVEList {
 					Id Title Description Severity Reference 
-					PackageList {Name InstalledVersion FixedVersion}
+					PackageList {Name PackagePath InstalledVersion FixedVersion}
 				} 
 				Summary {
 					Count UnknownCount LowCount MediumCount HighCount CriticalCount
