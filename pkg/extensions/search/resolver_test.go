@@ -2001,7 +2001,7 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 						Severity:    "LOW",
 						Title:       "Title CVE3",
 						Description: "Description CVE3",
-						PackageList: []zcommon.Package{{}},
+						PackageList: []zcommon.Package{{PackagePath: "usr/lib/app.jar"}},
 					},
 				}
 			case baseImage.DigestStr():
@@ -2107,6 +2107,7 @@ func TestCVEResolvers(t *testing.T) { //nolint:gocyclo
 		diffResult, err = getCVEDiffListForImages(ctx, minuend, subtrahend, metaDB, cveInfo, pageInput, "", "", log)
 		So(err, ShouldBeNil)
 		So(len(diffResult.CVEList), ShouldEqual, 1)
+		So(dderef(diffResult.CVEList[0].PackageList[0].PackagePath), ShouldEqual, "usr/lib/app.jar")
 		So(diffResult.Page.TotalCount, ShouldEqual, 1)
 		So(diffResult.Page.ItemCount, ShouldEqual, 1)
 
