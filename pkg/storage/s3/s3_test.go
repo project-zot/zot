@@ -5229,8 +5229,26 @@ func TestInjectDedupe(t *testing.T) {
 			So(err, ShouldBeNil)
 		}
 
+		// A missing global blobstore origin keeps its record and is rebuilt, so the record is
+		// dropped (injection point 1, after the lookup) only for a repo copy origin: seed a fresh
+		// cache with one.
+		digest := godigest.FromString("digest")
+		cacheDriver, _ := storage.Create("boltdb", cache.BoltDBDriverParameters{
+			RootDir:     t.TempDir(),
+			Name:        "cache",
+			UseRelPaths: false,
+		}, log.NewTestLogger())
+		So(cacheDriver.PutBlob(digest, path.Join(testDir, "repo", "blobs",
+			digest.Algorithm().String(), digest.Encoded())), ShouldBeNil)
+
+		imgStore = createMockStorageWithMockCacheDedupe(testDir, true, &mocks.StorageDriverMock{
+			StatFn: func(ctx context.Context, path string) (driver.FileInfo, error) {
+				return &mocks.FileInfoMock{}, driver.PathNotFoundError{Path: path}
+			},
+		}, cacheDriver)
+
 		injected = inject.InjectFailure(1)
-		err = imgStore.DedupeBlob("blob", godigest.FromString("digest"), "", "newblob")
+		err = imgStore.DedupeBlob("blob", digest, "", "newblob")
 
 		if injected {
 			So(err, ShouldNotBeNil)
