@@ -74,6 +74,9 @@ type ImageStore struct {
 	// upgradeInvalidated is set once a store that does not dedupe into the global blobstore has
 	// removed the migration marker, or found none; see ensureUpgradeInvalidated.
 	upgradeInvalidated atomic.Bool
+	// restoreLock serializes restoreGlobalBlob, which runs under only the blobstore read lock;
+	// a leaf lock, taken last and with no other lock taken under it.
+	restoreLock sync.Mutex
 }
 
 // isCacheNil reports whether is.cache is unusable: either the interface itself is nil,
@@ -2388,20 +2391,8 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 				return mapStorageErr(err)
 			}
 
-			err := is.cache.DeleteBlob(dstDigest, dstRecord)
-			if err = inject.Error(err); err != nil {
-				// Another node may have already cleared the stale origin (common
-				// with Redis DeleteBlob under concurrent healers). Retry as miss.
-				if errors.Is(err, zerr.ErrCacheMiss) {
-					is.log.Debug().Err(err).Str("dstDigest", dstDigest.String()).Str("dst", dst).
-						Str("component", "dedupe").Msg("blob record already removed")
-
-					continue
-				}
-
-				is.log.Error().Err(err).Str("dstDigest", dstDigest.String()).Str("dst", dst).
-					Str("component", "dedupe").Msg("failed to delete blob record")
-
+			done, err := is.healMissingOrigin(src, dstDigest, dst, dstRecord)
+			if err != nil || done {
 				return err
 			}
 
@@ -2499,6 +2490,64 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 
 		return nil
 	}
+}
+
+/*
+healMissingOrigin is DedupeBlob's way back from an origin, dstRecord, that the cache records but
+storage lost. It reports done once it has deduped the upload into dst itself; otherwise DedupeBlob
+starts over with the record as it is now.
+
+A lost global blobstore payload keeps its record: dropping it would promote a repo copy to
+origin, which reads with dedupe on rely on staying put (see replaceMissingOrigin). The payload is
+rebuilt from a copy that holds the content, which locally is a hardlink of the lost payload, so
+that the copies on it still count towards its links. With no such copy, it is rebuilt from the
+verified upload, as for a first copy, and placeholders resolve to it through the record. Any
+other origin is dropped from the record, which promotes another copy or leaves none.
+*/
+func (is *ImageStore) healMissingOrigin(src string, digest godigest.Digest, dst, dstRecord string,
+) (bool, error) {
+	if path.Clean(dstRecord) != path.Clean(is.BlobPath(storageConstants.GlobalBlobsRepo, digest)) {
+		err := is.cache.DeleteBlob(digest, dstRecord)
+		if err = inject.Error(err); err != nil {
+			// Another node may have already cleared the stale origin (common
+			// with Redis DeleteBlob under concurrent healers). Retry as miss.
+			if errors.Is(err, zerr.ErrCacheMiss) {
+				is.log.Debug().Err(err).Str("dstDigest", digest.String()).Str("dst", dst).
+					Str("component", "dedupe").Msg("blob record already removed")
+
+				return false, nil
+			}
+
+			is.log.Error().Err(err).Str("dstDigest", digest.String()).Str("dst", dst).
+				Str("component", "dedupe").Msg("failed to delete blob record")
+
+			return false, err
+		}
+
+		return false, nil
+	}
+
+	globalBlobPath := dstRecord
+
+	candidate, size, err := is.contentCopy(digest, globalBlobPath)
+	if err != nil {
+		return false, err
+	}
+
+	if candidate == "" {
+		is.log.Warn().Str("digest", digest.String()).Str("src", src).Str("component", "dedupe").
+			Msg("rebuilding a missing global blobstore copy from the upload")
+
+		return true, is.dedupeFirstCopyToGlobalBlobstore(src, digest, dst)
+	}
+
+	// a failure is logged; the client retries the push, which retries the restore
+	if !is.restoreGlobalBlob(digest, globalBlobPath, candidate, size) {
+		return false, fmt.Errorf("%w: failed to restore the global blobstore copy of %s",
+			zerr.ErrStorageTransient, digest)
+	}
+
+	return false, nil
 }
 
 // adoptGlobalBlob records digest's global blobstore payload, when storage has one, as the origin
@@ -3141,11 +3190,62 @@ func (is *ImageStore) checkCacheBlob(digest godigest.Digest) (string, error) {
 // placeholder, and reads through such an origin fail while another copy holds the content. The
 // origin is changed only if it is still missingOrigin; if another writer changed it meanwhile,
 // or no tracked copy holds the content, missingOrigin is dropped from the record as before and
-// "" is returned.
+// "" is returned. A missing global blobstore payload is rebuilt from the copy instead, and stays
+// the origin (see restoreGlobalBlob).
 func (is *ImageStore) replaceMissingOrigin(digest godigest.Digest, missingOrigin string) (string, error) {
+	candidate, size, err := is.contentCopy(digest, missingOrigin)
+	if err != nil {
+		return "", err
+	}
+
+	if candidate == "" {
+		return "", is.cache.DeleteBlob(digest, missingOrigin)
+	}
+
+	// The missing origin is the global blobstore payload: rebuild it from this copy, so that the
+	// origin, and the content, stay in the blobstore.
+	if path.Clean(missingOrigin) == path.Clean(is.BlobPath(storageConstants.GlobalBlobsRepo, digest)) {
+		if is.restoreGlobalBlob(digest, missingOrigin, candidate, size) {
+			return missingOrigin, nil
+		}
+
+		/* With dedupe on, a read resolving an origin holds no lock on the origin's repo, only on
+		its own, since the origin is always the payload: a repo copy made the origin could be
+		deleted, with its repo, under a surviving repo's read. The record keeps naming the payload,
+		and the read is a miss: a client pushes the blob again, which rebuilds the payload, and the
+		next read retries the restore. With dedupe off, reads take the blobstore read lock that
+		repo deletes exclude (readsNeedBlobstoreLock), so the copy becomes the origin below and
+		still serves the content. */
+		if is.dedupe {
+			is.log.Warn().Str("digest", digest.String()).Str("src", candidate).Str("component", "dedupe").
+				Msg("global blobstore copy is missing and could not be restored, the blob is unavailable")
+
+			return "", nil
+		}
+	}
+
+	if err := is.cache.ReplaceBlob(digest, missingOrigin, candidate); err != nil {
+		if errors.Is(err, zerr.ErrCacheConflict) {
+			return "", nil
+		}
+
+		return "", err
+	}
+
+	// missingOrigin is a duplicate now, and still gone from storage
+	if err := is.cache.DeleteBlob(digest, missingOrigin); err != nil {
+		return "", err
+	}
+
+	return candidate, nil
+}
+
+// contentCopy returns a tracked copy of digest other than missingOrigin that holds the content,
+// and its size, or "" when there is none.
+func (is *ImageStore) contentCopy(digest godigest.Digest, missingOrigin string) (string, int64, error) {
 	records, err := is.cache.GetAllBlobs(digest)
 	if err != nil && !errors.Is(err, zerr.ErrCacheMiss) {
-		return "", err
+		return "", 0, err
 	}
 
 	for _, record := range records {
@@ -3160,30 +3260,79 @@ func (is *ImageStore) replaceMissingOrigin(digest godigest.Digest, missingOrigin
 				continue
 			}
 
-			return "", mapStorageErr(err)
+			return "", 0, mapStorageErr(err)
 		}
 
 		if lacksContent(digest, binfo.Size()) {
 			continue
 		}
 
-		if err := is.cache.ReplaceBlob(digest, missingOrigin, candidate); err != nil {
-			if errors.Is(err, zerr.ErrCacheConflict) {
-				return "", nil
-			}
-
-			return "", err
-		}
-
-		// missingOrigin is a duplicate now, and still gone from storage
-		if err := is.cache.DeleteBlob(digest, missingOrigin); err != nil {
-			return "", err
-		}
-
-		return candidate, nil
+		return candidate, binfo.Size(), nil
 	}
 
-	return "", is.cache.DeleteBlob(digest, missingOrigin)
+	return "", 0, nil
+}
+
+// restoreGlobalBlob rebuilds digest's global blobstore payload at globalBlobPath, which the cache
+// still names as the origin but storage has lost, from candidate, a repo copy of size bytes that
+// holds the content (locally, a hardlink of the lost payload). It reports whether the payload is
+// back, whole; it is false when the cache no longer names the payload, and on any failure, which
+// is logged.
+func (is *ImageStore) restoreGlobalBlob(digest godigest.Digest, globalBlobPath, candidate string, size int64) bool {
+	/* Reads of different repos can find the payload missing at once, under only the blobstore
+	read lock. One at a time, a later restore finds the payload an earlier one rebuilt and keeps
+	it (see PromoteCandidate), rather than replacing it while that read links a copy from it. */
+	is.restoreLock.Lock()
+	defer is.restoreLock.Unlock()
+
+	logFailure := func(err error, msg string) bool {
+		is.log.Error().Err(err).Str("digest", digest.String()).Str("src", candidate).
+			Str("dst", globalBlobPath).Str("component", "dedupe").Msg(msg)
+
+		return false
+	}
+
+	/* The candidate's repo uses the digest: recorded as an owner first, which waits for a sweep's
+	claim on the digest, while recording the payload below does not. A sweep that finished
+	meanwhile deleted the payload's origin record, and the payload is then not brought back. */
+	if err := is.lifecycle.PutBlobRef(digest, candidate); err != nil {
+		return logFailure(err, "failed to record the repo copy to restore the global blobstore copy from")
+	}
+
+	if origin, err := is.cache.GetBlob(digest); err != nil || is.cacheRecordPath(origin) != globalBlobPath {
+		is.log.Info().Err(err).Str("digest", digest.String()).Str("component", "dedupe").
+			Msg("global blobstore copy is no longer the origin, not restoring it")
+
+		return false
+	}
+
+	// recorded as present before it is rebuilt: a sweep only ever claims a payload the index records
+	if err := is.lifecycle.PutBlobRef(digest, globalBlobPath); err != nil {
+		return logFailure(err, "failed to record the global blobstore copy to restore")
+	}
+
+	if err := is.storeDriver.EnsureDir(path.Dir(globalBlobPath)); err != nil {
+		return logFailure(err, "failed to create the global blobstore directory to restore")
+	}
+
+	if err := is.lifecycle.PromoteCandidate(candidate, globalBlobPath, size); err != nil {
+		return logFailure(err, "failed to restore the global blobstore copy")
+	}
+
+	// the origin must hold all the content, or reads through it would serve a truncated blob
+	binfo, err := is.storeDriver.Stat(globalBlobPath)
+	if err != nil {
+		return logFailure(err, "failed to stat the restored global blobstore copy")
+	}
+
+	if binfo.Size() != size {
+		return logFailure(zerr.ErrBadBlob, "restored global blobstore copy has the wrong size")
+	}
+
+	is.log.Warn().Str("digest", digest.String()).Str("src", candidate).Str("component", "dedupe").
+		Msg("restored a missing global blobstore copy from a repo copy")
+
+	return true
 }
 
 func (is *ImageStore) getCachedBlobPath(digest godigest.Digest) (string, error) {

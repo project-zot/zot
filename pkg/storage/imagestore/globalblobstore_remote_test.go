@@ -512,3 +512,98 @@ func newBoltCacheAbs(dir string) storageTypes.Cache {
 
 	return cacheDriver
 }
+
+// TestRemoteLostPayloadRecovery covers a remote global blobstore payload that storage lost while
+// the cache still names it as the origin: a push rebuilds it from its verified upload rather than
+// promoting a repo copy to origin, and a read restoring it from a repo copy with content waits for
+// a reclaim sweep's claim on the digest instead of bringing back a payload being reclaimed.
+func TestRemoteLostPayloadRecovery(t *testing.T) {
+	content := []byte("remote-lost-payload")
+	digest := godigest.FromBytes(content)
+
+	Convey("A push rebuilds a lost payload from its upload, and placeholders read through it", t, func() {
+		dir := t.TempDir()
+		imgStore, cacheDriver := newRemoteDedupeStoreAt(dir)
+		ctx := context.Background()
+
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		_, _, err := imgStore.FullBlobUpload(ctx, "repo-a", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+		So(os.Remove(globalBlobPath), ShouldBeNil)
+
+		_, _, err = imgStore.FullBlobUpload(ctx, "repo-b", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+
+		data, err := os.ReadFile(globalBlobPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		origin, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+
+		for _, repo := range []string{"repo-a", "repo-b"} {
+			info, err := os.Stat(imgStore.BlobPath(repo, digest))
+			So(err, ShouldBeNil)
+			So(info.Size(), ShouldEqual, 0)
+
+			data, err := imgStore.GetBlobContent(repo, digest)
+			So(err, ShouldBeNil)
+			So(data, ShouldResemble, content)
+		}
+	})
+
+	Convey("A read restoring a lost payload waits for a sweep's claim on the digest", t, func() {
+		dir := t.TempDir()
+		imgStore, cacheDriver := newRemoteDedupeStoreAt(dir)
+		imagestore.SetLinkerClaimWait(imgStore, 300*time.Millisecond)
+		ctx := context.Background()
+
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+
+		_, _, err := imgStore.FullBlobUpload(ctx, "repo-a", bytes.NewReader(content), digest)
+		So(err, ShouldBeNil)
+
+		// repo-b holds the content itself, as a copy an interrupted upgrade left
+		repoB := imgStore.BlobPath("repo-b", digest)
+		So(os.MkdirAll(path.Dir(repoB), 0o755), ShouldBeNil)
+		So(os.WriteFile(repoB, content, 0o600), ShouldBeNil)
+		So(cacheDriver.PutDuplicate(digest, repoB), ShouldBeNil)
+
+		// the last owner went, a sweep claimed the payload, and storage lost it meanwhile
+		So(imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
+
+		claim, err := cacheDriver.ClaimReclaim(digest)
+		So(err, ShouldBeNil)
+		So(os.Remove(globalBlobPath), ShouldBeNil)
+
+		found, _, err := imgStore.CheckBlob(ctx, "repo-c", digest)
+		So(errors.Is(err, zerr.ErrBlobNotFound), ShouldBeTrue)
+		So(found, ShouldBeFalse)
+
+		// not rebuilt under the claim, and still the origin
+		_, err = os.Stat(globalBlobPath)
+		So(os.IsNotExist(err), ShouldBeTrue)
+
+		origin, err := cacheDriver.GetBlob(digest)
+		So(err, ShouldBeNil)
+		So(origin, ShouldEqual, globalBlobPath)
+
+		// the sweep gives up, and the next read restores the payload, owned by repo-b
+		So(cacheDriver.AbandonReclaim(claim), ShouldBeNil)
+
+		found, size, err := imgStore.CheckBlob(ctx, "repo-c", digest)
+		So(err, ShouldBeNil)
+		So(found, ShouldBeTrue)
+		So(size, ShouldEqual, len(content))
+
+		data, err := os.ReadFile(globalBlobPath)
+		So(err, ShouldBeNil)
+		So(data, ShouldResemble, content)
+
+		refs, err := cacheDriver.GetReferences(digest)
+		So(err, ShouldBeNil)
+		So(refs, ShouldContain, repoB)
+	})
+}
