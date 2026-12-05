@@ -1739,6 +1739,88 @@ func TestCheckBlobTreatsRealEmptyBlobAsPresent(t *testing.T) {
 	})
 }
 
+// remoteNamedDriver is a local.Driver that reports a non-local name, so the store uses the
+// remote lifecycle (placeholders plus the dedupe cache) on a real filesystem.
+type remoteNamedDriver struct {
+	*local.Driver
+}
+
+func (d *remoteNamedDriver) Name() string { return "remote-test" }
+
+// TestCheckBlobWithSizeDoesNotLinkMismatchedOrigin checks that a dedupe origin whose size differs
+// from the expected one is rejected before it is linked: a refused mount or hydrating read must not
+// leave the content in the repository.
+func TestCheckBlobWithSizeDoesNotLinkMismatchedOrigin(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		remote      bool
+		placeholder bool
+	}{
+		{name: "local, blob missing from the repo"},
+		{name: "remote, blob missing from the repo", remote: true},
+		{name: "remote, blob is a placeholder", remote: true, placeholder: true},
+	} {
+		Convey("CheckBlobWithSize with a mismatched origin size, "+testCase.name, t, func() {
+			dir := t.TempDir()
+			log := zlog.NewTestLogger()
+			metrics := monitoring.NewNopMetricServer()
+
+			cacheDriver, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
+				RootDir:     dir,
+				Name:        "cache",
+				UseRelPaths: true,
+			}, log)
+			So(err, ShouldBeNil)
+
+			var storeDriver storageTypes.Driver = local.New(true)
+			if testCase.remote {
+				storeDriver = &remoteNamedDriver{Driver: local.New(true)}
+			}
+
+			imgStore := imagestore.NewImageStore(dir, dir, true, true, log, metrics, nil, storeDriver,
+				cacheDriver, nil, nil)
+
+			ctx := context.Background()
+			content := []byte("origin content for the size check")
+			digest := godigest.FromBytes(content)
+
+			_, _, err = imgStore.FullBlobUpload(ctx, "origin", bytes.NewReader(content), digest)
+			So(err, ShouldBeNil)
+
+			blobPath := path.Join(dir, "repo", "blobs", digest.Algorithm().String(), digest.Encoded())
+
+			if testCase.placeholder {
+				So(os.MkdirAll(path.Dir(blobPath), storageConstants.DefaultDirPerms), ShouldBeNil)
+				So(os.WriteFile(blobPath, nil, storageConstants.DefaultFilePerms), ShouldBeNil)
+			}
+
+			found, size, err := imgStore.CheckBlobWithSize(ctx, "repo", digest, int64(len(content))-1)
+			So(errors.Is(err, zerr.ErrBlobNotFound), ShouldBeTrue)
+			So(found, ShouldBeFalse)
+			So(size, ShouldEqual, -1)
+
+			binfo, statErr := os.Stat(blobPath)
+			if testCase.placeholder {
+				So(statErr, ShouldBeNil)
+				So(binfo.Size(), ShouldEqual, 0)
+			} else {
+				So(errors.Is(statErr, fs.ErrNotExist), ShouldBeTrue)
+			}
+
+			Convey("the expected size still links it", func() {
+				found, size, err := imgStore.CheckBlobWithSize(ctx, "repo", digest, int64(len(content)))
+				So(err, ShouldBeNil)
+				So(found, ShouldBeTrue)
+				So(size, ShouldEqual, len(content))
+
+				data, err := os.ReadFile(blobPath)
+				So(err, ShouldBeNil)
+				So(data, ShouldResemble, content)
+			})
+		})
+	}
+}
+
 // recheckDriver wraps local.Driver and, for a single target path, returns a
 // custom result on the second Stat call to simulate the state observed by
 // restoreDedupedBlobs' re-check under the write lock. It reports a name that is

@@ -1698,6 +1698,12 @@ func (is *ImageStore) BlobUploadInfo(repo, uuid string) (int64, error) {
 
 // FinishBlobUpload finalizes the blob upload and moves blob the repository.
 func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDigest godigest.Digest) error {
+	return is.FinishBlobUploadWithSize(repo, uuid, body, dstDigest, nil)
+}
+
+func (is *ImageStore) FinishBlobUploadWithSize(repo, uuid string, body io.Reader, dstDigest godigest.Digest,
+	accept func(size int64) error,
+) error {
 	if err := dstDigest.Validate(); err != nil {
 		return err
 	}
@@ -1723,8 +1729,15 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 		return zerr.ErrBadBlobDigest
 	}
 
-	err := session.finalize(func() error {
-		return is.finishBlobUpload(repo, src, dstDigest, session)
+	// A caller that checks the size holds the repository lock (see FinishBlobUploadWithSize in
+	// storage types), so it must not wait for a writer that may stall: it does not seal a busy session.
+	finalize := session.finalize
+	if accept != nil {
+		finalize = session.finalizeIfIdle
+	}
+
+	err := finalize(func() error {
+		return is.finishBlobUpload(repo, src, dstDigest, session, accept)
 	})
 	if err == nil || errors.Is(err, zerr.ErrUploadNotFound) {
 		is.cleanupUploadSessionIfMissing(src, session)
@@ -1733,7 +1746,9 @@ func (is *ImageStore) FinishBlobUpload(repo, uuid string, body io.Reader, dstDig
 	return err
 }
 
-func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession) error {
+func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession,
+	accept func(size int64) error,
+) error {
 	// complete multiUploadPart
 	fileWriter, err := is.storeDriver.Writer(src, true)
 	if err != nil {
@@ -1747,6 +1762,19 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 	}
 
 	uploadSize := fileWriter.Size()
+
+	// The session is sealed, so this is its final size: the caller decides from it, and this same
+	// writer is committed (one append open, which on S3 lists the multipart upload and its parts).
+	// Closing without committing keeps the upload resumable; finalize reopens the session.
+	if accept != nil {
+		if err := accept(uploadSize); err != nil {
+			if closeErr := fileWriter.Close(); closeErr != nil {
+				is.log.Error().Err(closeErr).Msg("failed to close file")
+			}
+
+			return err
+		}
+	}
 
 	if err := fileWriter.Commit(context.Background()); err != nil {
 		is.log.Error().Err(err).Msg("failed to commit file")
@@ -2404,6 +2432,10 @@ func (is *ImageStore) checkBlob(ctx context.Context, repo string, digest godiges
 			return false, -1, mapStorageErr(err)
 		}
 
+		if err := is.checkDedupeOrigin(digest, dstRecord, expectedSize); err != nil {
+			return false, -1, err
+		}
+
 		copyStart := time.Now()
 		blobSize, err := is.copyBlob(ctx, repo, blobPath, dstRecord)
 		timing.observe(storageConstants.StoragePartCopy, copyStart)
@@ -2502,6 +2534,10 @@ func (is *ImageStore) checkBlob(ctx context.Context, repo string, digest godiges
 		}
 
 		return false, -1, mapStorageErr(err)
+	}
+
+	if err := is.checkDedupeOrigin(digest, dstRecord, expectedSize); err != nil {
+		return false, -1, err
 	}
 
 	copyStart := time.Now()
@@ -2713,6 +2749,36 @@ func (is *ImageStore) cacheRecordPath(record string) string {
 	}
 
 	return record
+}
+
+// checkDedupeOrigin rejects a dedupe origin before it is linked into a repository: one that is
+// empty for a non-empty digest, or, when expectedSize is known (not negative), one of another size.
+// copyBlob links first, so checking only its result would leave the rejected content in the
+// repository, where a later stat finds it (e.g. a refused mount charged at a smaller recorded size).
+// The caller holds the store lock, so the origin cannot change between this check and the link;
+// the checks after copyBlob stay as a guard against a racing writer on a shared backend.
+func (is *ImageStore) checkDedupeOrigin(digest godigest.Digest, dstRecord string, expectedSize int64) error {
+	binfo, err := is.storeDriver.Stat(dstRecord)
+	if err != nil {
+		return mapStorageErr(err)
+	}
+
+	if lacksContent(digest, binfo.Size()) {
+		is.log.Debug().Str("digest", digest.String()).Str("dstRecord", dstRecord).
+			Msg("dedupe origin is empty for non-empty digest")
+
+		return zerr.ErrBlobNotFound
+	}
+
+	if expectedSize >= 0 && binfo.Size() != expectedSize {
+		is.log.Debug().Str("digest", digest.String()).Str("dstRecord", dstRecord).
+			Int64("size", binfo.Size()).Int64("expectedSize", expectedSize).
+			Msg("dedupe origin size does not match the expected size")
+
+		return zerr.ErrBlobNotFound
+	}
+
+	return nil
 }
 
 func (is *ImageStore) copyBlob(ctx context.Context, repo string, blobPath, dstRecord string) (int64, error) {

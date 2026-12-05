@@ -16,6 +16,7 @@ import (
 
 	zotapi "zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
+	"zotregistry.dev/zot/v2/pkg/api/constants"
 	monitoring "zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 	"zotregistry.dev/zot/v2/pkg/log"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
@@ -254,6 +255,58 @@ func TestSessionLogger_redactsAuthorizationAndLogsUsernameFromContext(t *testing
 	assert.NotContains(t, out, "super-secret-token")
 }
 
+func TestSessionLogger_redactsCredentialHeaders(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	ctlr := &zotapi.Controller{
+		Log:     log.NewLoggerWithWriter("info", &buf),
+		Metrics: monitoring.NewNopMetricServer(),
+	}
+	t.Cleanup(ctlr.Metrics.Stop)
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	wrapped := zotapi.SessionLogger(ctlr)(inner)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v2/_catalog", http.NoBody)
+	req.Header.Set("Cookie", "session=leaked-session-cookie; statecookie=leaked-oidc-state")
+	req.Header.Set("Proxy-Authorization", "Basic leaked-proxy-creds")
+	req.Header.Set("Set-Cookie", "session=leaked-set-cookie")
+	req.Header.Set("X-Auth-Token", "leaked-custom-token")
+	req.Header.Set("X-Api-Key", "leaked-api-key")
+	// Credentials injected by authenticating proxies in front of zot.
+	req.Header.Set("X-Auth-Request-Access-Token", "leaked-proxy-access-token")
+	req.Header.Set("X-Forwarded-Access-Token", "leaked-forwarded-token")
+	req.Header.Set("X-Vault-Token", "leaked-vault-token")
+	req.Header.Set("X-Goog-Iap-Jwt-Assertion", "leaked-iap-jwt")
+	req.Header.Set("X-Auth-Request-User", "bob")
+	req.Header.Set("X-Zot-Api-Client", "zot-ui")
+	req.Header.Set("Accept", "application/json")
+
+	recorder := httptest.NewRecorder()
+	wrapped.ServeHTTP(recorder, req)
+
+	out := buf.String()
+
+	assert.NotContains(t, out, "leaked")
+
+	for _, key := range []string{
+		"Cookie", "Proxy-Authorization", "Set-Cookie", "X-Auth-Token", "X-Api-Key",
+		"X-Auth-Request-Access-Token", "X-Forwarded-Access-Token", "X-Vault-Token", "X-Goog-Iap-Jwt-Assertion",
+	} {
+		assert.Contains(t, out, `"`+key+`":["******"]`)
+	}
+
+	// Non-sensitive headers are still logged verbatim.
+	assert.Contains(t, out, `"X-Zot-Api-Client":["zot-ui"]`)
+	assert.Contains(t, out, `"Accept":["application/json"]`)
+	assert.Contains(t, out, `"X-Auth-Request-User":["bob"]`)
+}
+
 func TestSessionLogger_omitsUsernameWhenAnonymous(t *testing.T) {
 	t.Parallel()
 
@@ -280,4 +333,70 @@ func TestSessionLogger_omitsUsernameWhenAnonymous(t *testing.T) {
 
 	assert.Contains(t, out, `"message":"HTTP API"`)
 	assert.NotContains(t, out, `"username"`)
+}
+
+// A Zot API key is masked in logged headers and query parameters whatever their name, and
+// sensitive query parameter names are masked too; other parameters stay readable.
+func TestSessionLogger_redactsLocalCredentialsInValues(t *testing.T) {
+	t.Parallel()
+
+	apiKey := constants.APIKeysPrefix + "leakedkey"
+
+	var buf bytes.Buffer
+
+	ctlr := &zotapi.Controller{
+		Log:     log.NewLoggerWithWriter("info", &buf),
+		Metrics: monitoring.NewNopMetricServer(),
+	}
+	t.Cleanup(ctlr.Metrics.Stop)
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+
+	wrapped := zotapi.SessionLogger(ctlr)(inner)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/v2/token", http.NoBody)
+	req.URL.RawQuery = "account=alice&password=leaked-password&scope=repository:app:pull&custom=" + apiKey
+	req.Header.Set("X-Custom", apiKey)
+	req.Header.Set("X-Other", "Bearer\t"+apiKey)
+	req.Header.Set("Accept", "application/json")
+
+	recorder := httptest.NewRecorder()
+	wrapped.ServeHTTP(recorder, req)
+
+	out := buf.String()
+
+	assert.NotContains(t, out, "leaked")
+	assert.Contains(t, out, `"X-Custom":["******"]`)
+	assert.Contains(t, out, `"X-Other":["******"]`)
+	assert.Contains(t, out, `"Accept":["application/json"]`)
+	assert.Contains(t, out, "/v2/token?account=alice&password=******&scope=repository:app:pull&custom=******")
+}
+
+func TestSessionAuditLogger_redactsQueryCredentials(t *testing.T) {
+	t.Parallel()
+
+	auditPath := filepath.Join(t.TempDir(), "audit.log")
+	audit := log.NewAuditLogger("info", auditPath)
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	wrapped := zotapi.SessionAuditLogger(audit)(inner)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v2/token", http.NoBody)
+	req.URL.RawQuery = "account=alice&client_secret=leaked-secret&token=" + constants.APIKeysPrefix + "leakedkey"
+
+	recorder := httptest.NewRecorder()
+	wrapped.ServeHTTP(recorder, req)
+
+	data, err := os.ReadFile(auditPath)
+	require.NoError(t, err)
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(bytes.TrimSpace(data), &payload))
+
+	assert.Equal(t, "/v2/token?account=alice&client_secret=******&token=******", payload["object"])
 }

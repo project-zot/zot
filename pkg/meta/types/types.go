@@ -94,9 +94,10 @@ type MetaDB interface { //nolint:interfacebloat
 	GetRepoMeta(ctx context.Context, repo string) (RepoMeta, error)
 
 	// GetRepoSizeWithCandidate returns the current and projected logical sizes for a repo
-	// after applying an image metadata candidate and the supplied tag references. It does not
-	// persist the candidate.
-	GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string, imageMeta ImageMeta) (
+	// after applying an image metadata candidate and the supplied tag references. subject, when
+	// set, is the manifest the candidate signs or refers to. It does not persist the candidate.
+	GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string, subject godigest.Digest,
+		imageMeta ImageMeta) (
 		current int64, projected int64, err error)
 
 	// GetRepoSizeWithBlobCandidate returns the current Size and the projected Size if digest
@@ -104,6 +105,11 @@ type MetaDB interface { //nolint:interfacebloat
 	// reuse (projected equals current). Missing repo yields current 0. Does not persist.
 	GetRepoSizeWithBlobCandidate(ctx context.Context, repo string, digest godigest.Digest, size int64) (
 		current int64, projected int64, err error)
+
+	// GetRecordedBlobSize returns the size the repo's manifests declare for digest in RepoBlobs,
+	// and whether digest is recorded there. A missing repo records nothing. Does not persist.
+	GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest) (
+		size int64, recorded bool, err error)
 
 	// GetFullImageMeta returns the full information about an image
 	GetFullImageMeta(ctx context.Context, repo string, tag string) (FullImageMeta, error)
@@ -225,6 +231,8 @@ type UserDB interface { //nolint:interfacebloat
 	// should be locked for the duration of the entire transaction at a higher level in the app
 	SetUserData(ctx context.Context, userData UserData) error
 
+	// SetUserGroups stores the groups the identity provider reported for the user, without the
+	// groups from the accessControl config (see UserData.Groups).
 	SetUserGroups(ctx context.Context, groups []string) error
 
 	GetUserGroups(ctx context.Context) ([]string, error)
@@ -426,6 +434,9 @@ type SignatureMetadata struct {
 	SignatureDigest string
 	SignatureTag    string
 	LayersInfo      []LayerInfo
+	// ImageMeta describes the signature manifest itself. When set, AddManifestSignature records its
+	// blobs so the signature counts toward the repository size; it is not needed to delete one.
+	ImageMeta *ImageMeta
 }
 
 // SignatureLayerValidity is the verification result of one signature layer.
@@ -447,8 +458,14 @@ type (
 type UserData struct {
 	StarredRepos    []string
 	BookmarkedRepos []string
-	Groups          []string
-	APIKeys         map[HashedAPIKey]APIKeyDetails
+	// Groups are the groups the identity provider (LDAP, OpenID, OIDC bearer) reported at the user's
+	// last login. Groups from the accessControl config are not stored: they are resolved from the
+	// current config on every request, so a config change revokes them for API keys and sessions too.
+	Groups []string
+	// ProviderGroupsOnly marks Groups as written by SetUserGroups in that form. Records written before
+	// it existed mixed config groups into Groups, so a stale config group could not be told apart.
+	ProviderGroupsOnly bool
+	APIKeys            map[HashedAPIKey]APIKeyDetails
 }
 
 type Filter struct {

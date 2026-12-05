@@ -64,6 +64,7 @@ import (
 	syncConstants "zotregistry.dev/zot/v2/pkg/extensions/sync/constants"
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/meta"
+	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	zreg "zotregistry.dev/zot/v2/pkg/regexp"
 	"zotregistry.dev/zot/v2/pkg/storage"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
@@ -5259,8 +5260,8 @@ func TestAuthnSessionErrors(t *testing.T) {
 				client.SetCookies(cookies)
 
 				ctlr.MetaDB = mocks.MetaDBMock{
-					GetUserGroupsFn: func(ctx context.Context) ([]string, error) {
-						return []string{}, ErrUnexpectedError
+					GetUserDataFn: func(ctx context.Context) (mTypes.UserData, error) {
+						return mTypes.UserData{}, ErrUnexpectedError
 					},
 				}
 
@@ -5279,8 +5280,8 @@ func TestAuthnSessionErrors(t *testing.T) {
 				client.SetCookies(cookies)
 
 				ctlr.MetaDB = mocks.MetaDBMock{
-					GetUserGroupsFn: func(ctx context.Context) ([]string, error) {
-						return []string{}, errors.ErrUserDataNotFound
+					GetUserDataFn: func(ctx context.Context) (mTypes.UserData, error) {
+						return mTypes.UserData{}, errors.ErrUserDataNotFound
 					},
 				}
 
@@ -5598,8 +5599,8 @@ func TestAuthnMetaDBErrors(t *testing.T) {
 				client.SetCookies(cookies)
 
 				ctlr.MetaDB = mocks.MetaDBMock{
-					GetUserGroupsFn: func(ctx context.Context) ([]string, error) {
-						return []string{}, ErrUnexpectedError
+					GetUserDataFn: func(ctx context.Context) (mTypes.UserData, error) {
+						return mTypes.UserData{}, ErrUnexpectedError
 					},
 				}
 
@@ -5922,7 +5923,7 @@ func TestAuthorizationMountBlob(t *testing.T) {
 	})
 }
 
-func signBearerTestToken(t *testing.T, serverKeyPath string, access []api.ResourceAccess) string {
+func signBearerTestToken(t *testing.T, serverKeyPath, audience string, access []api.ResourceAccess) string {
 	t.Helper()
 
 	keyBytes, err := os.ReadFile(serverKeyPath)
@@ -5933,7 +5934,9 @@ func signBearerTestToken(t *testing.T, serverKeyPath string, access []api.Resour
 
 	now := time.Now()
 	claims := api.ClaimsWithAccess{
-		Access:    access,
+		Access: access,
+		// The registry rejects tokens not issued for its bearer service.
+		Audience:  jwt.ClaimStrings{audience},
 		ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
 		IssuedAt:  jwt.NewNumericDate(now),
 	}
@@ -6037,7 +6040,7 @@ func TestBearerAuthorizationMountBlob(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(resp.StatusCode(), ShouldEqual, http.StatusAccepted)
 
-		token = signBearerTestToken(t, serverKeyPath, []api.ResourceAccess{
+		token = signBearerTestToken(t, serverKeyPath, aurl.Host, []api.ResourceAccess{
 			{
 				Type:    "repository",
 				Name:    destRepo,
@@ -6166,7 +6169,7 @@ func TestBearerAuthorizationHydrateOnRead(t *testing.T) {
 		})
 
 		Convey("dest pull and push without src pull does not hydrate", func() {
-			token := signBearerTestToken(t, serverKeyPath, []api.ResourceAccess{
+			token := signBearerTestToken(t, serverKeyPath, aurl.Host, []api.ResourceAccess{
 				{
 					Type:    "repository",
 					Name:    destRepo,
@@ -6191,7 +6194,7 @@ func TestBearerAuthorizationHydrateOnRead(t *testing.T) {
 		})
 
 		Convey("src pull and dest pull+push hydrates on HEAD and ranged GET", func() {
-			token := signBearerTestToken(t, serverKeyPath, []api.ResourceAccess{
+			token := signBearerTestToken(t, serverKeyPath, aurl.Host, []api.ResourceAccess{
 				{
 					Type:    "repository",
 					Name:    srcRepo,
@@ -6222,7 +6225,7 @@ func TestBearerAuthorizationHydrateOnRead(t *testing.T) {
 
 		Convey("dest push without src pull rejects dedupe mount POST", func() {
 			mountURL := baseURL + "/v2/" + destRepo + "/blobs/uploads/"
-			token := signBearerTestToken(t, serverKeyPath, []api.ResourceAccess{
+			token := signBearerTestToken(t, serverKeyPath, aurl.Host, []api.ResourceAccess{
 				{
 					Type:    "repository",
 					Name:    destRepo,
@@ -6239,7 +6242,7 @@ func TestBearerAuthorizationHydrateOnRead(t *testing.T) {
 
 		Convey("src pull and dest push allows dedupe mount POST", func() {
 			mountURL := baseURL + "/v2/" + destRepo + "/blobs/uploads/"
-			token := signBearerTestToken(t, serverKeyPath, []api.ResourceAccess{
+			token := signBearerTestToken(t, serverKeyPath, aurl.Host, []api.ResourceAccess{
 				{
 					Type:    "repository",
 					Name:    destRepo,

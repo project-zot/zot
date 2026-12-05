@@ -190,8 +190,14 @@ To limit the maximum number of repositories that can be created, set:
 ```
 
 When the limit is reached, pushes that would create a new repository are
-rejected with HTTP 413. Pushes to existing repositories are always allowed.
-Setting maxRepos to 0 or omitting it disables enforcement.
+rejected with HTTP 413: both the manifest push and the blob upload (including
+a cross-repository mount) that starts it. Pushes to existing repositories are
+always allowed. Setting maxRepos to 0 or omitting it disables enforcement.
+
+A repository counts towards the limit once a manifest has been pushed to it.
+Below the limit, a repository that has received blobs but no manifest yet is
+not counted; it is removed in a garbage collection cycle once its blobs pass
+the GC delay.
 
 A repository stops counting towards the limit when it is removed from
 storage: immediately when its last manifest is deleted and no blobs or
@@ -205,8 +211,12 @@ To limit the logical size of each repository, set `maxRepoBytes`:
 ```
 
 The value is measured in bytes and counts the unique manifest, index, config,
-and layer blobs reachable from the repository's tagged references. The same
-digest is counted only once within a repository. When a manifest push would
+and layer blobs reachable from the repository's tagged references, including
+the signatures and referrers (SBOMs, attestations, other artifacts) attached
+to those images, since garbage collection keeps them as long as their subject.
+A signature or referrer whose subject is not tagged is not counted until the
+subject is tagged; the push of the subject is then checked against both. The
+same digest is counted only once within a repository. When a manifest push would
 increase the logical size beyond the limit, zot returns HTTP 413 with the
 current, projected, and configured sizes in the error detail. A value of 0 or
 omitting `maxRepoBytes` disables this enforcement. The setting can also be
@@ -469,7 +479,19 @@ NOTE: The separate file for storing DN and password credentials must be created.
       }
 ```
 
-When OIDC workload identity/federation uses Zot `/zot/auth/token` but the same deployment still needs this traditional bearer token service, configure the optional `upstreamTokenEndpoint` object. `upstreamTokenEndpoint.realm` points to the existing traditional bearer token service and `upstreamTokenEndpoint.service` is the upstream service value; Zot preserves the token request and rewrites only `service` before proxying requests that are not owned by local token backends. `upstreamTokenEndpoint.realm` must use HTTPS by default; plaintext HTTP requires `upstreamTokenEndpoint.allowInsecureHttp: true` and should only be used in controlled test environments.
+Tokens verified with `cert` (or `awsSecretsManager`) must be issued for this registry: their `aud` claim must name `service` (`myauth` above), as the [distribution token specification](https://distribution.github.io/distribution/spec/auth/jwt/) requires, and they must carry an `exp` claim. A token signed by the trusted key but issued for another service is rejected, so a token server that signs for several services with one key cannot be used to replay a token from one of them here. If the token server issues a different audience, list the accepted values in `audiences`; to also require a specific `iss` claim, set `issuer`:
+
+```
+      "bearer": {
+        "realm": "https://auth.myreg.io/auth/token",
+        "service": "myauth",
+        "audiences": ["myauth"],
+        "issuer": "https://auth.myreg.io",
+        "cert": "/etc/zot/auth.crt"
+      }
+```
+
+When OIDC workload identity/federation uses Zot `/zot/auth/token` but the same deployment still needs this traditional bearer token service, configure the optional `upstreamTokenEndpoint` object. `upstreamTokenEndpoint.realm` points to the existing traditional bearer token service and `upstreamTokenEndpoint.service` is the upstream service value; Zot preserves the token request and rewrites only `service` before proxying requests that are not owned by local token backends. Requests carrying a Zot API key or Zot-issued credential in any header, query parameter or form field are never proxied, request bodies other than `application/x-www-form-urlencoded` are rejected with HTTP 415, and cookies are not passed in either direction. Unless `audiences` is set, tokens whose `aud` names `upstreamTokenEndpoint.service` are accepted as well as `service`, since the upstream token server issues them for that service. `upstreamTokenEndpoint.realm` must use HTTPS by default; plaintext HTTP requires `upstreamTokenEndpoint.allowInsecureHttp: true` and should only be used in controlled test environments.
 
 ### OpenID/OAuth2 social login
 
@@ -810,6 +832,10 @@ A key created with no expiration date, or a later one, gets the expiration date 
 A key older than `apikeyMaxLifetime` is refused, also if it was created before the setting.
 The stored key is not changed, so raising or removing the setting makes it work again.
 If not set, keys can be created without expiry.
+
+A request made with an API key gets the user's groups from two places. Groups from `accessControl.groups` are read from the current configuration on every request, so removing the user from such a group, or deleting the group, takes effect for existing API keys at once. Groups reported by LDAP or an OpenID/OIDC provider can only be learned when the user logs in, so the key keeps the groups of the user's last login until the user logs in again; set `apikeyMaxLifetime` to bound how long a key can outlive a change made at the identity provider.
+
+After upgrading from a version that stored configuration and provider groups together, the groups stored for a user are ignored, by both API keys and sessions, until the user logs in again: they cannot be split, and keeping them could keep a configuration group the user has since been removed from. Groups from `accessControl.groups` still apply. Users who get access through LDAP or OpenID/OIDC groups must log in once after the upgrade to restore it, so prepare them before upgrading.
 
 ##### How to create an API Key
 

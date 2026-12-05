@@ -128,7 +128,7 @@ func (rc *RedisDB) ToggleStarRepo(ctx context.Context, repo string) (mTypes.Togg
 		return mTypes.NotChanged, err
 	}
 
-	if userAc.IsAnonymous() || !userAc.Can(constants.ReadPermission, repo) {
+	if userAc.IsAnonymous() || !userAc.CanOnResource(constants.ReadPermission, repo, "") {
 		return mTypes.NotChanged, zerr.ErrUserDataNotAllowed
 	}
 
@@ -215,7 +215,7 @@ func (rc *RedisDB) ToggleBookmarkRepo(ctx context.Context, repo string) (mTypes.
 		return mTypes.NotChanged, err
 	}
 
-	if userAc.IsAnonymous() || !userAc.Can(constants.ReadPermission, repo) {
+	if userAc.IsAnonymous() || !userAc.CanOnResource(constants.ReadPermission, repo, "") {
 		return mTypes.NotChanged, zerr.ErrUserDataNotAllowed
 	}
 
@@ -375,7 +375,7 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 		return err
 	}
 
-	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+	if err == nil && userData.ProviderGroupsOnly && common.SameUserGroups(userData.Groups, groups) {
 		return nil
 	}
 
@@ -386,6 +386,7 @@ func (rc *RedisDB) SetUserGroups(ctx context.Context, groups []string) error {
 		}
 
 		userData.Groups = groups
+		userData.ProviderGroupsOnly = true
 
 		userDataBlob, err := json.Marshal(userData)
 		if err != nil {
@@ -1298,7 +1299,7 @@ func (rc *RedisDB) GetRepoMeta(ctx context.Context, repo string) (mTypes.RepoMet
 }
 
 func (rc *RedisDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string,
-	imageMeta mTypes.ImageMeta,
+	subject godigest.Digest, imageMeta mTypes.ImageMeta,
 ) (int64, int64, error) {
 	var current, projected int64
 	protoRepoMeta, metaErr := rc.getProtoRepoMeta(ctx, repo)
@@ -1316,7 +1317,7 @@ func (rc *RedisDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, re
 		return 0, 0, blobsErr
 	}
 
-	current, projected, err := common.ProjectRepoSize(protoRepoMeta, repoBlobs, references, imageMeta)
+	current, projected, err := common.ProjectRepoSize(protoRepoMeta, repoBlobs, references, subject, imageMeta)
 	if err != nil {
 		return current, projected, err
 	}
@@ -1347,6 +1348,23 @@ func (rc *RedisDB) GetRepoSizeWithBlobCandidate(ctx context.Context, repo string
 	}
 
 	return common.ProjectRepoSizeWithBlob(currentSize, repoBlobs, digest, size)
+}
+
+func (rc *RedisDB) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	repoBlobsBytes, err := rc.Client.HGet(ctx, rc.RepoBlobsKey, repo).Bytes()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return 0, false, err
+	}
+
+	repoBlobs, err := unmarshalProtoRepoBlobs(repo, repoBlobsBytes)
+	if err != nil {
+		return 0, false, err
+	}
+
+	size, recorded := common.RecordedBlobSize(repoBlobs, digest)
+
+	return size, recorded, nil
 }
 
 // GetFullImageMeta returns the full information about an image.
@@ -1470,111 +1488,24 @@ func (rc *RedisDB) AddManifestSignature(repo string, signedManifestDigest godige
 			return err
 		}
 
-		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
-			var err error
-			// create a new object
-			repoMeta := proto_go.RepoMeta{
-				Name: repo,
-				Tags: map[string]*proto_go.TagDescriptor{"": {}},
-				Signatures: map[string]*proto_go.ManifestSignatures{
-					signedManifestDigest.String(): {
-						Map: map[string]*proto_go.SignaturesInfo{
-							sigMeta.SignatureType: {
-								List: []*proto_go.SignatureInfo{
-									{
-										SignatureManifestDigest: sigMeta.SignatureDigest,
-										LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-									},
-								},
-							},
-						},
-					},
-				},
-				Referrers:  map[string]*proto_go.ReferrersInfo{"": {}},
-				Statistics: map[string]*proto_go.DescriptorStatistics{"": {}},
-			}
+		metaNotFound := errors.Is(err, zerr.ErrRepoMetaNotFound)
 
-			repoMetaBlob, err := proto.Marshal(&repoMeta)
-			if err != nil {
-				return err
-			}
-
-			if err := rc.Client.HSet(ctx, rc.RepoMetaKey, repo, repoMetaBlob).Err(); err != nil {
-				rc.Log.Error().Err(err).Str("hset", rc.RepoMetaKey).Str("repo", repo).
-					Msg("failed to put repo meta record")
-
-				return fmt.Errorf("failed to put repometa record for repo %s: %w", repo, err)
-			}
-
-			return nil
-		}
-
-		var (
-			manifestSignatures *proto_go.ManifestSignatures
-			found              bool
-		)
-
-		if manifestSignatures, found = protoRepoMeta.Signatures[signedManifestDigest.String()]; !found {
-			manifestSignatures = &proto_go.ManifestSignatures{Map: map[string]*proto_go.SignaturesInfo{"": {}}}
-		}
-
-		signatureSlice := &proto_go.SignaturesInfo{List: []*proto_go.SignatureInfo{}}
-		if sigSlice, found := manifestSignatures.Map[sigMeta.SignatureType]; found {
-			signatureSlice = sigSlice
-		}
-
-		if !common.ProtoSignatureAlreadyExists(signatureSlice.List, sigMeta) {
-			switch sigMeta.SignatureType {
-			case zcommon.NotationSignature:
-				signatureSlice.List = append(signatureSlice.List, &proto_go.SignatureInfo{
-					SignatureManifestDigest: sigMeta.SignatureDigest,
-					LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-				})
-			case zcommon.CosignSignature:
-				newCosignSig := &proto_go.SignatureInfo{
-					SignatureManifestDigest: sigMeta.SignatureDigest,
-					LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-				}
-
-				if zcommon.IsCosignSignature(sigMeta.SignatureTag) {
-					// the entry for "sha256-{digest}.sig" signatures should be overwritten if
-					// it exists or added on the first position if it doesn't exist
-					if len(signatureSlice.GetList()) == 0 {
-						signatureSlice.List = []*proto_go.SignatureInfo{newCosignSig}
-					} else {
-						signatureSlice.List[0] = newCosignSig
-					}
-				} else {
-					// the first position should be reserved for "sha256-{digest}.sig" signatures
-					if len(signatureSlice.GetList()) == 0 {
-						signatureSlice.List = []*proto_go.SignatureInfo{{
-							SignatureManifestDigest: "",
-							LayersInfo:              []*proto_go.LayersInfo{},
-						}}
-					}
-
-					signatureSlice.List = append(signatureSlice.List, newCosignSig)
-				}
-			}
-		}
-
-		manifestSignatures.Map[sigMeta.SignatureType] = signatureSlice
-		protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
-
-		repoMetaBlob, err := proto.Marshal(protoRepoMeta)
+		repoBlobs, err := rc.getProtoRepoBlobs(ctx, repo)
 		if err != nil {
 			return err
 		}
 
-		err = rc.Client.HSet(ctx, rc.RepoMetaKey, repo, repoMetaBlob).Err()
-		if err != nil {
-			rc.Log.Error().Err(err).Str("hset", rc.RepoMetaKey).Str("repo", repo).
-				Msg("failed to put repo meta record")
-
-			return fmt.Errorf("failed to put repometa record for repo %s: %w", repo, err)
+		if metaNotFound {
+			protoRepoMeta = common.NewSignatureRepoMeta(repo)
 		}
 
-		return nil
+		common.AddSignatureToRepoMeta(protoRepoMeta, signedManifestDigest, sigMeta)
+
+		// Record the signature blobs and recount Size: a signed manifest's signatures are kept
+		// as long as it is, so they count toward maxRepoBytes.
+		common.AddSignatureToRepoBlobs(protoRepoMeta, repoBlobs, sigMeta.ImageMeta)
+
+		return rc.setProtoRepoMetaAndBlobs(ctx, repo, protoRepoMeta, repoBlobs)
 	})
 
 	return err
@@ -1614,6 +1545,15 @@ func (rc *RedisDB) DeleteSignature(repo string, signedManifestDigest godigest.Di
 
 		manifestSignatures.Map[sigMeta.SignatureType] = &proto_go.SignaturesInfo{List: newSignatureSlice}
 		protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
+
+		// The signature no longer counts toward Size; its blob entries are pruned by the next
+		// RemoveImageFromRepoMeta.
+		repoBlobs, err := rc.getProtoRepoBlobs(ctx, repo)
+		if err != nil {
+			return err
+		}
+
+		common.RecalculateRepoAggregates(protoRepoMeta, repoBlobs)
 
 		repoMetaBlob, err := proto.Marshal(protoRepoMeta)
 		if err != nil {
@@ -2004,29 +1944,7 @@ func (rc *RedisDB) RemoveRepoReference(repo, reference string, manifestDigest go
 		// Remove Referrers
 		if subject := mConvert.GetImageSubject(protoImageMeta); subject != nil {
 			referredDigest := subject.Digest.String()
-			refInfo := &proto_go.ReferrersInfo{}
-
-			if protoRepoMeta.Referrers[referredDigest] != nil {
-				refInfo = protoRepoMeta.Referrers[referredDigest]
-			}
-
-			referrers := refInfo.List
-
-			for i := range referrers {
-				if referrers[i].Digest == manifestDigest.String() {
-					referrers[i].Count -= 1
-
-					if referrers[i].Count == 0 || common.ReferenceIsDigest(reference) {
-						referrers = append(referrers[:i], referrers[i+1:]...)
-					}
-
-					break
-				}
-			}
-
-			refInfo.List = referrers
-
-			protoRepoMeta.Referrers[referredDigest] = refInfo
+			common.RemoveReferrerOfRemovedReference(protoRepoMeta, referredDigest, reference, manifestDigest)
 		}
 
 		if !common.ReferenceIsDigest(reference) {
@@ -2038,27 +1956,6 @@ func (rc *RedisDB) RemoveRepoReference(repo, reference string, manifestDigest go
 					delete(protoRepoMeta.Tags, tag)
 				}
 			}
-		}
-
-		// No remaining tag points at this digest. Signatures and referrers are
-		// deleted either way. Statistics stay when reference is a tag, because that
-		// caller left the manifest in the index. They are deleted when reference is
-		// a digest, because the manifest itself is gone.
-		var foundTag bool
-
-		for _, desc := range protoRepoMeta.Tags {
-			if desc.Digest == manifestDigest.String() {
-				foundTag = true
-			}
-		}
-
-		if !foundTag {
-			if common.ReferenceIsDigest(reference) {
-				delete(protoRepoMeta.Statistics, manifestDigest.String())
-			}
-
-			delete(protoRepoMeta.Signatures, manifestDigest.String())
-			delete(protoRepoMeta.Referrers, manifestDigest.String())
 		}
 
 		repoBlobsBytes, err := rc.Client.HGet(ctx, rc.RepoBlobsKey, repo).Bytes()
@@ -2073,6 +1970,10 @@ func (rc *RedisDB) RemoveRepoReference(repo, reference string, manifestDigest go
 		if err != nil {
 			return err
 		}
+
+		// After the tags are gone and before RemoveImageFromRepoMeta prunes the blob records the
+		// reachability walk needs.
+		common.RemoveAttachmentsOfRemovedReference(protoRepoMeta, repoBlobs, reference, manifestDigest)
 
 		protoRepoMeta, repoBlobs = common.RemoveImageFromRepoMeta(protoRepoMeta, repoBlobs, reference)
 		protoTime := timestamppb.New(time.Now())
@@ -2458,6 +2359,55 @@ func (rc *RedisDB) getAllContainedMeta(ctx context.Context, imageIndexData *prot
 	}
 
 	return imageMetaList, manifestDataList, nil
+}
+
+// getProtoRepoBlobs returns the blobs record of repo, or an empty one if it does not exist yet.
+func (rc *RedisDB) getProtoRepoBlobs(ctx context.Context, repo string) (*proto_go.RepoBlobs, error) {
+	repoBlobsBytes, err := rc.Client.HGet(ctx, rc.RepoBlobsKey, repo).Bytes()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		rc.Log.Error().Err(err).Str("hget", rc.RepoBlobsKey).Str("repo", repo).
+			Msg("failed to get repo blobs record")
+
+		return nil, fmt.Errorf("failed to get repo blobs record for repo %s: %w", repo, err)
+	}
+
+	return unmarshalProtoRepoBlobs(repo, repoBlobsBytes)
+}
+
+// setProtoRepoMetaAndBlobs writes repoMeta and repoBlobs in one transaction so Size never
+// disagrees with the blobs it was computed from.
+func (rc *RedisDB) setProtoRepoMetaAndBlobs(ctx context.Context, repo string, repoMeta *proto_go.RepoMeta,
+	repoBlobs *proto_go.RepoBlobs,
+) error {
+	repoBlobsBytes, err := proto.Marshal(repoBlobs)
+	if err != nil {
+		return err
+	}
+
+	repoMetaBlob, err := proto.Marshal(repoMeta)
+	if err != nil {
+		return err
+	}
+
+	_, err = rc.Client.TxPipelined(ctx, func(txrp redis.Pipeliner) error {
+		if err := txrp.HSet(ctx, rc.RepoBlobsKey, repo, repoBlobsBytes).Err(); err != nil {
+			rc.Log.Error().Err(err).Str("hset", rc.RepoBlobsKey).Str("repo", repo).
+				Msg("failed to put repo blobs record")
+
+			return fmt.Errorf("failed to set repo blobs record for repo %s: %w", repo, err)
+		}
+
+		if err := txrp.HSet(ctx, rc.RepoMetaKey, repo, repoMetaBlob).Err(); err != nil {
+			rc.Log.Error().Err(err).Str("hset", rc.RepoMetaKey).Str("repo", repo).
+				Msg("failed to put repo meta record")
+
+			return fmt.Errorf("failed to put repometa record for repo %s: %w", repo, err)
+		}
+
+		return nil
+	})
+
+	return err
 }
 
 func (rc *RedisDB) getProtoRepoMeta(ctx context.Context, repo string) (*proto_go.RepoMeta, error) {

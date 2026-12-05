@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/api/constants"
 	apiErr "zotregistry.dev/zot/v2/pkg/api/errors"
 	"zotregistry.dev/zot/v2/pkg/log"
+	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
 )
@@ -628,6 +630,184 @@ func TestTokenExchangeDoesNotProxyLocalBearerAuthorizationCredentials(t *testing
 	}
 }
 
+// A Zot-owned credential must not reach the upstream token service through any channel the
+// proxy forwards: query parameters, form fields, headers, cookies or raw bodies.
+func TestTokenExchangeDoesNotProxyLocalCredentialsInOtherChannels(t *testing.T) {
+	t.Parallel()
+
+	type upstreamRequest struct {
+		header http.Header
+		query  string
+		body   string
+	}
+
+	upstreamRequests := make(chan upstreamRequest, 16)
+
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		upstreamRequests <- upstreamRequest{request.Header.Clone(), request.URL.RawQuery, string(body)}
+
+		http.SetCookie(response, &http.Cookie{Name: "session", Value: "upstream-cookie"})
+		response.WriteHeader(http.StatusOK)
+	}))
+	defer proxyServer.Close()
+
+	authConfig := &config.AuthConfig{
+		APIKey: true,
+		Bearer: &config.BearerConfig{
+			Realm:   "realm",
+			Service: "service",
+			OIDC: config.BearerOIDCConfigs{{
+				Issuer:    "https://issuer.example.com",
+				Audiences: []string{"zot"},
+			}},
+			UpstreamTokenEndpoint: &config.UpstreamTokenEndpointConfig{
+				Realm:             proxyServer.URL + "/token",
+				Service:           "upstream",
+				AllowInsecureHTTP: true,
+			},
+		},
+	}
+	bearerAuth := &BearerAuth{
+		authConfig:   authConfig,
+		bearerConfig: authConfig.Bearer,
+		log:          log.NewTestLogger(),
+		oidc:         &OIDCBearerAuthorizer{},
+	}
+
+	handler := bearerAuth.TokenExchangeHandler(nil)
+	apiKey := constants.APIKeysPrefix + "CANARYSECRET123"
+	wrapped := newWrappedCredentialBearerToken("alice", apiKey)
+
+	send := func(method, query, contentType, body string, headers map[string]string) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+
+		request := httptest.NewRequest(method, constants.TokenPath+"?"+query, reader)
+		if contentType != "" {
+			request.Header.Set("Content-Type", contentType)
+		}
+
+		for key, value := range headers {
+			request.Header.Set(key, value)
+		}
+
+		// Drop what an earlier failed subtest left behind, so failures do not cascade.
+		for len(upstreamRequests) > 0 {
+			<-upstreamRequests
+		}
+
+		response := httptest.NewRecorder()
+		handler(response, request)
+
+		return response
+	}
+
+	notProxied := func(t *testing.T, response *httptest.ResponseRecorder, status int) {
+		t.Helper()
+
+		if response.Code != status {
+			t.Fatalf("expected status %d, got %d", status, response.Code)
+		}
+
+		select {
+		case got := <-upstreamRequests:
+			t.Fatalf("expected no upstream request, got %+v", got)
+		default:
+		}
+	}
+
+	proxied := func(t *testing.T, response *httptest.ResponseRecorder) upstreamRequest {
+		t.Helper()
+
+		if response.Code != http.StatusOK {
+			t.Fatalf("expected status %d, got %d", http.StatusOK, response.Code)
+		}
+
+		select {
+		case got := <-upstreamRequests:
+			return got
+		default:
+			t.Fatal("expected the request to be proxied upstream")
+		}
+
+		return upstreamRequest{}
+	}
+
+	// Subtests share the upstream channel, so they run sequentially.
+	t.Run("query parameter", func(t *testing.T) {
+		notProxied(t, send(http.MethodGet, "account=alice&password="+apiKey, "", "", nil), http.StatusUnauthorized)
+	})
+
+	t.Run("wrapped credential in query", func(t *testing.T) {
+		notProxied(t, send(http.MethodGet, "token="+wrapped, "", "", nil), http.StatusUnauthorized)
+	})
+
+	t.Run("unparsed form field", func(t *testing.T) {
+		notProxied(t, send(http.MethodPost, "", "application/x-www-form-urlencoded",
+			"grant_type=client_credentials&client_secret="+apiKey, nil), http.StatusUnauthorized)
+	})
+
+	t.Run("custom header", func(t *testing.T) {
+		notProxied(t, send(http.MethodGet, "", "", "", map[string]string{"X-Custom": apiKey}), http.StatusUnauthorized)
+	})
+
+	t.Run("custom header with auth scheme", func(t *testing.T) {
+		notProxied(t, send(http.MethodGet, "", "", "", map[string]string{"X-Custom": "Bearer " + wrapped}),
+			http.StatusUnauthorized)
+	})
+
+	t.Run("custom header with tab after auth scheme", func(t *testing.T) {
+		notProxied(t, send(http.MethodGet, "", "", "", map[string]string{"X-Custom": "Bearer\t" + apiKey}),
+			http.StatusUnauthorized)
+	})
+
+	t.Run("custom header with basic credential", func(t *testing.T) {
+		basic := base64.StdEncoding.EncodeToString([]byte("alice:" + apiKey))
+		notProxied(t, send(http.MethodGet, "", "", "", map[string]string{"X-Custom": "Basic " + basic}),
+			http.StatusUnauthorized)
+	})
+
+	t.Run("json body", func(t *testing.T) {
+		notProxied(t, send(http.MethodPost, "", "application/json", `{"password":"`+apiKey+`"}`, nil),
+			http.StatusUnsupportedMediaType)
+	})
+
+	t.Run("cookies stay on zot's origin", func(t *testing.T) {
+		response := send(http.MethodGet, "scope=repository:app:pull", "", "",
+			map[string]string{"Cookie": "session=ZOT-SESSION-SECRET"})
+
+		got := proxied(t, response)
+		if got.header.Get("Cookie") != "" {
+			t.Fatalf("expected the zot session cookie not to be forwarded, got %q", got.header.Get("Cookie"))
+		}
+
+		if setCookie := response.Header().Get("Set-Cookie"); setCookie != "" {
+			t.Fatalf("expected the upstream cookie not to be relayed, got %q", setCookie)
+		}
+	})
+
+	t.Run("upstream credentials are still forwarded", func(t *testing.T) {
+		// "zak_" inside a value is not a zot credential: only whole values are matched.
+		upstreamToken := "eyJhbGciOi.payload_zak_tail.sig"
+
+		got := proxied(t, send(http.MethodPost, "scope=repository:app:pull", "application/x-www-form-urlencoded",
+			"grant_type=refresh_token&refresh_token="+upstreamToken, map[string]string{
+				"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("extuser:upstream-pw")),
+			}))
+
+		if !strings.Contains(got.body, "refresh_token="+upstreamToken) {
+			t.Fatalf("expected the upstream refresh token to be forwarded, got body %q", got.body)
+		}
+
+		if !strings.HasPrefix(got.header.Get("Authorization"), "Basic ") {
+			t.Fatalf("expected the upstream Basic credential to be forwarded, got %q", got.header.Get("Authorization"))
+		}
+	})
+}
+
 func TestTokenExchangeDoesNotProxyLocalBasicAuthorizationCredentials(t *testing.T) {
 	t.Parallel()
 
@@ -660,7 +840,7 @@ func TestTokenExchangeDoesNotProxyLocalBasicAuthorizationCredentials(t *testing.
 			GetUserAPIKeyInfoFn:        func(_ string) (string, error) { return "alice", nil },
 			IsAPIKeyExpiredFn:          func(_ context.Context, _ string) (bool, error) { return false, nil },
 			UpdateUserAPIKeyLastUsedFn: func(_ context.Context, _ string) error { return nil },
-			GetUserGroupsFn:            func(_ context.Context) ([]string, error) { return nil, nil },
+			GetUserDataFn:              func(_ context.Context) (mTypes.UserData, error) { return mTypes.UserData{}, nil },
 		},
 	}
 
@@ -696,6 +876,46 @@ func TestTokenExchangeDoesNotProxyLocalBasicAuthorizationCredentials(t *testing.
 
 			if calls := upstreamCalls.Load(); calls != callsBefore {
 				t.Fatalf("expected local api key not to be proxied, upstream calls changed from %d to %d", callsBefore, calls)
+			}
+		})
+	}
+}
+
+func TestIsLocalCredentialValue(t *testing.T) {
+	t.Parallel()
+
+	apiKey := constants.APIKeysPrefix + "secret"
+	wrapped := newWrappedCredentialBearerToken("alice", apiKey)
+	basic := func(userPass string) string { return base64.StdEncoding.EncodeToString([]byte(userPass)) }
+
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "bare api key", value: apiKey, want: true},
+		{name: "bare wrapped credential", value: wrapped, want: true},
+		{name: "space after scheme", value: "Bearer " + apiKey, want: true},
+		{name: "tab after scheme", value: "Bearer\t" + apiKey, want: true},
+		{name: "extra whitespace", value: " Bearer \t " + wrapped + "\t", want: true},
+		{name: "basic api key", value: "Basic " + basic("alice:"+apiKey), want: true},
+		{name: "tab-separated basic api key", value: "Basic\t" + basic("alice:"+apiKey), want: true},
+		{name: "lowercase basic scheme", value: "basic " + basic("alice:"+apiKey), want: true},
+		{name: "upstream basic credential", value: "Basic " + basic("alice:upstream-password")},
+		{name: "basic without password separator", value: "Basic " + basic(apiKey)},
+		{name: "basic scheme with a raw api key", value: "Basic " + apiKey, want: true},
+		{name: "basic with invalid base64", value: "Basic not-base64!"},
+		{name: "upstream bearer token", value: "Bearer upstream-token"},
+		{name: "prefix inside a value", value: "abc" + apiKey},
+		{name: "empty"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := isLocalCredentialValue(test.value); got != test.want {
+				t.Fatalf("isLocalCredentialValue(%q) = %t, want %t", test.value, got, test.want)
 			}
 		})
 	}
@@ -2074,5 +2294,58 @@ func TestAuthenticateRejectsAnonymousBearerTokenWithoutAnonymousPolicy(t *testin
 		if userAc.GetUsername() != "" || !userAc.IsAnonymous() {
 			t.Fatalf("expected no identity, got %q", userAc.GetUsername())
 		}
+	}
+}
+
+func TestDefaultBearerAudiences(t *testing.T) {
+	testCases := []struct {
+		name   string
+		config *config.BearerConfig
+		want   []string
+	}{
+		{
+			name:   "service only",
+			config: &config.BearerConfig{Service: "prod-registry"},
+			want:   []string{"prod-registry"},
+		},
+		{
+			name:   "configured audiences win over service",
+			config: &config.BearerConfig{Service: "myauth", Audiences: []string{"zot"}},
+			want:   []string{"zot"},
+		},
+		{
+			name: "upstream token service is accepted too",
+			config: &config.BearerConfig{
+				Service:               "prod-registry",
+				UpstreamTokenEndpoint: &config.UpstreamTokenEndpointConfig{Realm: "https://up", Service: "upstream"},
+			},
+			want: []string{"prod-registry", "upstream"},
+		},
+		{
+			name: "upstream token service equal to service is not repeated",
+			config: &config.BearerConfig{
+				Service:               "prod-registry",
+				UpstreamTokenEndpoint: &config.UpstreamTokenEndpointConfig{Service: "prod-registry"},
+			},
+			want: []string{"prod-registry"},
+		},
+		{
+			name: "configured audiences win over upstream service",
+			config: &config.BearerConfig{
+				Service:               "prod-registry",
+				Audiences:             []string{"zot"},
+				UpstreamTokenEndpoint: &config.UpstreamTokenEndpointConfig{Service: "upstream"},
+			},
+			want: []string{"zot"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := defaultBearerAudiences(testCase.config)
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("expected audiences %v, got %v", testCase.want, got)
+			}
+		})
 	}
 }

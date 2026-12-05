@@ -872,6 +872,7 @@ func TestGetReferrersGQL(t *testing.T) {
 				Config: ispec.Descriptor{
 					MediaType: ispec.MediaTypeEmptyJSON,
 					Digest:    ispec.DescriptorEmptyJSON.Digest,
+					Size:      ispec.DescriptorEmptyJSON.Size,
 					Data:      ispec.DescriptorEmptyJSON.Data,
 				},
 				MediaType: ispec.MediaTypeImageManifest,
@@ -995,6 +996,7 @@ func TestGetReferrersGQL(t *testing.T) {
 			Config: ispec.Descriptor{
 				MediaType: artifactType,
 				Digest:    godigest.FromBytes(configBlob),
+				Size:      int64(len(configBlob)),
 			},
 			MediaType: ispec.MediaTypeImageManifest,
 			Annotations: map[string]string{

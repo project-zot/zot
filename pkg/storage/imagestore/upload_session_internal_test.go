@@ -191,3 +191,61 @@ func TestBlockIfIdleRefusesWritersOnlyAfterTheCheck(t *testing.T) {
 	registry.finishInProgress("/root/repo-extra/.uploads/next")
 	registry.finishInProgress("/root/other/.uploads/next")
 }
+
+// TestFinalizeIfIdle covers the cases finalizeIfIdle answers without waiting: a writer is active (the
+// session stays open), another finalizer holds the session, or it is already sealed.
+func TestFinalizeIfIdle(t *testing.T) {
+	commit := func() error { return nil }
+
+	t.Run("busy writer leaves the session open", func(t *testing.T) {
+		session := newUploadSession("", false)
+		session.operationMu.Lock()
+
+		err := session.finalizeIfIdle(commit)
+		session.operationMu.Unlock()
+
+		if !errors.Is(err, zerr.ErrUploadBusy) {
+			t.Fatalf("expected ErrUploadBusy, got %v", err)
+		}
+
+		if uploadSessionState(session.state.Load()) != uploadSessionOpen {
+			t.Fatal("session was not left open")
+		}
+
+		if err := session.finalizeIfIdle(commit); err != nil || !session.isSealed() {
+			t.Fatalf("idle session not finalized: %v", err)
+		}
+	})
+
+	t.Run("another finalizer holds the session", func(t *testing.T) {
+		session := newUploadSession("", false)
+		session.state.Store(uint32(uploadSessionSealing))
+		session.operationMu.Lock()
+		defer session.operationMu.Unlock()
+
+		if err := session.finalizeIfIdle(commit); !errors.Is(err, zerr.ErrUploadNotFound) {
+			t.Fatalf("expected ErrUploadNotFound, got %v", err)
+		}
+	})
+
+	t.Run("sealed session", func(t *testing.T) {
+		session := newUploadSession("", false)
+		session.state.Store(uint32(uploadSessionSealed))
+
+		if err := session.finalizeIfIdle(commit); !errors.Is(err, zerr.ErrUploadNotFound) {
+			t.Fatalf("expected ErrUploadNotFound, got %v", err)
+		}
+	})
+
+	t.Run("failed commit reopens the session", func(t *testing.T) {
+		session := newUploadSession("", false)
+
+		if err := session.finalizeIfIdle(func() error { return errors.New("commit failed") }); err == nil {
+			t.Fatal("expected the commit error")
+		}
+
+		if uploadSessionState(session.state.Load()) != uploadSessionOpen {
+			t.Fatal("session was not reopened")
+		}
+	})
+}

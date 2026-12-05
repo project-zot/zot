@@ -344,8 +344,13 @@ func (dwr *DynamoDB) setProtoRepoMeta(repo string, repoMeta *proto_go.RepoMeta) 
 	return err
 }
 
+// getProtoRepoMeta reads RepoMeta with eventual consistency, for read-only callers, unless ctx asks
+// for a consistent read (mTypes.WithConsistentRead). A read-modify-write (SetRepoReference,
+// RemoveRepoReference, AddManifestSignature, DeleteSignature) always reads consistently: an eventual
+// read just after a write can return the previous item, and writing it back would drop that write's
+// tags or attachments and recount Size without them.
 func (dwr *DynamoDB) getProtoRepoMeta(ctx context.Context, repo string) (*proto_go.RepoMeta, error) {
-	return dwr.getProtoRepoMetaWithConsistency(ctx, repo, false)
+	return dwr.getProtoRepoMetaWithConsistency(ctx, repo, mTypes.ConsistentReadRequested(ctx))
 }
 
 func (dwr *DynamoDB) getProtoRepoMetaWithConsistency(ctx context.Context, repo string,
@@ -433,7 +438,7 @@ func (dwr *DynamoDB) SetRepoReference(ctx context.Context, repo string, referenc
 		return err
 	}
 
-	repoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
+	repoMeta, err := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true)
 	if err != nil && !errors.Is(err, zerr.ErrRepoMetaNotFound) {
 		return err
 	}
@@ -574,21 +579,15 @@ func (dwr *DynamoDB) updateRepoLastUpdated(ctx context.Context, repo string, tim
 	return err
 }
 
+// getProtoRepoBlobs reads RepoBlobs consistently: every caller either writes it back or checks a
+// quota against it, and an eventual read just after a write can return the previous item.
 func (dwr *DynamoDB) getProtoRepoBlobs(ctx context.Context, repo string) (*proto_go.RepoBlobs, error) {
-	return dwr.getProtoRepoBlobsWithConsistency(ctx, repo, false)
-}
-
-func (dwr *DynamoDB) getProtoRepoBlobsWithConsistency(ctx context.Context, repo string,
-	consistentRead bool,
-) (*proto_go.RepoBlobs, error) {
 	input := &dynamodb.GetItemInput{
 		TableName: aws.String(dwr.RepoBlobsTablename),
 		Key: map[string]types.AttributeValue{
 			"TableKey": &types.AttributeValueMemberS{Value: repo},
 		},
-	}
-	if consistentRead {
-		input.ConsistentRead = aws.Bool(true)
+		ConsistentRead: aws.Bool(true),
 	}
 
 	resp, err := dwr.Client.GetItem(ctx, input)
@@ -939,7 +938,8 @@ func getProtoImageMetaFromAttribute(imageMetaAttribute types.AttributeValue) (*p
 }
 
 func (dwr *DynamoDB) ResetRepoReferences(repo string, tagsToKeep map[string]bool) error {
-	protoRepoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	// consistent read: the tags kept here are written back over the whole RepoMeta
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
 		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
 			// Repo doesn't exist, nothing to reset
@@ -992,7 +992,7 @@ func (dwr *DynamoDB) GetRepoMeta(ctx context.Context, repo string) (mTypes.RepoM
 }
 
 func (dwr *DynamoDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, references []string,
-	imageMeta mTypes.ImageMeta,
+	subject godigest.Digest, imageMeta mTypes.ImageMeta,
 ) (int64, int64, error) {
 	var current, projected int64
 	protoRepoMeta, metaErr := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true)
@@ -1000,12 +1000,12 @@ func (dwr *DynamoDB) GetRepoSizeWithCandidate(ctx context.Context, repo string, 
 		return 0, 0, metaErr
 	}
 
-	repoBlobs, blobsErr := dwr.getProtoRepoBlobsWithConsistency(ctx, repo, true)
+	repoBlobs, blobsErr := dwr.getProtoRepoBlobs(ctx, repo)
 	if blobsErr != nil {
 		return 0, 0, blobsErr
 	}
 
-	current, projected, err := common.ProjectRepoSize(protoRepoMeta, repoBlobs, references, imageMeta)
+	current, projected, err := common.ProjectRepoSize(protoRepoMeta, repoBlobs, references, subject, imageMeta)
 	if err != nil {
 		return current, projected, err
 	}
@@ -1025,12 +1025,24 @@ func (dwr *DynamoDB) GetRepoSizeWithBlobCandidate(ctx context.Context, repo stri
 		currentSize = protoRepoMeta.Size
 	}
 
-	repoBlobs, blobsErr := dwr.getProtoRepoBlobsWithConsistency(ctx, repo, true)
+	repoBlobs, blobsErr := dwr.getProtoRepoBlobs(ctx, repo)
 	if blobsErr != nil {
 		return 0, 0, blobsErr
 	}
 
 	return common.ProjectRepoSizeWithBlob(currentSize, repoBlobs, digest, size)
+}
+
+func (dwr *DynamoDB) GetRecordedBlobSize(ctx context.Context, repo string, digest godigest.Digest,
+) (int64, bool, error) {
+	repoBlobs, err := dwr.getProtoRepoBlobs(ctx, repo)
+	if err != nil {
+		return 0, false, err
+	}
+
+	size, recorded := common.RecordedBlobSize(repoBlobs, digest)
+
+	return size, recorded, nil
 }
 
 func (dwr *DynamoDB) GetFullImageMeta(ctx context.Context, repo string, tag string) (mTypes.FullImageMeta, error) {
@@ -1200,7 +1212,9 @@ func (dwr *DynamoDB) FilterRepos(ctx context.Context, acceptName mTypes.FilterRe
 }
 
 func (dwr *DynamoDB) IncrementRepoStars(repo string) error {
-	repoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	// consistent read: the whole RepoMeta is written back, and a stale copy would drop a just-recorded
+	// signature or referrer along with its Size
+	repoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
 		return err
 	}
@@ -1211,7 +1225,9 @@ func (dwr *DynamoDB) IncrementRepoStars(repo string) error {
 }
 
 func (dwr *DynamoDB) DecrementRepoStars(repo string) error {
-	repoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	// consistent read: the whole RepoMeta is written back, and a stale copy would drop a just-recorded
+	// signature or referrer along with its Size
+	repoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
 		return err
 	}
@@ -1293,7 +1309,9 @@ func (dwr *DynamoDB) GetReferrersInfo(repo string, referredDigest godigest.Diges
 }
 
 func (dwr *DynamoDB) UpdateStatsOnDownload(repo string, reference string) error {
-	repoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	// consistent read: the whole RepoMeta is written back, and a stale copy would drop a just-recorded
+	// signature or referrer along with its Size
+	repoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
 		return err
 	}
@@ -1359,8 +1377,9 @@ func (dwr *DynamoDB) SetSignaturesValidity(ctx context.Context, repo string, man
 
 	validity := common.SignaturesValidityFrom(results)
 
-	// re-read, so that changes made while the signatures were verified are not overwritten
-	protoRepoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
+	// re-read consistently, so that changes made while the signatures were verified (or a signature
+	// recorded just before) are not overwritten by a stale copy
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true)
 	if err != nil {
 		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
 			return nil
@@ -1382,95 +1401,46 @@ func (dwr *DynamoDB) SetSignaturesValidity(ctx context.Context, repo string, man
 func (dwr *DynamoDB) AddManifestSignature(repo string, signedManifestDigest godigest.Digest,
 	sigMeta mTypes.SignatureMetadata,
 ) error {
-	protoRepoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
-		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
-			protoRepoMeta = &proto_go.RepoMeta{
-				Name:       repo,
-				Tags:       map[string]*proto_go.TagDescriptor{"": {}},
-				Statistics: map[string]*proto_go.DescriptorStatistics{"": {}},
-				Referrers:  map[string]*proto_go.ReferrersInfo{"": {}},
-				Signatures: map[string]*proto_go.ManifestSignatures{
-					signedManifestDigest.String(): {
-						Map: map[string]*proto_go.SignaturesInfo{
-							sigMeta.SignatureType: {
-								List: []*proto_go.SignatureInfo{
-									{
-										SignatureManifestDigest: sigMeta.SignatureDigest,
-										LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-									},
-								},
-							},
-						},
-					},
-				},
-			}
-
-			return dwr.setProtoRepoMeta(repo, protoRepoMeta)
+		if !errors.Is(err, zerr.ErrRepoMetaNotFound) {
+			return err
 		}
 
+		protoRepoMeta = common.NewSignatureRepoMeta(repo)
+	}
+
+	common.AddSignatureToRepoMeta(protoRepoMeta, signedManifestDigest, sigMeta)
+
+	return dwr.setSignatureRepoMeta(repo, protoRepoMeta, sigMeta.ImageMeta)
+}
+
+// setSignatureRepoMeta records the signature blobs and recounts Size before storing repoMeta: a
+// signed manifest's signatures are kept as long as it is, so they count toward maxRepoBytes.
+// Blobs are written first, as in SetRepoReference, so Size never refers to blobs not yet stored.
+func (dwr *DynamoDB) setSignatureRepoMeta(repo string, protoRepoMeta *proto_go.RepoMeta,
+	sigImageMeta *mTypes.ImageMeta,
+) error {
+	// Consistent read: this snapshot is written back below, and an eventual read just after a
+	// push could drop the blob entries that push wrote.
+	repoBlobs, err := dwr.getProtoRepoBlobs(context.Background(), repo)
+	if err != nil {
 		return err
 	}
 
-	var (
-		manifestSignatures *proto_go.ManifestSignatures
-		found              bool
-	)
+	common.AddSignatureToRepoBlobs(protoRepoMeta, repoBlobs, sigImageMeta)
 
-	if manifestSignatures, found = protoRepoMeta.Signatures[signedManifestDigest.String()]; !found {
-		manifestSignatures = &proto_go.ManifestSignatures{Map: map[string]*proto_go.SignaturesInfo{"": {}}}
+	if err := dwr.setRepoBlobsInfo(repo, repoBlobs); err != nil {
+		return err
 	}
 
-	signatureSlice := &proto_go.SignaturesInfo{List: []*proto_go.SignatureInfo{}}
-	if sigSlice, found := manifestSignatures.Map[sigMeta.SignatureType]; found {
-		signatureSlice = sigSlice
-	}
-
-	if !common.ProtoSignatureAlreadyExists(signatureSlice.List, sigMeta) {
-		switch sigMeta.SignatureType {
-		case zcommon.NotationSignature:
-			signatureSlice.List = append(signatureSlice.List, &proto_go.SignatureInfo{
-				SignatureManifestDigest: sigMeta.SignatureDigest,
-				LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-			})
-		case zcommon.CosignSignature:
-			newCosignSig := &proto_go.SignatureInfo{
-				SignatureManifestDigest: sigMeta.SignatureDigest,
-				LayersInfo:              mConvert.GetProtoLayersInfo(sigMeta.LayersInfo),
-			}
-
-			if zcommon.IsCosignSignature(sigMeta.SignatureTag) {
-				// the entry for "sha256-{digest}.sig" signatures should be overwritten if
-				// it exists or added on the first position if it doesn't exist
-				if len(signatureSlice.GetList()) == 0 {
-					signatureSlice.List = []*proto_go.SignatureInfo{newCosignSig}
-				} else {
-					signatureSlice.List[0] = newCosignSig
-				}
-			} else {
-				// the first position should be reserved for "sha256-{digest}.sig" signatures
-				if len(signatureSlice.GetList()) == 0 {
-					signatureSlice.List = []*proto_go.SignatureInfo{{
-						SignatureManifestDigest: "",
-						LayersInfo:              []*proto_go.LayersInfo{},
-					}}
-				}
-
-				signatureSlice.List = append(signatureSlice.List, newCosignSig)
-			}
-		}
-	}
-
-	manifestSignatures.Map[sigMeta.SignatureType] = signatureSlice
-	protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
-
-	return dwr.setProtoRepoMeta(protoRepoMeta.Name, protoRepoMeta)
+	return dwr.setProtoRepoMeta(repo, protoRepoMeta)
 }
 
 func (dwr *DynamoDB) DeleteSignature(repo string, signedManifestDigest godigest.Digest,
 	sigMeta mTypes.SignatureMetadata,
 ) error {
-	protoRepoMeta, err := dwr.getProtoRepoMeta(context.Background(), repo)
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(context.Background(), repo, true)
 	if err != nil {
 		return err
 	}
@@ -1504,6 +1474,15 @@ func (dwr *DynamoDB) DeleteSignature(repo string, signedManifestDigest godigest.
 	manifestSignatures.Map[sigMeta.SignatureType] = &proto_go.SignaturesInfo{List: newSignatureSlice}
 
 	protoRepoMeta.Signatures[signedManifestDigest.String()] = manifestSignatures
+
+	// The signature no longer counts toward Size; its blob entries are pruned by the next
+	// RemoveImageFromRepoMeta. Read consistently so Size is not recounted from a stale snapshot.
+	repoBlobs, err := dwr.getProtoRepoBlobs(context.Background(), repo)
+	if err != nil {
+		return err
+	}
+
+	common.RecalculateRepoAggregates(protoRepoMeta, repoBlobs)
 
 	return dwr.setProtoRepoMeta(protoRepoMeta.Name, protoRepoMeta)
 }
@@ -1563,7 +1542,7 @@ func (dwr *DynamoDB) RemoveRepoReference(repo, reference string, manifestDigest 
 ) error {
 	ctx := context.Background()
 
-	protoRepoMeta, err := dwr.getProtoRepoMeta(ctx, repo)
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true)
 	if err != nil {
 		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
 			return nil
@@ -1584,29 +1563,7 @@ func (dwr *DynamoDB) RemoveRepoReference(repo, reference string, manifestDigest 
 	// Remove Referrers
 	if subject := mConvert.GetImageSubject(protoImageMeta); subject != nil {
 		referredDigest := subject.Digest.String()
-		refInfo := &proto_go.ReferrersInfo{}
-
-		if protoRepoMeta.Referrers[referredDigest] != nil {
-			refInfo = protoRepoMeta.Referrers[referredDigest]
-		}
-
-		referrers := refInfo.List
-
-		for i := range referrers {
-			if referrers[i].Digest == manifestDigest.String() {
-				referrers[i].Count -= 1
-
-				if referrers[i].Count == 0 || common.ReferenceIsDigest(reference) {
-					referrers = append(referrers[:i], referrers[i+1:]...)
-				}
-
-				break
-			}
-		}
-
-		refInfo.List = referrers
-
-		protoRepoMeta.Referrers[referredDigest] = refInfo
+		common.RemoveReferrerOfRemovedReference(protoRepoMeta, referredDigest, reference, manifestDigest)
 	}
 
 	if !common.ReferenceIsDigest(reference) {
@@ -1627,31 +1584,14 @@ func (dwr *DynamoDB) RemoveRepoReference(repo, reference string, manifestDigest 
 		}
 	}
 
-	// No remaining tag points at this digest. Signatures and referrers are
-	// deleted either way. Statistics stay when reference is a tag, because that
-	// caller left the manifest in the index. They are deleted when reference is
-	// a digest, because the manifest itself is gone.
-	var foundTag bool
-
-	for _, desc := range protoRepoMeta.Tags {
-		if desc.Digest == manifestDigest.String() {
-			foundTag = true
-		}
-	}
-
-	if !foundTag {
-		if common.ReferenceIsDigest(reference) {
-			delete(protoRepoMeta.Statistics, manifestDigest.String())
-		}
-
-		delete(protoRepoMeta.Signatures, manifestDigest.String())
-		delete(protoRepoMeta.Referrers, manifestDigest.String())
-	}
-
 	repoBlobsInfo, err := dwr.getProtoRepoBlobs(ctx, repo)
 	if err != nil {
 		return err
 	}
+
+	// After the tags are gone and before RemoveImageFromRepoMeta prunes the blob records the
+	// reachability walk needs.
+	common.RemoveAttachmentsOfRemovedReference(protoRepoMeta, repoBlobsInfo, reference, manifestDigest)
 
 	protoRepoMeta, repoBlobsInfo = common.RemoveImageFromRepoMeta(protoRepoMeta, repoBlobsInfo, reference)
 
@@ -1693,7 +1633,7 @@ func (dwr *DynamoDB) ToggleBookmarkRepo(ctx context.Context, repo string) (
 		return mTypes.NotChanged, err
 	}
 
-	if userAc.IsAnonymous() || !userAc.Can(constants.ReadPermission, repo) {
+	if userAc.IsAnonymous() || !userAc.CanOnResource(constants.ReadPermission, repo, "") {
 		return mTypes.NotChanged, zerr.ErrUserDataNotAllowed
 	}
 
@@ -1742,7 +1682,7 @@ func (dwr *DynamoDB) ToggleStarRepo(ctx context.Context, repo string) (
 		return mTypes.NotChanged, err
 	}
 
-	if userAc.IsAnonymous() || !userAc.Can(constants.ReadPermission, repo) {
+	if userAc.IsAnonymous() || !userAc.CanOnResource(constants.ReadPermission, repo, "") {
 		return mTypes.NotChanged, zerr.ErrUserDataNotAllowed
 	}
 
@@ -1762,7 +1702,8 @@ func (dwr *DynamoDB) ToggleStarRepo(ctx context.Context, repo string) (
 	}
 
 	if res != mTypes.NotChanged {
-		repoMeta, err := dwr.getProtoRepoMeta(ctx, repo) //nolint:contextcheck
+		// consistent read: the whole RepoMeta is written back with the new star count
+		repoMeta, err := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true) //nolint:contextcheck
 		if err != nil {
 			return mTypes.NotChanged, err
 		}
@@ -1862,11 +1803,12 @@ func (dwr DynamoDB) SetUserGroups(ctx context.Context, groups []string) error {
 		return err
 	}
 
-	if err == nil && common.SameUserGroups(userData.Groups, groups) {
+	if err == nil && userData.ProviderGroupsOnly && common.SameUserGroups(userData.Groups, groups) {
 		return nil
 	}
 
 	userData.Groups = groups
+	userData.ProviderGroupsOnly = true
 
 	return dwr.SetUserData(ctx, userData)
 }
