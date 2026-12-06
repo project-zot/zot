@@ -122,6 +122,7 @@ func TestGetReferrersGqlAuthorization(t *testing.T) {
 				Config: ispec.Descriptor{
 					MediaType: ispec.MediaTypeEmptyJSON,
 					Digest:    ispec.DescriptorEmptyJSON.Digest,
+					Size:      ispec.DescriptorEmptyJSON.Size,
 					Data:      ispec.DescriptorEmptyJSON.Data,
 				},
 				MediaType: ispec.MediaTypeImageManifest,

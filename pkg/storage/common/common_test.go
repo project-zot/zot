@@ -149,10 +149,80 @@ func TestValidateManifest(t *testing.T) {
 			body, err := json.Marshal(manifest)
 			So(err, ShouldBeNil)
 
-			// this was actually an umoci error on config blob
-
+			// The stored config no longer has the size the descriptor declares.
 			_, _, err = imgStore.PutImageManifest(context.Background(), "test", "1.0", ispec.MediaTypeImageManifest, body, nil)
-			So(err, ShouldBeNil)
+			So(errors.Is(err, zerr.ErrBadManifest), ShouldBeTrue)
+		})
+
+		// A descriptor understating a stored blob's size kept the blob referenced
+		// while maxRepoBytes charged only the declared size.
+		Convey("descriptor size must match the stored blob", func() {
+			pushWithLayer := func(configMediaType string, layer ispec.Descriptor) error {
+				manifest := ispec.Manifest{
+					SchemaVersion: 2,
+					Config: ispec.Descriptor{
+						MediaType: configMediaType,
+						Digest:    cdigest,
+						Size:      int64(len(cblob)),
+					},
+					Layers: []ispec.Descriptor{layer},
+				}
+
+				body, err := json.Marshal(manifest)
+				So(err, ShouldBeNil)
+
+				_, _, err = imgStore.PutImageManifest(context.Background(), "test", "1.0",
+					ispec.MediaTypeImageManifest, body, nil)
+
+				return err
+			}
+
+			for _, testCase := range []struct {
+				name            string
+				configMediaType string
+				layerMediaType  string
+			}{
+				{"image layer", ispec.MediaTypeImageConfig, ispec.MediaTypeImageLayer},
+				{
+					"stored non-distributable layer", ispec.MediaTypeImageConfig,
+					ispec.MediaTypeImageLayerNonDistributable,
+				}, //nolint:staticcheck
+				{"artifact layer", "application/vnd.example.config", "application/vnd.example.data"},
+			} {
+				Convey(testCase.name, func() {
+					understated := ispec.Descriptor{MediaType: testCase.layerMediaType, Digest: digest, Size: 1}
+
+					err := pushWithLayer(testCase.configMediaType, understated)
+					So(errors.Is(err, zerr.ErrBadManifest), ShouldBeTrue)
+
+					var internalErr *zerr.Error
+
+					So(errors.As(err, &internalErr), ShouldBeTrue)
+					So(internalErr.GetDetails()["digest"], ShouldEqual, digest.String())
+					So(internalErr.GetDetails()["reason"], ShouldContainSubstring, "does not match blob size")
+
+					honest := understated
+					honest.Size = int64(len(content))
+					So(pushWithLayer(testCase.configMediaType, honest), ShouldBeNil)
+				})
+			}
+
+			Convey("config", func() {
+				manifest := ispec.Manifest{
+					SchemaVersion: 2,
+					Config:        ispec.Descriptor{MediaType: ispec.MediaTypeImageConfig, Digest: cdigest, Size: 1},
+					Layers: []ispec.Descriptor{
+						{MediaType: ispec.MediaTypeImageLayer, Digest: digest, Size: int64(len(content))},
+					},
+				}
+
+				body, err := json.Marshal(manifest)
+				So(err, ShouldBeNil)
+
+				_, _, err = imgStore.PutImageManifest(context.Background(), "test", "1.0",
+					ispec.MediaTypeImageManifest, body, nil)
+				So(errors.Is(err, zerr.ErrBadManifest), ShouldBeTrue)
+			})
 		})
 
 		Convey("manifest with non-distributable layers", func() {

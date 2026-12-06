@@ -35,6 +35,8 @@ var (
 	errGetRepoMetaForDigestTags       = errors.New("get repo meta failed for digest tags test")
 	errRetagAfterMetaHookTest         = errors.New("retag after meta failure hook test")
 	errSetRepoRefForHookTest          = errors.New("set repo reference failed for hook test")
+	errRemoveRepoRefForHookTest       = errors.New("remove repo reference failed for hook test")
+	errGetRepoMetaForHookTest         = errors.New("get repo meta failed for hook test")
 )
 
 // setRepoRefFailMetaDB delegates to an inner MetaDB but fails SetRepoReference for one tag (used to
@@ -1029,6 +1031,198 @@ func TestOnDeleteManifest_OrphanedSignatureReferrerReleasesRepo(t *testing.T) {
 		})
 }
 
+// Removing the last tag of a manifest with a subject leaves it in storage as a referrer GC keeps, so
+// MetaDB must keep it: as a signature when the manifest itself says it is one, as a plain referrer
+// when only its "sha256-<digest>.sig" tag made it a signature.
+func TestOnDeleteManifest_tagDeleteKeepsReferrerRecorded(t *testing.T) {
+	cases := []struct {
+		name         string
+		artifactType string
+		tag          func(subject godigest.Digest) string
+		asSignature  bool
+	}{
+		{"plain referrer", "application/vnd.example.sbom", func(godigest.Digest) string { return "sbom" }, false},
+		{"notation signature", zcommon.ArtifactTypeNotation, func(godigest.Digest) string { return "sig" }, true},
+		{"referrer under a cosign signature tag", "", func(subject godigest.Digest) string {
+			return "sha256-" + subject.Encoded() + ".sig"
+		}, false},
+	}
+
+	for _, testCase := range cases {
+		Convey("Deleting the tag of a "+testCase.name+" keeps it recorded on its subject", t, func() {
+			rootDir := t.TempDir()
+			log := log.NewTestLogger()
+			storeController := storage.StoreController{DefaultStore: local.NewImageStore(rootDir, true, true, log,
+				monitoring.NewNopMetricServer(), nil, nil, nil, nil)}
+
+			boltDriver, err := boltdb.GetBoltDriver(boltdb.DBParameters{RootDir: rootDir})
+			So(err, ShouldBeNil)
+
+			metaDB, err := boltdb.New(boltDriver, log)
+			So(err, ShouldBeNil)
+
+			imgStore := storeController.GetImageStore("repo")
+			ctx := context.Background()
+
+			image := CreateDefaultImage()
+			subjectDigest := image.Digest()
+
+			So(WriteImageToFileSystem(image, "repo", "latest", storeController), ShouldBeNil)
+			So(meta.OnUpdateManifest(ctx, "repo", "latest", ispec.MediaTypeImageManifest, subjectDigest,
+				image.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+			attachment := CreateImageWith().RandomLayers(1, 64).EmptyConfig().ArtifactType(testCase.artifactType).
+				Subject(image.DescriptorRef()).Build()
+			tag := testCase.tag(subjectDigest)
+
+			// WriteImageToFileSystem does not write an empty config blob.
+			emptyConfig := []byte("{}")
+			_, _, err = imgStore.FullBlobUpload(ctx, "repo", bytes.NewReader(emptyConfig), godigest.FromBytes(emptyConfig))
+			So(err, ShouldBeNil)
+
+			So(WriteImageToFileSystem(attachment, "repo", tag, storeController), ShouldBeNil)
+			So(meta.OnUpdateManifest(ctx, "repo", tag, ispec.MediaTypeImageManifest, attachment.Digest(),
+				attachment.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+			So(imgStore.DeleteImageManifest(ctx, "repo", tag, false), ShouldBeNil)
+			So(meta.OnDeleteManifest("repo", tag, ispec.MediaTypeImageManifest, attachment.Digest(),
+				attachment.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+			repoMeta, err := metaDB.GetRepoMeta(ctx, "repo")
+			So(err, ShouldBeNil)
+
+			referrers := []string{}
+
+			for _, referrer := range repoMeta.Referrers[subjectDigest.String()] {
+				referrers = append(referrers, referrer.Digest)
+			}
+
+			signatures := []string{}
+
+			for _, sigs := range repoMeta.Signatures[subjectDigest.String()] {
+				for _, sig := range sigs {
+					signatures = append(signatures, sig.SignatureManifestDigest)
+				}
+			}
+
+			if testCase.asSignature {
+				So(signatures, ShouldContain, attachment.DigestStr())
+			} else {
+				So(signatures, ShouldNotContain, attachment.DigestStr())
+				So(referrers, ShouldContain, attachment.DigestStr())
+			}
+
+			So(repoMeta.Size, ShouldEqual, int64(image.Size())+int64(attachment.Size()))
+		})
+	}
+}
+
+// A cosign referrer signature pushed under the legacy .sig tag sits in slot 0 of the cosign list. Once
+// that tag is deleted storage keeps it, so it must leave slot 0 before another .sig signature
+// replaces whatever is there.
+func TestOnDeleteManifest_legacyTagDeleteKeepsSignatureOutOfSlotZero(t *testing.T) {
+	Convey("Deleting the .sig tag of a cosign referrer signature, then pushing another .sig", t, func() {
+		rootDir := t.TempDir()
+		log := log.NewTestLogger()
+		storeController := storage.StoreController{DefaultStore: local.NewImageStore(rootDir, true, true, log,
+			monitoring.NewNopMetricServer(), nil, nil, nil, nil)}
+
+		boltDriver, err := boltdb.GetBoltDriver(boltdb.DBParameters{RootDir: rootDir})
+		So(err, ShouldBeNil)
+
+		metaDB, err := boltdb.New(boltDriver, log)
+		So(err, ShouldBeNil)
+
+		imgStore := storeController.GetImageStore("repo")
+		ctx := context.Background()
+
+		image := CreateDefaultImage()
+		So(WriteImageToFileSystem(image, "repo", "latest", storeController), ShouldBeNil)
+		So(meta.OnUpdateManifest(ctx, "repo", "latest", ispec.MediaTypeImageManifest, image.Digest(),
+			image.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+		emptyConfig := []byte("{}")
+		_, _, err = imgStore.FullBlobUpload(ctx, "repo", bytes.NewReader(emptyConfig), godigest.FromBytes(emptyConfig))
+		So(err, ShouldBeNil)
+
+		legacyTag := "sha256-" + image.Digest().Encoded() + ".sig"
+		push := func() Image {
+			signature := CreateImageWith().RandomLayers(1, 64).EmptyConfig().
+				ArtifactType(zcommon.ArtifactTypeCosign).Subject(image.DescriptorRef()).Build()
+
+			So(WriteImageToFileSystem(signature, "repo", legacyTag, storeController), ShouldBeNil)
+			So(meta.OnUpdateManifest(ctx, "repo", legacyTag, ispec.MediaTypeImageManifest, signature.Digest(),
+				signature.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+			return signature
+		}
+
+		retained := push()
+
+		So(imgStore.DeleteImageManifest(ctx, "repo", legacyTag, false), ShouldBeNil)
+		So(meta.OnDeleteManifest("repo", legacyTag, ispec.MediaTypeImageManifest, retained.Digest(),
+			retained.ManifestDescriptor.Data, storeController, metaDB, log), ShouldBeNil)
+
+		replacement := push()
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, "repo")
+		So(err, ShouldBeNil)
+
+		signatures := []string{}
+
+		for _, sig := range repoMeta.Signatures[image.DigestStr()][zcommon.CosignSignature] {
+			signatures = append(signatures, sig.SignatureManifestDigest)
+		}
+
+		So(signatures, ShouldContain, retained.DigestStr())
+		So(signatures, ShouldContain, replacement.DigestStr())
+		So(repoMeta.Size, ShouldEqual,
+			int64(image.Size()+retained.Size()+replacement.Size())-retained.ConfigDescriptor.Size)
+	})
+}
+
+// A delete by digest of a tag-form signature finds it among the recorded signatures. That lookup must
+// read consistently: an eventually consistent snapshot taken just after the signature was pushed may
+// not list it yet, and the delete would leave it recorded and charged.
+func TestOnDeleteManifest_signatureLookupReadsConsistently(t *testing.T) {
+	Convey("A digest delete of a just-pushed tag-form signature", t, func() {
+		subject := CreateRandomImage()
+		signature := CreateRandomImage()
+
+		signed := mTypes.RepoMeta{Signatures: map[string]mTypes.ManifestSignatures{
+			subject.DigestStr(): {zcommon.CosignSignature: []mTypes.SignatureInfo{
+				{SignatureManifestDigest: signature.DigestStr()},
+			}},
+		}}
+
+		var deleted []mTypes.SignatureMetadata
+
+		metaDB := mocks.MetaDBMock{
+			GetRepoMetaFn: func(ctx context.Context, repo string) (mTypes.RepoMeta, error) {
+				if !mTypes.ConsistentReadRequested(ctx) {
+					return mTypes.RepoMeta{}, nil // stale: the signature is not listed yet
+				}
+
+				return signed, nil
+			},
+			DeleteSignatureFn: func(repo string, signedManifestDigest godigest.Digest,
+				sigMeta mTypes.SignatureMetadata,
+			) error {
+				deleted = append(deleted, sigMeta)
+
+				return nil
+			},
+		}
+
+		err := meta.OnDeleteManifest("repo", signature.DigestStr(), ispec.MediaTypeImageManifest, signature.Digest(),
+			signature.ManifestDescriptor.Data, storage.StoreController{DefaultStore: mocks.MockedImageStore{}},
+			metaDB, log.NewTestLogger())
+		So(err, ShouldBeNil)
+		So(deleted, ShouldHaveLength, 1)
+		So(deleted[0].SignatureDigest, ShouldEqual, signature.DigestStr())
+	})
+}
+
 func TestOnDeleteManifest_syncStagingBlocksRepoRemoval(t *testing.T) {
 	Convey("OnDeleteManifest does not remove a repo while a sync staging session is active", t, func() {
 		rootDir := t.TempDir()
@@ -1157,6 +1351,102 @@ func TestOnDeleteManifestCosignBundles(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(deletedSignatures, ShouldBeEmpty)
 			So(removedReferences, ShouldResemble, []godigest.Digest{attestation.Digest()})
+		})
+	})
+}
+
+// A tag-form cosign signature deleted by digest is found among the recorded signatures, and its
+// own tags are dropped before the signature is detached from its subject. If dropping the tags
+// fails, the manifest is restored in the store, so the signature must still be recorded then.
+func TestOnDeleteManifest_recordedSignatureCleanupOrder(t *testing.T) {
+	Convey("deleting a recorded tag-form signature by digest", t, func() {
+		subject := CreateRandomImage()
+		signature := CreateRandomImage()
+		repo := "repo"
+
+		var (
+			calls              []string
+			removeRefErr       error
+			restoredReferences []string
+		)
+
+		imgStore := &mocks.MockedImageStore{
+			PutImageManifestFn: func(ctx context.Context, repo, reference, mediaType string, body []byte,
+				extraTags []string,
+			) (godigest.Digest, godigest.Digest, error) {
+				restoredReferences = append(restoredReferences, reference)
+
+				return signature.Digest(), "", nil
+			},
+		}
+		storeController := storage.StoreController{DefaultStore: imgStore}
+
+		metaDB := mocks.MetaDBMock{
+			GetRepoMetaFn: func(ctx context.Context, repo string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{
+					Name: repo,
+					Signatures: map[mTypes.ImageDigest]mTypes.ManifestSignatures{
+						subject.DigestStr(): {
+							zcommon.CosignSignature: {{SignatureManifestDigest: signature.DigestStr()}},
+						},
+					},
+				}, nil
+			},
+			RemoveRepoReferenceFn: func(repo, reference string, manifestDigest godigest.Digest) error {
+				calls = append(calls, "RemoveRepoReference")
+
+				return removeRefErr
+			},
+			DeleteSignatureFn: func(repo string, signedManifestDigest godigest.Digest, sm mTypes.SignatureMetadata) error {
+				calls = append(calls, "DeleteSignature")
+				So(signedManifestDigest, ShouldEqual, subject.Digest())
+				So(sm.SignatureType, ShouldEqual, zcommon.CosignSignature)
+
+				return nil
+			},
+		}
+
+		deleteSignature := func() error {
+			return meta.OnDeleteManifest(repo, signature.DigestStr(), ispec.MediaTypeImageManifest, signature.Digest(),
+				signature.ManifestDescriptor.Data, storeController, metaDB, log.NewTestLogger())
+		}
+
+		Convey("tags are dropped before the signature is detached", func() {
+			So(deleteSignature(), ShouldBeNil)
+			So(calls, ShouldResemble, []string{"RemoveRepoReference", "DeleteSignature"})
+			So(restoredReferences, ShouldBeEmpty)
+		})
+
+		Convey("a failure to drop the tags restores the manifest and keeps the signature recorded", func() {
+			removeRefErr = errRemoveRepoRefForHookTest
+
+			err := deleteSignature()
+			So(errors.Is(err, zerr.ErrManifestRestoreAttempted), ShouldBeTrue)
+			So(errors.Is(err, errRemoveRepoRefForHookTest), ShouldBeTrue)
+			So(restoredReferences, ShouldResemble, []string{signature.DigestStr()})
+			So(calls, ShouldResemble, []string{"RemoveRepoReference"})
+		})
+
+		Convey("a failure to look up recorded signatures restores the manifest and touches no metadata", func() {
+			metaDB.GetRepoMetaFn = func(ctx context.Context, repo string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, errGetRepoMetaForHookTest
+			}
+
+			err := deleteSignature()
+			So(errors.Is(err, zerr.ErrManifestRestoreAttempted), ShouldBeTrue)
+			So(errors.Is(err, errGetRepoMetaForHookTest), ShouldBeTrue)
+			So(restoredReferences, ShouldResemble, []string{signature.DigestStr()})
+			So(calls, ShouldBeEmpty)
+		})
+
+		Convey("a repo without metadata records no signature: the digest is removed as an ordinary reference", func() {
+			metaDB.GetRepoMetaFn = func(ctx context.Context, repo string) (mTypes.RepoMeta, error) {
+				return mTypes.RepoMeta{}, zerr.ErrRepoMetaNotFound
+			}
+
+			So(deleteSignature(), ShouldBeNil)
+			So(calls, ShouldResemble, []string{"RemoveRepoReference"})
+			So(restoredReferences, ShouldBeEmpty)
 		})
 	})
 }

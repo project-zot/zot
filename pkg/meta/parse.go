@@ -806,12 +806,18 @@ func setImageMetaFromInput(ctx context.Context, repo, reference, mediaType strin
 				return "", err
 			}
 
+			// Pass the signature manifest's own metadata so its config and layers are charged to the
+			// repository size (maxRepoBytes); signature layers can be arbitrarily large.
+			sigImageMeta := convert.GetImageManifestMeta(manifestContent, configContent, int64(len(blob)),
+				digest, mediaType)
+
 			err = metaDB.AddManifestSignature(repo, signedManifestDigest,
 				mTypes.SignatureMetadata{
 					SignatureType:   sigType,
 					SignatureDigest: digest.String(),
 					SignatureTag:    reference,
 					LayersInfo:      layers,
+					ImageMeta:       &sigImageMeta,
 				})
 			if err != nil {
 				log.Error().Err(err).Str("repository", repo).Str("tag", reference).

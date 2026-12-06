@@ -1,13 +1,16 @@
 package imagestore_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	godigest "github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -138,4 +141,74 @@ func TestDeleteBlobUploadRejectsPathLikeSessionIDs(t *testing.T) {
 	require.NoError(t, store.DeleteBlobUpload("repo", "pending"))
 	_, err := os.Stat(uploadPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// appendCountingDriver counts the append opens of upload files: on S3 each one lists the multipart
+// upload and its parts.
+type appendCountingDriver struct {
+	*local.Driver
+
+	appendOpens atomic.Int32
+}
+
+func (d *appendCountingDriver) Writer(path string, isAppend bool) (driver.FileWriter, error) {
+	if isAppend {
+		d.appendOpens.Add(1)
+	}
+
+	return d.Driver.Writer(path, isAppend)
+}
+
+// TestFinishBlobUploadWithSizeChecksTheCommittingWriter covers the accept callback of an upload
+// finish: it gets the size of the one writer the finish opens and commits, and a rejection leaves
+// the blob uncommitted and the session resumable.
+func TestFinishBlobUploadWithSizeChecksTheCommittingWriter(t *testing.T) {
+	ctx := context.Background()
+	content := []byte("blob content")
+	digest := godigest.FromBytes(content)
+	errRejected := assert.AnError
+
+	backend := &appendCountingDriver{Driver: local.New(true)}
+	store := imagestore.NewImageStore(t.TempDir(), "", false, false, log.NewTestLogger(),
+		monitoring.NewNopMetricServer(), nil, backend, nil, nil, nil)
+
+	sessionID, err := store.NewBlobUpload(ctx, "repo", godigest.SHA256)
+	require.NoError(t, err)
+
+	_, err = store.PutBlobChunk(ctx, "repo", sessionID, 0, int64(len(content))-1, bytes.NewReader(content))
+	require.NoError(t, err)
+
+	var sizes []int64
+
+	backend.appendOpens.Store(0)
+
+	err = store.FinishBlobUploadWithSize("repo", sessionID, nil, digest, func(size int64) error {
+		sizes = append(sizes, size)
+
+		return errRejected
+	})
+	require.ErrorIs(t, err, errRejected)
+	require.Equal(t, []int64{int64(len(content))}, sizes)
+	require.Equal(t, int32(1), backend.appendOpens.Load())
+
+	found, _, err := store.CheckBlob(ctx, "repo", digest)
+	require.False(t, found)
+	require.Error(t, err)
+
+	// rejected, the session is still open: accepted, the same upload commits
+	backend.appendOpens.Store(0)
+
+	err = store.FinishBlobUploadWithSize("repo", sessionID, nil, digest, func(size int64) error {
+		sizes = append(sizes, size)
+
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{int64(len(content)), int64(len(content))}, sizes)
+	require.Equal(t, int32(1), backend.appendOpens.Load())
+
+	found, size, err := store.CheckBlob(ctx, "repo", digest)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, int64(len(content)), size)
 }

@@ -37,8 +37,10 @@ type MockedImageStore struct {
 	PutBlobChunkStreamedFn func(ctx context.Context, repo string, uuid string, body io.Reader) (int64, error)
 	PutBlobChunkFn         func(ctx context.Context, repo string, uuid string, from int64, to int64,
 		body io.Reader) (int64, error)
-	FinishBlobUploadFn func(repo string, uuid string, body io.Reader, digest godigest.Digest) error
-	FullBlobUploadFn   func(ctx context.Context, repo string, body io.Reader,
+	FinishBlobUploadFn         func(repo string, uuid string, body io.Reader, digest godigest.Digest) error
+	FinishBlobUploadWithSizeFn func(repo string, uuid string, body io.Reader, digest godigest.Digest,
+		accept func(size int64) error) error
+	FullBlobUploadFn func(ctx context.Context, repo string, body io.Reader,
 		digest godigest.Digest) (string, int64, error)
 	DedupeBlobFn             func(src string, dstDigest godigest.Digest, dstRepo, dst string) error
 	DeleteBlobUploadFn       func(repo string, uuid string) error
@@ -325,6 +327,29 @@ func (is MockedImageStore) FinishBlobUpload(repo string, uuid string, body io.Re
 	return nil
 }
 
+// FinishBlobUploadWithSize falls back to the real store's steps: the upload size (GetBlobUpload),
+// accept, then FinishBlobUpload.
+func (is MockedImageStore) FinishBlobUploadWithSize(repo string, uuid string, body io.Reader,
+	digest godigest.Digest, accept func(size int64) error,
+) error {
+	if is.FinishBlobUploadWithSizeFn != nil {
+		return is.FinishBlobUploadWithSizeFn(repo, uuid, body, digest, accept)
+	}
+
+	if accept != nil {
+		size, err := is.GetBlobUpload(repo, uuid)
+		if err != nil {
+			return err
+		}
+
+		if err := accept(size); err != nil {
+			return err
+		}
+	}
+
+	return is.FinishBlobUpload(repo, uuid, body, digest)
+}
+
 func (is MockedImageStore) FullBlobUpload(ctx context.Context, repo string, body io.Reader,
 	digest godigest.Digest,
 ) (string, int64, error) {
@@ -371,6 +396,12 @@ func (is MockedImageStore) CheckBlobWithSize(ctx context.Context, repo string, d
 ) (bool, int64, error) {
 	if is.CheckBlobWithSizeFn != nil {
 		return is.CheckBlobWithSizeFn(ctx, repo, digest, size)
+	}
+
+	// Like the real store, CheckBlob is CheckBlobWithSize with an unknown size, so a test that
+	// mocks only CheckBlob still drives callers that pass a size.
+	if is.CheckBlobFn != nil {
+		return is.CheckBlobFn(ctx, repo, digest)
 	}
 
 	return true, 0, nil

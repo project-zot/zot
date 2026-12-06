@@ -104,14 +104,27 @@ function teardown_file() {
         docker://127.0.0.1:${zot_port}/repo1:alpine
     [ "$status" -ne 0 ]
 
-    manifest=$(skopeo inspect --raw oci:${TEST_DATA_DIR}/alpine:3.17.3)
+    # The image's layer does not fit: its upload is refused by the blob quota, whichever way it
+    # is sent (skopeo finishes with an empty PUT after PATCH; this is a monolithic POST).
+    layer=$(ls -S ${TEST_DATA_DIR}/alpine/blobs/sha256 | head -1)
     run curl -s -o /dev/null -w "%{http_code}" \
+        -X POST \
+        -H "Content-Type: application/octet-stream" \
+        --data-binary "@${TEST_DATA_DIR}/alpine/blobs/sha256/${layer}" \
+        "http://127.0.0.1:${zot_port}/v2/repo1/blobs/uploads/?digest=sha256:${layer}"
+    [ "$status" -eq 0 ]
+    [ "${lines[-1]}" -eq 413 ]
+
+    # So the manifest is refused too, as referencing a blob the repository does not have.
+    manifest=$(skopeo inspect --raw oci:${TEST_DATA_DIR}/alpine:3.17.3)
+    run curl -s -w "\n%{http_code}" \
         -X PUT \
         -H "Content-Type: application/vnd.oci.image.manifest.v1+json" \
         -d "${manifest}" \
         "http://127.0.0.1:${zot_port}/v2/repo1/manifests/alpine"
     [ "$status" -eq 0 ]
-    [ "${lines[-1]}" -eq 413 ]
+    [ "${lines[-1]}" -eq 400 ]
+    [[ "${output}" == *MANIFEST_BLOB_UNKNOWN* ]]
 }
 
 @test "push manifest to new repo3 returns HTTP 413 when quota is reached" {

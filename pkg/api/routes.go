@@ -1231,7 +1231,12 @@ func (rh *RouteHandler) resolveBlobPresence(
 		if userCanMount {
 			ctx := events.WithEventContext(request.Context(), eventContextFromRequest(request))
 
-			return imgStore.CheckBlob(ctx, repo, digest)
+			// Same size rule as a mount: see blobLinkExpectedSize. If the recorded size cannot be
+			// read, do not link; fall through to the repo-local stat. The lookup and the link run
+			// under one lock, see lockRepoForBlobCommit.
+			if linked, found, size, err := rh.linkBlobWithRecordedSize(ctx, imgStore, repo, digest); linked {
+				return found, size, err
+			}
 		}
 		// Mount not allowed: fall through to repo-local StatBlob.
 	}
@@ -2164,10 +2169,17 @@ func (rh *RouteHandler) CreateBlobUpload(response http.ResponseWriter, request *
 		// CheckBlob looks for the digest under dest first, then the dedupe cache; on a
 		// cache hit it hard-links into dest. On failure (or if canMount denied), fall
 		// through to a new blob upload.
-		// Mount requests carry only the digest (no Content-Length); skip blob-byte
-		// quota here and rely on the manifest gate.
+		// Mount requests carry only the digest (no Content-Length), so the blob-byte quota
+		// is left to the manifest gate. A digest dest's manifests already declare must still
+		// have that size, or the link would keep the blob charged at the declared size.
 		if userCanMount {
-			_, _, err = imgStore.CheckBlob(ctx, name, mountDigest)
+			var linked bool
+
+			// The lookup and the link run under one lock, see lockRepoForBlobCommit.
+			linked, _, _, err = rh.linkBlobWithRecordedSize(ctx, imgStore, name, mountDigest)
+			if !linked {
+				userCanMount = false
+			}
 		}
 
 		if err != nil || !userCanMount {
@@ -2293,11 +2305,30 @@ func (rh *RouteHandler) createFullBlobUpload(ctx context.Context, response http.
 		return
 	}
 
+	// Checked before the body is read, to reject early, and again under the lock once the whole body
+	// is in and before it is committed (see lockRepoForBlobCommit).
 	if rejected, _ := rh.checkRepoBlobQuota(response, request, name, digest, contentLength); rejected {
 		return
 	}
 
-	sessionID, size, err := imgStore.FullBlobUpload(ctx, name, request.Body, digest)
+	releaseCommitLock := func() {}
+	defer func() { releaseCommitLock() }()
+
+	body := &blobCommitGate{reader: request.Body, onEOF: func() error {
+		releaseCommitLock = rh.lockRepoForBlobCommit(name)
+
+		if rejected, _ := rh.checkRepoBlobQuotaLocked(response, request, name, digest, contentLength); rejected {
+			return errBlobCommitRejected
+		}
+
+		return nil
+	}}
+
+	sessionID, size, err := imgStore.FullBlobUpload(ctx, name, body, digest)
+	if errors.Is(err, errBlobCommitRejected) {
+		return
+	}
+
 	if err != nil {
 		if errors.Is(err, zerr.ErrBadBlobDigest) {
 			details := zerr.GetDetails(err)
@@ -2607,9 +2638,10 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 
 	var from, to int64
 
-	// Blob quota size comes only from this request's headers (no GetBlobUpload).
-	// Monolithic: Content-Length. Chunked: inclusive Content-Range end + 1.
-	// Finish with neither header (empty complete-after-PATCH): skip blob quota; manifest gate remains.
+	// Blob quota size comes from this request's headers when they give it, checked before any
+	// byte is written. Monolithic: Content-Length. Chunked: inclusive Content-Range end + 1.
+	// Finish with neither (empty complete-after-PATCH, streamed final chunk): checked against the
+	// session size once the bytes are in, before FinishBlobUpload.
 	var (
 		blobQuotaSize     int64
 		haveBlobQuotaSize bool
@@ -2661,26 +2693,23 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 
 	// Gate before PutBlobChunk so MetaDB/503 leaves the session at the same
 	// offset and the client can retry the same Content-Range.
-	if haveBlobQuotaSize {
-		rejected, deleteUpload := rh.checkRepoBlobQuota(response, request, name, digest, blobQuotaSize)
-		if rejected {
-			if deleteUpload {
-				if delErr := imgStore.DeleteBlobUpload(name, sessionID); delErr != nil {
-					rh.c.Log.Error().Err(delErr).Str("blobUpload", sessionID).Str("repository", name).
-						Msg("failed to remove blobUpload after quota reject")
-				}
-			}
-
-			return
-		}
+	if haveBlobQuotaSize &&
+		rh.rejectBlobUploadByQuota(response, request, imgStore, name, sessionID, digest, blobQuotaSize) {
+		return
 	}
+
+	// appendedBody is set when this request added bytes to the session, see
+	// rejectSessionBlobByQuota.
+	appendedBody := shouldPutBlobChunk
 
 	if shouldPutBlobChunk {
 		_, err = imgStore.PutBlobChunk(ctx, name, sessionID, from, to, request.Body)
 	} else if !contentLenHeaderPresent && !contentRangePresent {
 		// A chunked final PUT may contain a body without either length header.
 		// Consume it as a streamed final chunk before finalizing the upload.
-		_, err = imgStore.PutBlobChunkStreamed(ctx, name, sessionID, request.Body)
+		body := &countingReader{reader: request.Body}
+		_, err = imgStore.PutBlobChunkStreamed(ctx, name, sessionID, body)
+		appendedBody = body.count > 0
 	}
 
 	if err != nil { //nolint:dupl
@@ -2717,8 +2746,47 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 		return
 	}
 
-	// blob chunks already transferred, just finish
-	if err := imgStore.FinishBlobUpload(name, sessionID, request.Body, digest); err != nil {
+	// All bytes are in the session now: seal it, quota-check the size of the writer that commits it,
+	// and commit, under one lock (see lockRepoForBlobCommit). This is the only check when no header
+	// gave the total size (complete-after-PATCH, streamed final chunk), and keeps a digest the repo's
+	// manifests already declare from arriving at another size (see ProjectRepoSizeWithBlob). A nil
+	// accept is a plain finish.
+	releaseCommitLock := sync.OnceFunc(rh.lockRepoForBlobCommit(name))
+	defer releaseCommitLock()
+
+	var (
+		dropSession bool
+		accept      func(size int64) error
+	)
+
+	if rh.repoByteQuotaEnabled(name) {
+		accept = func(size int64) error {
+			rejected, drop := rh.rejectSessionBlobByQuota(response, request, name, digest, size, appendedBody)
+			if !rejected {
+				return nil
+			}
+
+			dropSession = drop
+
+			return errBlobCommitRejected
+		}
+	}
+
+	err = imgStore.FinishBlobUploadWithSize(name, sessionID, request.Body, digest, accept)
+
+	// Committed or not, the lock has done its job; release it before deleting the session, which
+	// waits for a PATCH still writing to it.
+	releaseCommitLock()
+
+	if errors.Is(err, errBlobCommitRejected) {
+		if dropSession {
+			rh.deleteRejectedBlobUpload(imgStore, name, sessionID)
+		}
+
+		return
+	}
+
+	if err != nil {
 		details := zerr.GetDetails(err)
 		if rh.writeBlobUploadStorageError(response, err, imgStore, name, sessionID,
 			"failed to finish blob upload due to storage failure") {
@@ -2733,7 +2801,9 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 			details["digest"] = digest.String()
 			e := apiErr.NewError(apiErr.DIGEST_INVALID).AddDetail(details)
 			zcommon.WriteJSON(response, http.StatusBadRequest, apiErr.NewErrorList(e))
-		} else if errors.Is(err, zerr.ErrBadUploadRange) {
+		} else if errors.Is(err, zerr.ErrBadUploadRange) || errors.Is(err, zerr.ErrUploadBusy) {
+			// ErrUploadBusy: a PATCH is still writing to the session (not waited for under the repo
+			// lock); the session is kept, so a retried PUT is checked at the size it then has.
 			details["session_id"] = sessionID
 			e := apiErr.NewError(apiErr.BLOB_UPLOAD_INVALID).AddDetail(details)
 			zcommon.WriteJSON(response, http.StatusRequestedRangeNotSatisfiable, apiErr.NewErrorList(e))
