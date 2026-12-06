@@ -270,7 +270,7 @@ func TestCVEDiffList(t *testing.T) {
 					Severity:    "LOW",
 					Title:       "Title CVE3",
 					Description: "Description CVE3",
-					PackageList: []zcommon.Package{{}},
+					PackageList: []zcommon.Package{{PackagePath: "usr/lib/app.jar"}},
 				},
 			}
 		case baseImage.DigestStr():
@@ -386,6 +386,7 @@ func TestCVEDiffList(t *testing.T) {
 		str = strings.TrimSpace(str)
 		So(str, ShouldContainSubstring, "CVEs in image repo:image that are not in image repo:base-image")
 		So(str, ShouldContainSubstring, "CVE3")
+		So(str, ShouldContainSubstring, "usr/lib/app.jar")
 		So(str, ShouldNotContainSubstring, "CVE1")
 		So(str, ShouldNotContainSubstring, "CVE2")
 	})
