@@ -3,9 +3,12 @@ on:
   push:
     branches:
       - main
+      - 'support/**'
   pull_request:
     # The branches below must be a subset of the branches above
-    branches: [main]
+    branches:
+      - main
+      - 'support/**'
 
 permissions: read-all
 
@@ -27,11 +30,26 @@ jobs:
         run: sync
       - name: Run benchmark
         run: make USE_PREBUILT=1 BENCH_OUTPUT=ci-cd run-bench
+      - name: Name the benchmark baseline
+        id: baseline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            branch="$BASE_REF"
+          else
+            branch="$REF_NAME"
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "slug=${branch//\//-}" >> "$GITHUB_OUTPUT"
       - name: Download previous benchmark data
         uses: ./.github/actions/restore-benchmark-baseline
         with:
           workflow: benchmark.yaml
-          artifact-name: benchmark-baseline-minimal
+          head-branch: ${{ steps.baseline.outputs.branch }}
+          artifact-name: ${{ steps.baseline.outputs.branch == 'main' && 'benchmark-baseline-minimal' || format('benchmark-baseline-minimal-{0}', steps.baseline.outputs.slug) }}
       # Run `github-action-benchmark` action
       - name: Store benchmark result
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
@@ -47,10 +65,10 @@ jobs:
           # Show data in the job summary
           summary-always: true
       - name: Upload benchmark baseline
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/support/'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-baseline-minimal
+          name: ${{ steps.baseline.outputs.branch == 'main' && 'benchmark-baseline-minimal' || format('benchmark-baseline-minimal-{0}', steps.baseline.outputs.slug) }}
           path: ./cache/benchmark-data.json
           if-no-files-found: error
           overwrite: true
