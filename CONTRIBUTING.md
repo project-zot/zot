@@ -105,7 +105,7 @@ submit PRs in an incremental fashion.
 
 Target contributor PRs at `support/v2.1.x`. After a PR merges there, the
 [backport workflow](.github/workflows/backport.yaml) automatically opens a PR
-to `main` using [Backport Action](https://github.com/sorenlouv/backport-github-action).
+to `main` using [Backport Action](https://github.com/korthout/backport-action).
 No label is required, and the generated PR still needs normal review and CI.
 Dependabot updates also target the support branch.
 Use squash or rebase merges for support PRs, retaining conventional commit
@@ -114,9 +114,12 @@ messages and DCO sign-offs in the commits that will be cherry-picked.
 The [maintenance branch check](.github/workflows/maintenance-branch.yaml) rejects
 PRs to `main` whose patches have not appeared on `support/v2.1.x`. A weekly or
 manual run checks the reverse direction for support changes still missing from
-`main`. It compares patches rather than commit SHAs, including merge-commit
-patches, so ordinary cherry-picks do not look like missing changes. Empty commits
-are ignored. Conflict resolutions that change a patch need maintainer review;
+`main`. It compares zero-context patches rather than commit SHAs, preserves
+whitespace, and recognizes groups of target commits represented by a source
+squash. Ordinary cherry-picks and reordered independent edits do not look like
+missing changes. Changes already reachable from a PR's base and clean
+update-branch merges are excluded; merge-only resolutions are still checked.
+Empty commits are ignored. Conflict resolutions that change a patch need maintainer review;
 the check will fail until an equivalent patch exists on the source branch.
 
 The Marketplace Maintenance Branch Checker is not used because it compares
@@ -124,16 +127,30 @@ commit ancestry and would report cherry-picked changes as missing.
 
 Maintainers must configure the following before enabling the workflow:
 
-1. Install `.backportrc.json` and the maintenance check on `main`, then install
-   the workflow/configuration on `support/v2.1.x`. The action reads configuration
-   from the repository's default branch. This initial rollout is manual.
-2. Add a repository Actions secret named `BACKPORT_TOKEN` for a dedicated bot.
-   Use a classic PAT with `repo` and `workflow` scopes. Unlike `GITHUB_TOKEN`,
-   this token allows generated PRs to trigger normal CI.
-   Keep it available to the backport workflow and renew it before expiration.
-3. Require the `Maintenance branch check` status on `main` through branch
+1. Install the workflows and maintenance check on `main`, then install them on
+   `support/v2.1.x`. This initial rollout is manual. The target branch is set
+   directly in the backport workflow; no `.backportrc.json` is needed.
+2. Create a dedicated GitHub App with repository permissions **Contents: read
+   and write**, **Pull requests: read and write**, and **Workflows: read and
+   write**. Metadata read access is implicit. No Actions, administration, or
+   organization permissions are needed. Disable webhooks; the workflow handles
+   the merge events. Install the App only on `project-zot/zot`.
+3. Set the repository Actions variable `BACKPORT_APP_ID` to the App ID and the
+   Actions secret `BACKPORT_APP_PRIVATE_KEY` to its generated PEM private key.
+   No PAT or separate bot account is needed. The workflow requests a token
+   scoped to the current repository and the permissions above. It expires
+   after one hour and is revoked at job completion. App-created PRs trigger CI.
+   Workflows write access is needed to backport workflow changes, including
+   Dependabot action updates.
+4. Protect the App private key like a long-lived credential: rotate it,
+   require maintainer review for workflow changes, and do not grant the App
+   bypass access to either branch's protections. The App's token still has
+   repository-wide contents write access, not just access to backport branches.
+5. Require the `Maintenance branch check` status on `main` through branch
    protection or a ruleset. Adding the workflow alone does not prevent merges.
-   Retain the normal required CI checks on both branches.
+   Build, test, and DCO workflows also run on support branches. Before requiring
+   any additional CI status on support PRs, ensure its workflow triggers for
+   `support/**`. Retain the normal required CI checks on both branches.
 
 Backport failures, including merge conflicts, fail the workflow and are reported
 on the source PR. Resolve them manually and submit the corrected backport for

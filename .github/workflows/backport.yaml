@@ -19,17 +19,55 @@ jobs:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
-      - name: Check bot token
+      - name: Check GitHub App configuration
         env:
-          BACKPORT_TOKEN: ${{ secrets.BACKPORT_TOKEN }}
+          APP_ID: ${{ vars.BACKPORT_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.BACKPORT_APP_PRIVATE_KEY }}
         run: |
-          if [ -z "$BACKPORT_TOKEN" ]; then
-            echo "::error::Configure BACKPORT_TOKEN so backport PRs can be created and trigger CI."
+          if [ -z "$APP_ID" ] || [ -z "$APP_PRIVATE_KEY" ]; then
+            echo "::error::Configure BACKPORT_APP_ID and BACKPORT_APP_PRIVATE_KEY for the backport GitHub App."
             exit 1
           fi
-      - name: Open backport PR to main
-        uses: sorenlouv/backport-github-action@8a6c0381851f43f9f1fddc7303f0e9015eb57b62 # v12.0.4
+      - name: Create short-lived GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
-          github_token: ${{ secrets.BACKPORT_TOKEN }}
-          copy_source_pr_reviewers: true
-          ignore_error_codes: ''
+          app-id: ${{ vars.BACKPORT_APP_ID }}
+          private-key: ${{ secrets.BACKPORT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Checkout trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          token: ${{ steps.app-token.outputs.token }}
+          # The backport action uses checkout's credentials for git push.
+          persist-credentials: true
+      - name: Identify GitHub App committer
+        id: committer
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          user_id=$(gh api "users/${APP_SLUG}[bot]" --jq '.id')
+          echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+      - name: Open backport PR to main
+        id: backport
+        uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
+        with:
+          github_token: ${{ steps.app-token.outputs.token }}
+          target_branches: main
+          label_pattern: ''
+          copy_requested_reviewers: true
+          auto_merge_enabled: false
+          git_committer_name: ${{ steps.committer.outputs.name }}
+          git_committer_email: ${{ steps.committer.outputs.email }}
+      - name: Require a successful backport
+        if: steps.backport.outputs.was_successful != 'true'
+        run: |
+          echo "::error::Backport to main failed; inspect the action logs and source PR comments."
+          exit 1
