@@ -101,9 +101,51 @@ Please submit a PR broken down into small changes bit by bit. A PR consisting of
 a lot features and code changes may be hard to review. It is recommended to
 submit PRs in an incremental fashion.
 
-Note: If you split your pull request to small changes, please make sure any of
-the changes goes to master will not break anything. Otherwise, it can not be
-merged until this feature complete.
+### Maintenance-first changes
+
+Target contributor PRs at `support/v2.1.x`. After a PR merges there, the
+[backport workflow](.github/workflows/backport.yaml) automatically opens a PR
+to `main` using [Backport Action](https://github.com/sorenlouv/backport-github-action).
+No label is required, and the generated PR still needs normal review and CI.
+Dependabot updates also target the support branch.
+Use squash or rebase merges for support PRs, retaining conventional commit
+messages and DCO sign-offs in the commits that will be cherry-picked.
+
+The [maintenance branch check](.github/workflows/maintenance-branch.yaml) rejects
+PRs to `main` whose patches have not appeared on `support/v2.1.x`. A weekly or
+manual run checks the reverse direction for support changes still missing from
+`main`. It compares patches rather than commit SHAs, including merge-commit
+patches, so ordinary cherry-picks do not look like missing changes. Empty commits
+are ignored. Conflict resolutions that change a patch need maintainer review;
+the check will fail until an equivalent patch exists on the source branch.
+
+The Marketplace Maintenance Branch Checker is not used because it compares
+commit ancestry and would report cherry-picked changes as missing.
+
+Maintainers must configure the following before enabling the workflow:
+
+1. Install `.backportrc.json` and the maintenance check on `main`, then install
+   the workflow/configuration on `support/v2.1.x`. The action reads configuration
+   from the repository's default branch. This initial rollout is manual.
+2. Add a repository Actions secret named `BACKPORT_TOKEN` for a dedicated bot.
+   Use a classic PAT with `repo` and `workflow` scopes. Unlike `GITHUB_TOKEN`,
+   this token allows generated PRs to trigger normal CI.
+   Keep it available to the backport workflow and renew it before expiration.
+3. Require the `Maintenance branch check` status on `main` through branch
+   protection or a ruleset. Adding the workflow alone does not prevent merges.
+   Retain the normal required CI checks on both branches.
+
+Backport failures, including merge conflicts, fail the workflow and are reported
+on the source PR. Resolve them manually and submit the corrected backport for
+review; never automatically merge conflict resolutions.
+
+Do not delete `support/v2.1.x` while backports are outstanding. Before recreating
+it from `main`, merge pending backport PRs, run the maintenance check, and verify
+that both branch trees are identical. Checks fail if the support branch is
+absent. Preserve these workflow files and configuration when recreating it.
+
+To test the patch comparison locally, run
+`bash test/scripts/check_maintenance_branch_test.sh`.
 
 ## Develop, Build and Test
 

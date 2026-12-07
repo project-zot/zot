@@ -1,0 +1,5 @@
+{
+  "sourceBranch": "support/v2.1.x",
+  "targetBranches": ["main"],
+  "fork": false
+}

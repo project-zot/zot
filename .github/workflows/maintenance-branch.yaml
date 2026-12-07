@@ -1,0 +1,47 @@
+name: Maintenance branch check
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Maintenance branch check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || 'main' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check maintenance changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/support/v2.1.x:refs/remotes/origin/support/v2.1.x'
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            git fetch --no-tags origin \
+              "+refs/pull/$PR_NUMBER/head:refs/remotes/origin/maintenance-pr"
+            base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+            bash scripts/check_maintenance_branch.sh origin/support/v2.1.x "$HEAD_SHA" "$base"
+          else
+            bash scripts/check_maintenance_branch.sh origin/main origin/support/v2.1.x
+          fi

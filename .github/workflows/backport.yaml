@@ -1,0 +1,35 @@
+name: Backport support changes to main
+
+on:
+  pull_request_target:
+    branches:
+      - support/v2.1.x
+    types:
+      - closed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backport-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  backport:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check bot token
+        env:
+          BACKPORT_TOKEN: ${{ secrets.BACKPORT_TOKEN }}
+        run: |
+          if [ -z "$BACKPORT_TOKEN" ]; then
+            echo "::error::Configure BACKPORT_TOKEN so backport PRs can be created and trigger CI."
+            exit 1
+          fi
+      - name: Open backport PR to main
+        uses: sorenlouv/backport-github-action@8a6c0381851f43f9f1fddc7303f0e9015eb57b62 # v12.0.4
+        with:
+          github_token: ${{ secrets.BACKPORT_TOKEN }}
+          copy_source_pr_reviewers: true
+          ignore_error_codes: ''
