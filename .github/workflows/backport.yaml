@@ -46,6 +46,10 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           # The backport action uses checkout's credentials for git push.
           persist-credentials: true
+      - name: Check source branch name
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: bash scripts/check_backport_branch.sh "$HEAD_REF"
       - name: Identify GitHub App committer
         id: committer
         env:

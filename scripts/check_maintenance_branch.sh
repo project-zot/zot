@@ -25,24 +25,43 @@ git -c diff.renames=false log --format='commit %H' --no-ext-diff --no-textconv \
     git patch-id --verbatim | cut -d ' ' -f 1 | sort -u > "$source_patches"
 git rev-list --reverse --topo-order --parents "$base_ref..$target_ref" > "$target_history"
 touch "$target_patches"
-while read -r commit parent1 parent2 other_parents; do
-    if [ -n "$parent2" ] && [ -z "$other_parents" ]; then
-        # A clean update-branch merge adds no PR changes beyond its non-base parents.
-        if merge_output=$(git merge-tree --write-tree "$parent1" "$parent2"); then
-            if [ "${merge_output%%$'\n'*}" = "$(git rev-parse "$commit^{tree}")" ]; then
-                continue
-            fi
+declare -A normalized_trees=()
+normalize_tree() {
+    local ref=$1 merge_output status
+    if [ -z "${normalized_trees[$ref]:-}" ]; then
+        # Put grouped comparisons on the same base without discarding PR edits.
+        if merge_output=$(git merge-tree --write-tree -X ours "$ref" "$base_ref"); then
+            normalized_trees[$ref]=${merge_output%%$'\n'*}
         else
             status=$?
-            if [ "$status" -ne 1 ]; then
-                echo "::error::Cannot examine merge $commit" >&2
-                exit "$status"
-            fi
+            echo "::error::Cannot exclude base changes from $ref: $merge_output" >&2
+            exit "$status"
         fi
     fi
-    git -c diff.renames=false show --format='commit %H' --no-ext-diff --no-textconv \
-        --binary -p --unified=0 --diff-merges=first-parent "$commit" |
-        git patch-id --verbatim >> "$target_patches"
+    normalized_tree=${normalized_trees[$ref]}
+}
+
+parent_trees=()
+commit_trees=()
+while read -r commit parent1 parent2 other_parents; do
+    normalize_tree "$parent1"
+    parent_tree=$normalized_tree
+    normalize_tree "$commit"
+    diff_parent=$parent_tree
+    diff_commit=$normalized_tree
+    if [ -z "$parent2" ]; then
+        # Ordinary commits already exclude changes imported by earlier merges.
+        diff_parent=$parent1
+        diff_commit=$commit
+    fi
+    patch=$(git -c diff.renames=false diff --no-ext-diff --no-textconv \
+        --binary --unified=0 "$diff_parent" "$diff_commit" |
+        git patch-id --verbatim | cut -d ' ' -f 1)
+    if [ -n "$patch" ]; then
+        printf '%s %s\n' "$patch" "$commit" >> "$target_patches"
+        parent_trees+=("$parent_tree")
+        commit_trees+=("$normalized_tree")
+    fi
 done < "$target_history"
 
 patches=()
@@ -60,28 +79,31 @@ for ((end = 0; end < ${#commits[@]}; end++)); do
         reachable[end + 1]=1
         continue
     fi
-    for ((start = 0; start < end; start++)); do
-        if [ "${reachable[start]}" -ne 1 ]; then
-            continue
-        fi
-        ancestors=1
-        for ((index = start; index < end; index++)); do
-            if git merge-base --is-ancestor "${commits[index]}" "${commits[end]}"; then
-                continue
-            else
-                status=$?
-                if [ "$status" -ne 1 ]; then
-                    exit "$status"
-                fi
-                ancestors=0
-                break
+    earliest_ancestor=$end
+    for ((index = end - 1; index >= 0; index--)); do
+        if git merge-base --is-ancestor "${commits[index]}" "${commits[end]}"; then
+            earliest_ancestor=$index
+        else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+                exit "$status"
             fi
-        done
-        if [ "$ancestors" -eq 0 ]; then
+            break
+        fi
+    done
+    for ((start = earliest_ancestor; start < end; start++)); do
+        if [ "${reachable[start]}" -ne 1 ]; then
             continue
         fi
         patch=$(git -c diff.renames=false diff --no-ext-diff --no-textconv \
             --binary --unified=0 "${commits[start]}^" "${commits[end]}" |
+            git patch-id --verbatim | cut -d ' ' -f 1)
+        if [ -z "$patch" ] || grep -Fxq "$patch" "$source_patches"; then
+            reachable[end + 1]=1
+            break
+        fi
+        patch=$(git -c diff.renames=false diff --no-ext-diff --no-textconv \
+            --binary --unified=0 "${parent_trees[start]}" "${commit_trees[end]}" |
             git patch-id --verbatim | cut -d ' ' -f 1)
         if [ -z "$patch" ] || grep -Fxq "$patch" "$source_patches"; then
             reachable[end + 1]=1

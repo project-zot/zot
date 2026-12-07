@@ -110,6 +110,9 @@ No label is required, and the generated PR still needs normal review and CI.
 Dependabot updates also target the support branch.
 Use squash or rebase merges for support PRs, retaining conventional commit
 messages and DCO sign-offs in the commits that will be cherry-picked.
+Do not name a support PR's source branch `main`, even in a fork: Backport Action
+excludes targets matching that name. The `Backport source branch check` rejects
+these PRs; rename the branch and open a replacement PR before merging.
 
 The [maintenance branch check](.github/workflows/maintenance-branch.yaml) rejects
 PRs to `main` whose patches have not appeared on `support/v2.1.x`. A weekly or
@@ -119,8 +122,21 @@ whitespace, and recognizes groups of target commits represented by a source
 squash. Ordinary cherry-picks and reordered independent edits do not look like
 missing changes. Changes already reachable from a PR's base and clean
 update-branch merges are excluded; merge-only resolutions are still checked.
+Merge patches exclude imported base changes by merging both compared trees onto
+the supplied base, preserving target edits in content conflicts. Grouped
+comparisons try their original patches first, then the same base normalization.
+Ordinary commits use their own first-parent patches.
+Normalization errors fail the check rather than accepting an incomplete comparison.
 Empty commits are ignored. Conflict resolutions that change a patch need maintainer review;
 the check will fail until an equivalent patch exists on the source branch.
+
+Changes intended only for `main` may target it directly. A maintainer with
+repository write, maintain, or admin permission must apply the `main-only` label
+to approve the exception. The workflow checks the latest label application and
+the approver's current repository permission before bypassing patch comparison;
+label changes rerun the check. Normal review, CI, and DCO requirements still
+apply. These PRs are not automatically copied to support. Weekly and manual
+support-to-main audits still run without exceptions.
 
 The Marketplace Maintenance Branch Checker is not used because it compares
 commit ancestry and would report cherry-picked changes as missing.
@@ -148,6 +164,8 @@ Maintainers must configure the following before enabling the workflow:
    repository-wide contents write access, not just access to backport branches.
 5. Require the `Maintenance branch check` status on `main` through branch
    protection or a ruleset. Adding the workflow alone does not prevent merges.
+   Require `Backport source branch check` on `support/v2.1.x` as well.
+   Create the `main-only` label for maintainer-approved direct-to-main changes.
    Build, test, and DCO workflows also run on support branches. Before requiring
    any additional CI status on support PRs, ensure its workflow triggers for
    `support/**`. Retain the normal required CI checks on both branches.
@@ -161,8 +179,9 @@ it from `main`, merge pending backport PRs, run the maintenance check, and verif
 that both branch trees are identical. Checks fail if the support branch is
 absent. Preserve these workflow files and configuration when recreating it.
 
-To test the patch comparison locally, run
-`bash test/scripts/check_maintenance_branch_test.sh`.
+To test the maintenance and source-branch checks locally, run
+`bash test/scripts/check_maintenance_branch_test.sh` and
+`bash test/scripts/check_main_only_exception_test.sh`.
 
 ## Develop, Build and Test
 

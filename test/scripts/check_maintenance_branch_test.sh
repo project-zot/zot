@@ -2,8 +2,9 @@
 set -euo pipefail
 
 checker=$(git rev-parse --show-toplevel)/scripts/check_maintenance_branch.sh
+branch_checker=$(git rev-parse --show-toplevel)/scripts/check_backport_branch.sh
 workdir=$(mktemp -d)
-trap 'rm -rf "$workdir/repo"; rmdir "$workdir"' EXIT
+trap 'rm -rf "$workdir/repo"; rm -f "$workdir/ancestor-checks"; rmdir "$workdir"' EXIT
 git init --bare --quiet "$workdir/repo"
 export GIT_DIR="$workdir/repo"
 export GIT_AUTHOR_NAME=Test GIT_COMMITTER_NAME=Test
@@ -109,6 +110,83 @@ expect_status 0 "$first_edit" "$updated" "$main_second"
 updated_resolution_tree=$(tree 'ONE\nunsupported\nthree\nFOUR\nfive\nsix\nSEVEN\n')
 updated_resolution=$(commit "$updated_resolution_tree" updated-resolution -p "$first_edit" -p "$main_second")
 expect_status 1 "$first_edit" "$updated_resolution" "$main_second"
+
+# Imported main changes must not contaminate an otherwise supported resolution.
+supported_resolution_tree=$(tree 'ONE\nsupported\nthree\nfour\nfive\nsix\nseven\n')
+supported_resolution=$(commit "$supported_resolution_tree" supported-resolution -p "$first_edit")
+supported_updated_tree=$(tree 'ONE\nsupported\nthree\nFOUR\nfive\nsix\nSEVEN\n')
+supported_updated=$(commit "$supported_updated_tree" supported-updated -p "$first_edit" -p "$main_second")
+expect_status 0 "$supported_resolution" "$supported_updated" "$main_second"
+
+# A support squash must match edits separated by an update from main.
+after_update_tree=$(tree 'ONE\ntwo\nTHREE\nFOUR\nfive\nsix\nSEVEN\n')
+after_update=$(commit "$after_update_tree" after-update -p "$updated")
+expect_status 0 "$source_edits" "$after_update" "$main_second"
+after_resolution_tree=$(tree 'ONE\nsupported\nTHREE\nFOUR\nfive\nsix\nSEVEN\n')
+after_resolution=$(commit "$after_resolution_tree" after-resolution -p "$supported_updated")
+expect_status 1 "$source_edits" "$after_resolution" "$main_second"
+
+conflicting_main_tree=$(tree 'one\nmain-only\nthree\nfour\nfive\nsix\nseven\n')
+conflicting_main=$(commit "$conflicting_main_tree" conflicting-main -p "$reorder_base")
+conflict_resolution=$(commit "$supported_resolution_tree" conflict-resolution -p "$first_edit" -p "$conflicting_main")
+expect_status 0 "$supported_resolution" "$conflict_resolution" "$conflicting_main"
+expect_status 1 "$first_edit" "$conflict_resolution" "$conflicting_main"
+
+support_squash=$(commit "$both_edits_tree" support-squash -p "$reorder_base")
+expect_status 0 "$support_squash" "$source_edits" "$main_second"
+
+# One pending change after 500 matches needs only 500 ancestor queries.
+history=$base
+contents='base\n'
+for ((index = 0; index < 500; index++)); do
+    contents+="change $index\n"
+    history_tree=$(tree "$contents")
+    history=$(commit "$history_tree" "change $index" -p "$history")
+done
+pending_tree=$(tree "${contents}pending\n")
+pending=$(commit "$pending_tree" pending -p "$history")
+export ANCESTOR_CHECKS="$workdir/ancestor-checks"
+git() {
+    if [ "${1:-}" = merge-base ] && [ "${2:-}" = --is-ancestor ]; then
+        printf 'x\n' >> "$ANCESTOR_CHECKS"
+    fi
+    command git "$@"
+}
+export -f git
+expect_status 1 "$history" "$pending" "$base"
+ancestor_checks=$(wc -l < "$ANCESTOR_CHECKS")
+if [ "$ancestor_checks" -gt 500 ]; then
+    echo "Expected at most 500 ancestor queries, got $ancestor_checks" >&2
+    exit 1
+fi
+echo "500 matched commits plus one pending change used $ancestor_checks ancestor queries."
+unset -f git
+
+for branch in main feature/fix domain; do
+    status=0
+    bash "$branch_checker" "$branch" || status=$?
+    expected=0
+    if [ "$branch" = main ]; then
+        expected=1
+    fi
+    if [ "$status" -ne "$expected" ]; then
+        echo "Unexpected source branch check status $status for $branch" >&2
+        exit 1
+    fi
+done
+
+for args in missing empty; do
+    status=0
+    if [ "$args" = missing ]; then
+        bash "$branch_checker" || status=$?
+    else
+        bash "$branch_checker" '' || status=$?
+    fi
+    if [ "$status" -ne 2 ]; then
+        echo "Expected source branch usage error, got $status" >&2
+        exit 1
+    fi
+done
 
 expect_status 2 "$source"
 expect_status 128 nonexistent "$ported" "$base"
