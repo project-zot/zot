@@ -14,6 +14,8 @@ import (
 	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
+	"github.com/vektah/gqlparser/v2/ast"
+	"github.com/vektah/gqlparser/v2/parser"
 )
 
 func TestGetImageSkipsOnlyWellFormedCosignSignatures(t *testing.T) {
@@ -70,5 +72,35 @@ func TestGetImageSkipsOnlyWellFormedCosignSignatures(t *testing.T) {
 			So(job.tagName, ShouldBeEmpty)
 		case <-time.After(200 * time.Millisecond):
 		}
+	})
+}
+
+func TestGraphQLQueriesQuoteUserInput(t *testing.T) {
+	Convey("a search text with quotes and backslashes reaches the server unchanged", t, func() {
+		searchText := `nginx" \ alpine`
+
+		var gotQuery string
+
+		var parseErr error
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			doc, err := parser.ParseQuery(&ast.Source{Input: r.URL.Query().Get("query")})
+			if err != nil {
+				parseErr = err
+			} else {
+				gotQuery = doc.Operations[0].SelectionSet[0].(*ast.Field).Arguments.ForName("query").Value.Raw
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"GlobalSearch":{}}}`))
+		}))
+		defer server.Close()
+
+		config := SearchConfig{ServURL: server.URL, SortBy: SortByRelevance}
+
+		_, err := NewSearchService().(*searchService).globalSearchGQL(context.Background(), config, "", "", searchText)
+		So(err, ShouldBeNil)
+		So(parseErr, ShouldBeNil)
+		So(gotQuery, ShouldEqual, searchText)
 	})
 }

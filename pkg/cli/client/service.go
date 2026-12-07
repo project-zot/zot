@@ -104,7 +104,7 @@ func (service *searchService) getDerivedImageListGQL(
 ) (*common.DerivedImageListResponse, error) {
 	query := fmt.Sprintf(`
 		{
-			DerivedImageList(image:"%s", requestedPage: {sortBy: %s}){
+			DerivedImageList(image:%s, requestedPage: {sortBy: %s}){
 				Results{
 					RepoName Tag
 					Digest
@@ -123,7 +123,7 @@ func (service *searchService) getDerivedImageListGQL(
 					IsSigned
 				}
 			}
-		}`, derivedImage, Flag2SortCriteria(config.SortBy))
+		}`, gqlString(derivedImage), Flag2SortCriteria(config.SortBy))
 
 	result := &common.DerivedImageListResponse{}
 
@@ -140,7 +140,7 @@ func (service *searchService) getReferrersGQL(ctx context.Context, config Search
 ) (*common.ReferrersResp, error) {
 	query := fmt.Sprintf(`
 		{
-			Referrers( repo: "%s", digest: "%s" ){
+			Referrers( repo: %s, digest: %s ){
 				ArtifactType,
 				Digest,
 				MediaType,
@@ -150,7 +150,7 @@ func (service *searchService) getReferrersGQL(ctx context.Context, config Search
 					Value
 				}
 			}
-		}`, repo, digest)
+		}`, gqlString(repo), gqlString(digest))
 
 	result := &common.ReferrersResp{}
 
@@ -193,13 +193,20 @@ func (service *searchService) getCVEDiffListGQL(ctx context.Context, config Sear
 	return result, nil
 }
 
+func gqlString(value string) string {
+	quoted, _ := jsoniter.ConfigCompatibleWithStandardLibrary.MarshalToString(value)
+
+	return quoted
+}
+
 func getImageInput(img ImageIdentifier) string {
 	platform := ""
 	if img.Platform != nil {
-		platform = fmt.Sprintf(`, Platform: {Os: "%s", Arch: "%s"}`, img.Platform.Os, img.Platform.Arch)
+		platform = fmt.Sprintf(`, Platform: {Os: %s, Arch: %s}`, gqlString(img.Platform.Os), gqlString(img.Platform.Arch))
 	}
 
-	return fmt.Sprintf(`{Repo: "%s", Tag: "%s", Digest: "%s"%s}`, img.Repo, img.Tag, img.Digest, platform)
+	return fmt.Sprintf(`{Repo: %s, Tag: %s, Digest: %s%s}`,
+		gqlString(img.Repo), gqlString(img.Tag), gqlString(img.Digest), platform)
 }
 
 func (service *searchService) globalSearchGQL(ctx context.Context, config SearchConfig, username, password string,
@@ -207,7 +214,7 @@ func (service *searchService) globalSearchGQL(ctx context.Context, config Search
 ) (*common.GlobalSearch, error) {
 	GQLQuery := fmt.Sprintf(`
 		{
-			GlobalSearch(query:"%s", requestedPage: {sortBy: %s}){
+			GlobalSearch(query:%s, requestedPage: {sortBy: %s}){
 				Images {
 					RepoName
 					Tag
@@ -235,7 +242,7 @@ func (service *searchService) globalSearchGQL(ctx context.Context, config Search
 					StarCount
 				}
 			}
-		}`, query, Flag2SortCriteria(config.SortBy))
+		}`, gqlString(query), Flag2SortCriteria(config.SortBy))
 
 	result := &common.GlobalSearchResultResp{}
 
@@ -252,7 +259,7 @@ func (service *searchService) getBaseImageListGQL(ctx context.Context, config Se
 ) (*common.BaseImageListResponse, error) {
 	query := fmt.Sprintf(`
 		{
-			BaseImageList(image:"%s", requestedPage: {sortBy: %s}){
+			BaseImageList(image:%s, requestedPage: {sortBy: %s}){
 				Results{
 					RepoName Tag
 					Digest
@@ -271,7 +278,7 @@ func (service *searchService) getBaseImageListGQL(ctx context.Context, config Se
 					IsSigned
 				}
 			}
-		}`, baseImage, Flag2SortCriteria(config.SortBy))
+		}`, gqlString(baseImage), Flag2SortCriteria(config.SortBy))
 
 	result := &common.BaseImageListResponse{}
 
@@ -288,7 +295,7 @@ func (service *searchService) getImagesGQL(ctx context.Context, config SearchCon
 ) (*common.ImageListResponse, error) {
 	query := fmt.Sprintf(`
 	{
-		ImageList(repo: "%s", requestedPage: {sortBy: %s}) {
+		ImageList(repo: %s, requestedPage: {sortBy: %s}) {
 			Results {
 				RepoName Tag
 				Digest
@@ -307,7 +314,7 @@ func (service *searchService) getImagesGQL(ctx context.Context, config SearchCon
 				IsSigned
 			}
 		}
-	}`, imageName, Flag2SortCriteria(config.SortBy))
+	}`, gqlString(imageName), Flag2SortCriteria(config.SortBy))
 	result := &common.ImageListResponse{}
 
 	err := service.makeGraphQLQuery(ctx, config, username, password, query, result)
@@ -323,7 +330,7 @@ func (service *searchService) getImagesForDigestGQL(ctx context.Context, config 
 ) (*common.ImagesForDigest, error) {
 	query := fmt.Sprintf(`
 	{
-		ImageListForDigest(id: "%s", requestedPage: {sortBy: %s}) {
+		ImageListForDigest(id: %s, requestedPage: {sortBy: %s}) {
 			Results {
 				RepoName Tag
 				Digest
@@ -342,7 +349,7 @@ func (service *searchService) getImagesForDigestGQL(ctx context.Context, config 
 				IsSigned
 			}
 		}
-	}`, digest, Flag2SortCriteria(config.SortBy))
+	}`, gqlString(digest), Flag2SortCriteria(config.SortBy))
 	result := &common.ImagesForDigest{}
 
 	err := service.makeGraphQLQuery(ctx, config, username, password, query, result)
@@ -358,7 +365,7 @@ func (service *searchService) getCveByImageGQL(ctx context.Context, config Searc
 ) (*cveResult, error) {
 	query := fmt.Sprintf(`
 	{
-		CVEListForImage (image:"%s", searchedCVE:"%s", requestedPage: {sortBy: %s}) {
+		CVEListForImage (image:%s, searchedCVE:%s, requestedPage: {sortBy: %s}) {
 			Tag
 			CVEList {
 				Id Title Severity Description
@@ -368,7 +375,7 @@ func (service *searchService) getCveByImageGQL(ctx context.Context, config Searc
 				Count UnknownCount LowCount MediumCount HighCount CriticalCount MaxSeverity
 			}
 		}
-	}`, imageName, searchedCVE, Flag2SortCriteria(config.SortBy))
+	}`, gqlString(imageName), gqlString(searchedCVE), Flag2SortCriteria(config.SortBy))
 	result := &cveResult{}
 
 	err := service.makeGraphQLQuery(ctx, config, username, password, query, result)
@@ -384,7 +391,7 @@ func (service *searchService) getTagsForCVEGQL(ctx context.Context, config Searc
 ) (*common.ImagesForCve, error) {
 	query := fmt.Sprintf(`
 		{
-			ImageListForCVE(id: "%s", requestedPage: {sortBy: %s}) {
+			ImageListForCVE(id: %s, requestedPage: {sortBy: %s}) {
 				Results {
 					RepoName Tag
 					Digest
@@ -404,7 +411,7 @@ func (service *searchService) getTagsForCVEGQL(ctx context.Context, config Searc
 				}
 			}
 		}`,
-		cveID, Flag2SortCriteria(config.SortBy))
+		gqlString(cveID), Flag2SortCriteria(config.SortBy))
 	result := &common.ImagesForCve{}
 
 	err := service.makeGraphQLQuery(ctx, config, username, password, query, result)
@@ -434,7 +441,7 @@ func (service *searchService) getFixedTagsForCVEGQL(ctx context.Context, config 
 ) (*common.ImageListWithCVEFixedResponse, error) {
 	query := fmt.Sprintf(`
 		{
-			ImageListWithCVEFixed(id: "%s", image: "%s") {
+			ImageListWithCVEFixed(id: %s, image: %s) {
 				Results {
 					RepoName Tag
 					Digest
@@ -454,7 +461,7 @@ func (service *searchService) getFixedTagsForCVEGQL(ctx context.Context, config 
 				}
 			}
 		}`,
-		cveID, imageName)
+		gqlString(cveID), gqlString(imageName))
 
 	result := &common.ImageListWithCVEFixedResponse{}
 
@@ -631,7 +638,7 @@ func (service *searchService) getImagesByDigest(ctx context.Context, config Sear
 
 	query := fmt.Sprintf(
 		`{
-			ImageListForDigest(id: "%s") {
+			ImageListForDigest(id: %s) {
 				Results {
 					RepoName Tag
 					Digest
@@ -651,7 +658,7 @@ func (service *searchService) getImagesByDigest(ctx context.Context, config Sear
 				}
 			}
 		}`,
-		digest)
+		gqlString(digest))
 
 	result := &common.ImagesForDigest{}
 
