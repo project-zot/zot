@@ -16,10 +16,11 @@ The extension is **opt-in**, **read-only**, and **inherits zot's existing authen
 dedicated layer of agent-specific limits (who may use it, which tools, how often and how much) because automated
 clients behave differently from humans and from container runtimes.
 
-Prior work: [#3164][issue-3164] proposed an MCP endpoint, and a prototype was started in [#3165][pr-3165]. The
-prototype used REST-style routes rather than MCP's JSON-RPC protocol, so standard MCP clients could not connect to it,
-and it predated the official MCP Go SDK and MCP's authorization specification. This proposal keeps the extension shape
-explored there and focuses on the architecture and the security model.
+Prior work: [#3164][issue-3164] proposed an MCP endpoint. An early prototype with REST-style routes was merged and then
+reverted ([#3166][pr-3166]). The draft [#3165][pr-3165] was later updated to use the official MCP Go SDK, with a
+Streamable HTTP handler behind an `mcp` build tag and a single placeholder tool, and was closed after a period of
+inactivity. This proposal builds on that SDK-based approach and adds what the draft did not cover: a defined capability
+set, the identity and authorization model, usage limits and the operational design.
 
 ## Problem statement
 
@@ -67,9 +68,9 @@ Example scenarios:
 
 ### 1) Capabilities exposed to agents
 
-The initial catalog is small, task-oriented and read-only. Each capability is backed by data zot already serves
-through its search extension. Capabilities that depend on vulnerability scanning are offered only when scanning is
-enabled.
+The initial catalog is small, task-oriented and read-only. Each capability is backed by data zot already serves through
+its search extension. Capabilities that depend on vulnerability scanning are offered only when scanning is enabled, and
+they return only results from completed background scans.
 
 | Capability | Answers | Relative cost |
 |---|---|---|
@@ -89,8 +90,10 @@ and parameters for each capability are left to implementation review.
 ### 2) System context
 
 zot exposes one new HTTP endpoint under its existing extension namespace (`/v2/_zot/ext/mcp`). The AI client owns the
-conversation and the model; zot only answers tool calls. zot makes no outbound calls on behalf of the MCP endpoint.
-Existing clients (container runtimes, `zli`, the UI) keep using their current APIs and are not affected.
+conversation and the model; zot only answers tool calls. Agents can never cause zot to contact a destination of their
+choosing: the MCP endpoint makes no outbound calls while serving requests. The only related outbound traffic is optional
+audit forwarding to sinks that the operator configures (see Layer 6). Existing clients (container runtimes, `zli`, the
+UI) keep using their current APIs and are not affected.
 
 ```mermaid
 flowchart LR
@@ -229,8 +232,10 @@ identity system.
 1. **Least privilege.** Read-only capabilities, scoped to the caller's existing repository permissions, and further
    narrowed by agent-specific policy.
 2. **Secure by default.** When enabled with no further configuration, the endpoint requires authentication, applies
-   conservative usage limits, and exposes only low-cost capabilities.
-3. **No new trust.** No new authentication mechanism, no token pass-through to other services, no outbound calls.
+   conservative usage limits, and exposes only low- and medium-cost capabilities. High-cost capabilities must be
+   enabled explicitly.
+3. **No new trust.** No new authentication mechanism, no token pass-through to other services, and no outbound calls to
+   destinations chosen by agents. Outbound traffic is limited to operator-configured audit forwarding.
 4. **Bounded cost.** Every call has a timeout, a result limit and a cost budget.
 5. **Treat content as data.** Registry content written by third parties is returned as data and is never interpreted
    as instructions by zot.
@@ -278,7 +283,7 @@ for client operators.
 
 **T4. Denial of service / cost amplification.** An agent loops on expensive vulnerability searches across all images.
 - Mitigations: Per-identity rate and concurrency limits, cost-weighted budget, per-call timeout, result caps, existing
-  search query budgets.
+  search query budgets; vulnerability capabilities serve cached scan results only and never start scans.
 
 **T5. Query injection.** Model-supplied text alters the underlying query.
 - Mitigations: Only typed parameters are accepted; queries are fixed in source; names, tags and digests validated
@@ -328,6 +333,18 @@ Requests with an unexpected `Origin` header are rejected, and cross-origin acces
 anonymous pulls. All existing mechanisms work (htpasswd, LDAP, OIDC, bearer tokens, mTLS, API keys). For agents, the
 recommended credential is a **dedicated API key** for a user or service account that exists only for that agent,
 with an expiry, so it can be scoped, rotated and revoked independently of a person's login.
+
+The MCP access policy, usage limits and audit records all need a caller identity. It is derived as follows:
+
+- **Username-based mechanisms** (htpasswd, LDAP, OpenID Connect login sessions, API keys, mTLS) and **OIDC bearer
+  tokens**, whose claims zot already maps to a username and groups, provide that username and those groups directly.
+- **Distribution-spec bearer tokens** carry repository scopes, but today zot does not attach a username or groups to
+  such requests, so the caller looks anonymous. For MCP, the token's verified `sub` (subject) claim is used as the
+  caller identity, which requires carrying the subject into the request context (a small change to bearer
+  authentication). These callers have no groups, so they can only be admitted through `allowedUsers`; repository
+  visibility remains limited to the token's scopes.
+- **Tokens without a subject**, and unauthenticated requests, are treated as anonymous: they are denied unless
+  `allowAnonymous` is enabled, and if allowed they are limited per client address.
 
 **Layer 3: authorization.** This layer combines zot's existing access control with one new, MCP-specific gate:
 
@@ -396,6 +413,13 @@ flowchart LR
   were truncated instead of retrying.
 - The search layer's existing query complexity and size budgets still apply underneath.
 
+**Vulnerability capabilities never start a scan.** zot scans images in the background and caches the results. When the
+search layer misses that cache, it starts a scan that is detached from the caller's request, so a timeout would stop the
+wait but not the scan, and repeated agent calls could queue scan work beyond any per-call limit. MCP vulnerability
+capabilities therefore return only results from completed scans. If results for an image are not available yet, the
+agent receives a clear "scan not yet available" result and can retry later. This keeps the work done for every MCP call
+bounded by its timeout.
+
 Limit responses are explicit and machine-readable so that well-behaved agents back off rather than retry blindly.
 
 **Layer 5: data minimization.** Results contain only metadata needed to answer the question: no blob or layer
@@ -406,7 +430,8 @@ or reason over without treating them as instructions.
 **Layer 6: accountability.** Each call produces an audit record with the identity, capability, outcome, result count
 and latency (argument values are not logged by default). Per-capability metrics are exposed through the existing
 metrics extension, and audit records can optionally be sent to the existing events extension sinks (HTTP or NATS)
-for integration with SIEM tooling.
+for integration with SIEM tooling. These destinations are set only in operator configuration; nothing in an MCP
+request can add or change them.
 
 ### Operator controls
 
@@ -487,6 +512,10 @@ For production registries, the proposal recommends and documents:
   capability; the MCP access policy and capability allow/deny lists are enforced; anonymous behavior follows the
   `allowAnonymous` setting.
 - Limit tests: rate, concurrency and cost budgets reject excess calls with a clear, machine-readable response.
+- Scan tests: a vulnerability capability called for an image without cached results returns "scan not yet available"
+  and does not start a scan.
+- Identity tests: callers using OIDC bearer tokens, distribution bearer tokens with and without a subject, and API
+  keys map to the expected identity for the access policy, limits and audit records.
 - Configuration tests: invalid combinations (for example MCP without search) fail validation; vulnerability
   capabilities are absent when scanning is disabled; the endpoint is discoverable only when built in and enabled.
 - Blackbox (BATS) tests: start zot with the extension, push test images, and call capabilities with an MCP client.
@@ -551,6 +580,8 @@ The feature is delivered in small, independently reviewable PRs after this propo
 4. Should usage limits be shared across instances in cluster deployments, and if so, through which mechanism?
 5. Is the initial capability catalog the right starting set, and are the proposed cost classes reasonable?
 6. Should audit records always be emitted to event sinks when the events extension is enabled, or remain opt-in?
+7. Should distribution-spec bearer-token callers be supported in the first phase through their `sub` claim, or
+   deferred to a later phase?
 
 ## Related
 
@@ -567,5 +598,6 @@ The feature is delivered in small, independently reviewable PRs after this propo
 [issue-4826]: https://github.com/project-zot/zot/issues/4826
 [issue-3164]: https://github.com/project-zot/zot/issues/3164
 [pr-3165]: https://github.com/project-zot/zot/pull/3165
+[pr-3166]: https://github.com/project-zot/zot/pull/3166
 [pr-4708]: https://github.com/project-zot/zot/pull/4708
 [issue-4548]: https://github.com/project-zot/zot/issues/4548
