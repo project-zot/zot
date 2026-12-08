@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -29,6 +30,8 @@ type Collector struct {
 	Client       *monitoring.MetricsClient
 	MetricsDesc  map[string]*prometheus.Desc // all known metrics descriptions
 	invalidChars *regexp.Regexp
+	log          log.Logger
+	skipped      *sync.Map // metrics already reported as skipped
 }
 
 // Describe implements prometheus.Collector interface.
@@ -51,37 +54,31 @@ func (zc Collector) Collect(ch chan<- prometheus.Metric) {
 
 	for _, g := range metrics.Gauges {
 		name := zc.invalidChars.ReplaceAllLiteralString(g.Name, "_")
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.GaugeValue, g.Value, g.LabelValues...)
+		zc.send(ch, g.Name, name, prometheus.GaugeValue, g.Value, g.LabelValues...)
 	}
 
 	for _, c := range metrics.Counters {
 		name := zc.invalidChars.ReplaceAllLiteralString(c.Name, "_")
 		name += "_total"
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.CounterValue, float64(c.Count), c.LabelValues...)
+		zc.send(ch, c.Name, name, prometheus.CounterValue, float64(c.Count), c.LabelValues...)
 	}
 
 	for _, summary := range metrics.Summaries {
 		mname := zc.invalidChars.ReplaceAllLiteralString(summary.Name, "_")
 		name := mname + "_count"
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.CounterValue, float64(summary.Count), summary.LabelValues...)
+		zc.send(ch, summary.Name, name, prometheus.CounterValue, float64(summary.Count), summary.LabelValues...)
 
 		name = mname + "_sum"
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.CounterValue, summary.Sum, summary.LabelValues...)
+		zc.send(ch, summary.Name, name, prometheus.CounterValue, summary.Sum, summary.LabelValues...)
 	}
 
 	for _, h := range metrics.Histograms {
 		mname := zc.invalidChars.ReplaceAllLiteralString(h.Name, "_")
 		name := mname + "_count"
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.CounterValue, float64(h.Count), h.LabelValues...)
+		zc.send(ch, h.Name, name, prometheus.CounterValue, float64(h.Count), h.LabelValues...)
 
 		name = mname + "_sum"
-		ch <- prometheus.MustNewConstMetric(
-			zc.MetricsDesc[name], prometheus.CounterValue, h.Sum, h.LabelValues...)
+		zc.send(ch, h.Name, name, prometheus.CounterValue, h.Sum, h.LabelValues...)
 
 		if h.Buckets != nil {
 			for _, fvalue := range monitoring.GetBuckets(h.Name) {
@@ -93,11 +90,46 @@ func (zc Collector) Collect(ch chan<- prometheus.Metric) {
 				}
 
 				name = mname + "_bucket"
-				ch <- prometheus.MustNewConstMetric(
-					zc.MetricsDesc[name], prometheus.CounterValue, float64(h.Buckets[svalue]), append(h.LabelValues, svalue)...)
+				zc.send(ch, h.Name, name, prometheus.CounterValue, float64(h.Buckets[svalue]),
+					append(h.LabelValues, svalue)...)
 			}
 		}
 	}
+}
+
+// send emits a metric received from the zot server, skipping the ones zxp
+// cannot describe so that they do not fail the whole scrape.
+func (zc Collector) send(ch chan<- prometheus.Metric, metricName, name string, valueType prometheus.ValueType,
+	value float64, labelValues ...string,
+) {
+	desc, ok := zc.MetricsDesc[name]
+	if !ok {
+		if zc.firstSkip(metricName) {
+			zc.log.Warn().Str("metric", metricName).
+				Msg("skipping metric unknown to zxp, the zot server may be a newer version")
+		}
+
+		return
+	}
+
+	metric, err := prometheus.NewConstMetric(desc, valueType, value, labelValues...)
+	if err != nil {
+		if zc.firstSkip(metricName) {
+			zc.log.Warn().Err(err).Str("metric", metricName).
+				Msg("skipping metric, zxp and the zot server may be different versions")
+		}
+
+		return
+	}
+
+	ch <- metric
+}
+
+// firstSkip reports whether a metric is skipped for the first time.
+func (zc Collector) firstSkip(metricName string) bool {
+	_, seen := zc.skipped.LoadOrStore(metricName, struct{}{})
+
+	return !seen
 }
 
 func panicOnDuplicateMetricName(m map[string]*prometheus.Desc, name string, log log.Logger) {
@@ -183,6 +215,8 @@ func GetCollector(c *Controller) *Collector {
 		Client:       monitoring.NewMetricsClient(cfg, c.Log),
 		MetricsDesc:  MetricsDesc,
 		invalidChars: invalidChars,
+		log:          c.Log,
+		skipped:      &sync.Map{},
 	}
 }
 
