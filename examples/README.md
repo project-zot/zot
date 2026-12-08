@@ -1309,6 +1309,12 @@ Beside filesystem storage backend, zot also supports S3 storage backend, check b
 
 For an s3 zot configuration with multiple storage drivers see: [s3-config](config-s3.json).
 
+Synchronous S3 storage operations (metadata reads/writes, listing, copy/move, and
+deletion) have a five-minute deadline, including SDK retries. A stalled request
+fails instead of indefinitely holding the image store lock. Upload finalization
+and internal dedupe snapshot transfers are also bounded. This deadline does not
+limit client upload/download streams or repository walks.
+
 zot also supports different storage drivers for each subpath.
 
 ### Azure Blob Storage
