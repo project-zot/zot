@@ -1,7 +1,9 @@
 name: "Check binary size increase"
 on:
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - 'support/**'
 
 permissions: read-all
 
@@ -18,10 +20,12 @@ jobs:
         with:
           make-targets: binary-minimal bench cli
           upload-artifact: "false"
-      - name: Checkout zot (main branch)
+      - name: Checkout base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          mkdir -p $GITHUB_WORKSPACE/zot_main
-          git clone https://github.com/project-zot/zot zot_main/
+          mkdir -p "$GITHUB_WORKSPACE/zot_main"
+          git clone --branch "$BASE_REF" --single-branch https://github.com/project-zot/zot "$GITHUB_WORKSPACE/zot_main"
       - name: Check if zot-minimal binary increased with more than 1%
         run: |
           PR_BIN="$GITHUB_WORKSPACE/bin/zot-linux-amd64-minimal"
@@ -30,21 +34,21 @@ jobs:
           echo "PR binary (already built): $PR_BIN"
           BINSIZE=$(stat -c%s "$PR_BIN")
 
-          echo "Building zot-minimal on main branch"
+          echo "Building zot-minimal on base branch"
           make -C "$GITHUB_WORKSPACE/zot_main" binary-minimal
           BINSIZE_MAIN=$(stat -c%s "$MAIN_BIN")
 
           echo "PR binary size: $BINSIZE Bytes"
-          echo "main branch binary size: $BINSIZE_MAIN Bytes"
+          echo "base branch binary size: $BINSIZE_MAIN Bytes"
           [[ $BINSIZE -eq $BINSIZE_MAIN ]] && echo "zot-minimal binary size is not affected by PR" && exit 0
 
           if [[ $BINSIZE -gt $BINSIZE_MAIN ]]; then \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE-$BINSIZE_MAIN)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zot minimal binary increased by $PERCENTAGE% comparing with main"; \
+            echo "zot minimal binary increased by $PERCENTAGE% comparing with the base branch"; \
             if ((`bc <<< "$PERCENTAGE>=1.0"`)); then exit 1; fi; \
           else \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE_MAIN-$BINSIZE)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zot minimal binary decreased by $PERCENTAGE% comparing with main"; \
+            echo "zot minimal binary decreased by $PERCENTAGE% comparing with the base branch"; \
           fi
       - if: always()
         name: Check if zb binary increased with more than 1%
@@ -55,21 +59,21 @@ jobs:
           echo "PR binary (already built): $PR_BIN"
           BINSIZE=$(stat -c%s "$PR_BIN")
 
-          echo "Building zb on main branch"
+          echo "Building zb on base branch"
           make -C "$GITHUB_WORKSPACE/zot_main" bench
           BINSIZE_MAIN=$(stat -c%s "$MAIN_BIN")
 
           echo "PR binary size: $BINSIZE Bytes"
-          echo "main branch binary size: $BINSIZE_MAIN Bytes"
+          echo "base branch binary size: $BINSIZE_MAIN Bytes"
           [[ $BINSIZE -eq $BINSIZE_MAIN ]] && echo "zb binary size is not affected by PR" && exit 0
 
           if [[ $BINSIZE -gt $BINSIZE_MAIN ]]; then \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE-$BINSIZE_MAIN)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zb binary increased by $PERCENTAGE% comparing with main"; \
+            echo "zb binary increased by $PERCENTAGE% comparing with the base branch"; \
             if ((`bc <<< "$PERCENTAGE>=1.0"`)); then exit 1; fi; \
           else \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE_MAIN-$BINSIZE)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zb binary decreased by $PERCENTAGE% comparing with main"; \
+            echo "zb binary decreased by $PERCENTAGE% comparing with the base branch"; \
           fi
       - if: always()
         name: Check if zli binary increased with more than 1%
@@ -80,19 +84,19 @@ jobs:
           echo "PR binary (already built): $PR_BIN"
           BINSIZE=$(stat -c%s "$PR_BIN")
 
-          echo "Building zli on main branch"
+          echo "Building zli on base branch"
           make -C "$GITHUB_WORKSPACE/zot_main" cli
           BINSIZE_MAIN=$(stat -c%s "$MAIN_BIN")
 
           echo "PR binary size: $BINSIZE Bytes"
-          echo "main branch binary size: $BINSIZE_MAIN Bytes"
+          echo "base branch binary size: $BINSIZE_MAIN Bytes"
           [[ $BINSIZE -eq $BINSIZE_MAIN ]] && echo "zli binary size is not affected by PR" && exit 0
 
           if [[ $BINSIZE -gt $BINSIZE_MAIN ]]; then \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE-$BINSIZE_MAIN)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zli binary increased by $PERCENTAGE% comparing with main"; \
+            echo "zli binary increased by $PERCENTAGE% comparing with the base branch"; \
             if ((`bc <<< "$PERCENTAGE>=1.0"`)); then exit 1; fi; \
           else \
             PERCENTAGE=$(printf '%.*f\n' 2 $(echo "scale=2; (($BINSIZE_MAIN-$BINSIZE)*100)/$BINSIZE_MAIN" | bc)); \
-            echo "zli binary decreased by $PERCENTAGE% comparing with main"; \
+            echo "zli binary decreased by $PERCENTAGE% comparing with the base branch"; \
           fi

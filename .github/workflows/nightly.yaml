@@ -15,6 +15,7 @@ permissions: read-all
 #  to achieve a long-running sustained load on the system. The system is expected to perform well without errors and return performance data after the test.
 #  4. run zot with local storage and run the full zb test suite against it with 20x the requests of the quick, per-push
 #  benchmark in benchmark.yaml (same concurrency), to catch performance regressions that only show up under sustained load.
+#  The benchmark job runs on main. A manual run on a support branch skips it.
 jobs:
   build-binaries:
     name: Build binaries
@@ -182,6 +183,7 @@ jobs:
           exit 1
 
   long-running-benchmark:
+    if: github.ref == 'refs/heads/main'
     name: Long-running zb benchmark (local storage)
     needs: build-binaries
     runs-on: cncf-ubuntu-16-64-x86
@@ -213,6 +215,7 @@ jobs:
         uses: ./.github/actions/restore-benchmark-baseline
         with:
           workflow: nightly.yaml
+          head-branch: main
           artifact-name: benchmark-baseline-longrunning
       - name: Store benchmark result
         if: steps.bench.outcome == 'success'

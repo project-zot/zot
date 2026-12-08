@@ -3,8 +3,11 @@ on:
   push:
     branches:
       - main
+      - 'support/**'
   pull_request:
-    branches: [main]
+    branches:
+      - main
+      - 'support/**'
   release:
     types:
       - published
@@ -280,11 +283,30 @@ jobs:
           path: logs-src-ips-${{ matrix.backend }}.zip
           if-no-files-found: error
 
+      - name: Name the benchmark baseline
+        id: baseline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          # On release, ref_name is the tag. The baseline belongs to the branch the release targeted.
+          TARGET: ${{ github.event.release.target_commitish }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            branch="$BASE_REF"
+          elif [ "$EVENT_NAME" = "release" ]; then
+            branch="${TARGET#refs/heads/}"
+          else
+            branch="$REF_NAME"
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "slug=${branch//\//-}" >> "$GITHUB_OUTPUT"
       - name: Download previous benchmark data
         uses: ./.github/actions/restore-benchmark-baseline
         with:
           workflow: cluster.yaml
-          artifact-name: benchmark-baseline-cluster-${{ matrix.backend }}
+          head-branch: ${{ steps.baseline.outputs.branch }}
+          artifact-name: ${{ steps.baseline.outputs.branch == 'main' && format('benchmark-baseline-cluster-{0}', matrix.backend) || format('benchmark-baseline-cluster-{0}-{1}', matrix.backend, steps.baseline.outputs.slug) }}
       # Run `github-action-benchmark` action
       - name: Store benchmark result
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1.22.2
@@ -300,10 +322,10 @@ jobs:
           # Show data in the job summary
           summary-always: true
       - name: Upload benchmark baseline
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/support/'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: benchmark-baseline-cluster-${{ matrix.backend }}
+          name: ${{ steps.baseline.outputs.branch == 'main' && format('benchmark-baseline-cluster-{0}', matrix.backend) || format('benchmark-baseline-cluster-{0}-{1}', matrix.backend, steps.baseline.outputs.slug) }}
           path: ./cache/benchmark-data.json
           if-no-files-found: error
           overwrite: true

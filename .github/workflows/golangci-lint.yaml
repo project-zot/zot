@@ -5,6 +5,7 @@ on:
       - v*
     branches:
       - main
+      - 'support/**'
   pull_request:
 permissions:
   contents: read

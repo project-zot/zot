@@ -9,6 +9,7 @@ on:
   push:
     branches:
       - main
+      - 'support/**'
 
 permissions: read-all
 

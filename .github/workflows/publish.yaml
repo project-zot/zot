@@ -4,6 +4,11 @@ on:
       - published
 name: Publish OCI images
 
+# latest, nonroot, and the Helm chart follow the default branch. Publish a
+# support release with that branch as the target so target_commitish is not main.
+env:
+  FLOATING_TAGS: ${{ (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main') && 'true' || 'false' }}
+
 permissions: read-all
 
 jobs:
@@ -52,7 +57,7 @@ jobs:
             BASE_IMAGE=${{ env.BASE_IMAGE }}
             NONROOT_BUILD_ONLY=${{ env.NONROOT_BUILD_ONLY }}
           url: docker://ghcr.io/${{ github.repository_owner }}
-          tags: ${{ github.event.release.tag_name }} latest
+          tags: ${{ github.event.release.tag_name }}${{ env.FLOATING_TAGS == 'true' && ' latest' || '' }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push zot-minimal container image
@@ -70,7 +75,7 @@ jobs:
             BASE_IMAGE=${{ env.BASE_IMAGE }}
             NONROOT_BUILD_ONLY=${{ env.NONROOT_BUILD_ONLY }}
           url: docker://ghcr.io/${{ github.repository_owner }}
-          tags: ${{ github.event.release.tag_name }} latest
+          tags: ${{ github.event.release.tag_name }}${{ env.FLOATING_TAGS == 'true' && ' latest' || '' }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push zot-exporter container image
@@ -86,7 +91,7 @@ jobs:
             REPO_NAME=zxp-${{ matrix.os }}-${{ matrix.arch }}
             BASE_IMAGE=${{ env.BASE_IMAGE }}
           url: docker://ghcr.io/${{ github.repository_owner }}
-          tags: ${{ github.event.release.tag_name }} latest
+          tags: ${{ github.event.release.tag_name }}${{ env.FLOATING_TAGS == 'true' && ' latest' || '' }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push zb container image
@@ -102,7 +107,7 @@ jobs:
             REPO_NAME=zb-${{ matrix.os }}-${{ matrix.arch }}
             BASE_IMAGE=${{ env.BASE_IMAGE }}
           url: docker://ghcr.io/${{ github.repository_owner }}
-          tags: ${{ github.event.release.tag_name }} latest
+          tags: ${{ github.event.release.tag_name }}${{ env.FLOATING_TAGS == 'true' && ' latest' || '' }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag nonroot images on the existing repositories
@@ -122,14 +127,16 @@ jobs:
             "ghcr.io/${owner}/zot-nonroot-${osarch}:${tag}" \
             "ghcr.io/${owner}/zot-${osarch}:${tag}-nonroot"
           /tmp/regctl image copy \
-            "ghcr.io/${owner}/zot-nonroot-${osarch}:${tag}" \
-            "ghcr.io/${owner}/zot-${osarch}:nonroot"
-          /tmp/regctl image copy \
             "ghcr.io/${owner}/zot-minimal-nonroot-${osarch}:${tag}" \
             "ghcr.io/${owner}/zot-minimal-${osarch}:${tag}-nonroot"
-          /tmp/regctl image copy \
-            "ghcr.io/${owner}/zot-minimal-nonroot-${osarch}:${tag}" \
-            "ghcr.io/${owner}/zot-minimal-${osarch}:nonroot"
+          if [ "$FLOATING_TAGS" = "true" ]; then
+            /tmp/regctl image copy \
+              "ghcr.io/${owner}/zot-nonroot-${osarch}:${tag}" \
+              "ghcr.io/${owner}/zot-${osarch}:nonroot"
+            /tmp/regctl image copy \
+              "ghcr.io/${owner}/zot-minimal-nonroot-${osarch}:${tag}" \
+              "ghcr.io/${owner}/zot-minimal-${osarch}:nonroot"
+          fi
 
   push-multiarch-image:
     name: Push multiarch OCI images to GitHub Packages
@@ -172,10 +179,16 @@ jobs:
           export PATH=${PATH}:${GITHUB_WORKSPACE}/hack/tools/bin
           if [ "${{ matrix.nonroot }}" = "true" ]; then
             source_tag="${GITHUB_EVENT_RELEASE_TAG_NAME}-nonroot"
-            dest_tags="${GITHUB_EVENT_RELEASE_TAG_NAME}-nonroot nonroot"
+            dest_tags="${GITHUB_EVENT_RELEASE_TAG_NAME}-nonroot"
+            if [ "$FLOATING_TAGS" = "true" ]; then
+              dest_tags="${dest_tags} nonroot"
+            fi
           else
             source_tag="${GITHUB_EVENT_RELEASE_TAG_NAME}"
-            dest_tags="${GITHUB_EVENT_RELEASE_TAG_NAME} latest"
+            dest_tags="${GITHUB_EVENT_RELEASE_TAG_NAME}"
+            if [ "$FLOATING_TAGS" = "true" ]; then
+              dest_tags="${dest_tags} latest"
+            fi
           fi
           ./scripts/build_multiarch_image.sh --registry ghcr.io/${GITHUB_REPOSITORY_OWNER} \
             --source-tag "${source_tag}" \
@@ -499,7 +512,7 @@ jobs:
           category: zot-minimal-multiarch-nonroot
 
   update-helm-chart:
-    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') }}
+    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') && (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main') }}
     needs: push-multiarch-image
     name: Update Helm Chart
     permissions:
