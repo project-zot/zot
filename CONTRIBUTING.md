@@ -101,87 +101,30 @@ Please submit a PR broken down into small changes bit by bit. A PR consisting of
 a lot features and code changes may be hard to review. It is recommended to
 submit PRs in an incremental fashion.
 
-### Maintenance-first changes
+### Main-first changes and backports
 
-Target contributor PRs at `support/v2.1.x`. After a PR merges there, the
-[backport workflow](.github/workflows/backport.yaml) automatically opens a PR
-to `main` using [Backport Action](https://github.com/korthout/backport-action).
-No label is required, and the generated PR still needs normal review and CI.
-Dependabot updates also target the support branch.
-Use squash or rebase merges for support PRs, retaining conventional commit
-messages and DCO sign-offs in the commits that will be cherry-picked.
-Do not name a support PR's source branch `main`, even in a fork: Backport Action
-excludes targets matching that name. The `Backport source branch check` rejects
-these PRs; rename the branch and open a replacement PR before merging.
+Target PRs at `main` by default. To also copy a change to `support/v2.1.x`, add
+the `support/v2.1.x` label before or after merging. A fix may instead target
+`support/v2.1.x` directly; add the `main` label to copy it to `main`. Unlabeled
+PRs stay on the branch they were merged into.
 
-The [maintenance branch check](.github/workflows/maintenance-branch.yaml) rejects
-PRs to `main` whose patches have not appeared on `support/v2.1.x`. A weekly or
-manual run checks the reverse direction for support changes still missing from
-`main`. It compares zero-context patches rather than commit SHAs, preserves
-whitespace, and recognizes groups of target commits represented by a source
-squash. Ordinary cherry-picks and reordered independent edits do not look like
-missing changes. Changes already reachable from a PR's base and clean
-update-branch merges are excluded; merge-only resolutions are still checked.
-Merge patches exclude imported base changes by merging both compared trees onto
-the supplied base, preserving target edits in content conflicts. Grouped
-comparisons try their original patches first, then the same base normalization.
-Ordinary commits use their own first-parent patches.
-Normalization errors fail the check rather than accepting an incomplete comparison.
-Empty commits are ignored. Conflict resolutions that change a patch need maintainer review;
-the check will fail until an equivalent patch exists on the source branch.
+After merge, the [backport workflow](.github/workflows/backport.yaml) opens a PR
+to the other branch with [Backport Action](https://github.com/korthout/backport-action).
+Generated PRs carry the `automated-backport` label, which stops them from being
+copied back when merged; do not remove it. They need normal review, CI, and DCO
+checks and are not merged automatically.
 
-Changes intended only for `main` may target it directly. A maintainer with
-repository write, maintain, or admin permission must apply the `main-only` label
-to approve the exception. The workflow checks the latest label application and
-the approver's current repository permission before bypassing patch comparison;
-label changes rerun the check. Normal review, CI, and DCO requirements still
-apply. These PRs are not automatically copied to support. Weekly and manual
-support-to-main audits still run without exceptions.
+- Use squash or rebase merges, keeping conventional commit messages and DCO
+  sign-offs in the commits that will be cherry-picked.
+- Do not name your source branch after the backport destination, even in a
+  fork: Backport Action skips a target with the same name, and the workflow
+  fails instead of opening a PR.
+- If the backport fails, for example on a merge conflict, the failure is
+  reported on the original PR. Port the change manually and add
+  `automated-backport` to that PR.
 
-The Marketplace Maintenance Branch Checker is not used because it compares
-commit ancestry and would report cherry-picked changes as missing.
-
-Maintainers must configure the following before enabling the workflow:
-
-1. Install the workflows and maintenance check on `main`, then install them on
-   `support/v2.1.x`. This initial rollout is manual. The target branch is set
-   directly in the backport workflow; no `.backportrc.json` is needed.
-2. Create a dedicated GitHub App with repository permissions **Contents: read
-   and write**, **Pull requests: read and write**, and **Workflows: read and
-   write**. Metadata read access is implicit. No Actions, administration, or
-   organization permissions are needed. Disable webhooks; the workflow handles
-   the merge events. Install the App only on `project-zot/zot`.
-3. Set the repository Actions variable `BACKPORT_APP_ID` to the App ID and the
-   Actions secret `BACKPORT_APP_PRIVATE_KEY` to its generated PEM private key.
-   No PAT or separate bot account is needed. The workflow requests a token
-   scoped to the current repository and the permissions above. It expires
-   after one hour and is revoked at job completion. App-created PRs trigger CI.
-   Workflows write access is needed to backport workflow changes, including
-   Dependabot action updates.
-4. Protect the App private key like a long-lived credential: rotate it,
-   require maintainer review for workflow changes, and do not grant the App
-   bypass access to either branch's protections. The App's token still has
-   repository-wide contents write access, not just access to backport branches.
-5. Require the `Maintenance branch check` status on `main` through branch
-   protection or a ruleset. Adding the workflow alone does not prevent merges.
-   Require `Backport source branch check` on `support/v2.1.x` as well.
-   Create the `main-only` label for maintainer-approved direct-to-main changes.
-   Build, test, and DCO workflows also run on support branches. Before requiring
-   any additional CI status on support PRs, ensure its workflow triggers for
-   `support/**`. Retain the normal required CI checks on both branches.
-
-Backport failures, including merge conflicts, fail the workflow and are reported
-on the source PR. Resolve them manually and submit the corrected backport for
-review; never automatically merge conflict resolutions.
-
-Do not delete `support/v2.1.x` while backports are outstanding. Before recreating
-it from `main`, merge pending backport PRs, run the maintenance check, and verify
-that both branch trees are identical. Checks fail if the support branch is
-absent. Preserve these workflow files and configuration when recreating it.
-
-To test the maintenance and source-branch checks locally, run
-`bash test/scripts/check_maintenance_branch_test.sh` and
-`bash test/scripts/check_main_only_exception_test.sh`.
+See the [backport behavior reference](docs/backports.md) for every label and
+event combination, with examples.
 
 ## Develop, Build and Test
 

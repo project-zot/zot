@@ -1,11 +1,13 @@
-name: Backport support changes to main
+name: Backport merged changes
 
 on:
   pull_request_target:
     branches:
+      - main
       - support/v2.1.x
     types:
       - closed
+      - labeled
 
 permissions:
   contents: read
@@ -16,9 +18,32 @@ concurrency:
 
 jobs:
   backport:
-    if: github.event.pull_request.merged == true
+    if: >-
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'automated-backport') &&
+      (
+        (github.event.pull_request.base.ref == 'main' &&
+         contains(github.event.pull_request.labels.*.name, 'support/v2.1.x') &&
+         (github.event.action == 'closed' || github.event.label.name == 'support/v2.1.x')) ||
+        (github.event.pull_request.base.ref == 'support/v2.1.x' &&
+         contains(github.event.pull_request.labels.*.name, 'main') &&
+         (github.event.action == 'closed' || github.event.label.name == 'main'))
+      )
     runs-on: ubuntu-latest
+    env:
+      TARGET_BRANCH: ${{ github.event.pull_request.base.ref == 'main' && 'support/v2.1.x' || 'main' }}
     steps:
+      # Inline on purpose: the workflow file always comes from main, but
+      # anything run from the checkout below comes from the base branch and
+      # would execute with the App's write token before main reviewed it.
+      - name: Check source branch name
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_REF" = "$TARGET_BRANCH" ]; then
+            echo "::error::Source branch name matches backport target $TARGET_BRANCH; Backport Action excludes it, including for fork branches. Port this change manually."
+            exit 1
+          fi
       - name: Check GitHub App configuration
         env:
           APP_ID: ${{ vars.BACKPORT_APP_ID }}
@@ -42,14 +67,10 @@ jobs:
       - name: Checkout trusted base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/${{ github.event.pull_request.base.ref }}
           token: ${{ steps.app-token.outputs.token }}
           # The backport action uses checkout's credentials for git push.
           persist-credentials: true
-      - name: Check source branch name
-        env:
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: bash scripts/check_backport_branch.sh "$HEAD_REF"
       - name: Identify GitHub App committer
         id: committer
         env:
@@ -59,13 +80,14 @@ jobs:
           user_id=$(gh api "users/${APP_SLUG}[bot]" --jq '.id')
           echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
           echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
-      - name: Open backport PR to main
+      - name: Open backport PR to ${{ env.TARGET_BRANCH }}
         id: backport
         uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
         with:
           github_token: ${{ steps.app-token.outputs.token }}
-          target_branches: main
+          target_branches: ${{ env.TARGET_BRANCH }}
           label_pattern: ''
+          add_labels: automated-backport
           copy_requested_reviewers: true
           auto_merge_enabled: false
           git_committer_name: ${{ steps.committer.outputs.name }}
@@ -73,5 +95,5 @@ jobs:
       - name: Require a successful backport
         if: steps.backport.outputs.was_successful != 'true'
         run: |
-          echo "::error::Backport to main failed; inspect the action logs and source PR comments."
+          echo "::error::Backport to $TARGET_BRANCH failed; inspect the action logs and source PR comments."
           exit 1
