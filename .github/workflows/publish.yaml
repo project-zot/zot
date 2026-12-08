@@ -4,8 +4,9 @@ on:
       - published
 name: Publish OCI images
 
-# latest, nonroot, and the Helm chart follow the default branch. Publish a
-# support release with that branch as the target so target_commitish is not main.
+# latest and nonroot follow the default branch. The Helm chart update goes to the
+# helm-charts branch with the same name as the release target (main or support/**).
+# Publish a support release with that branch as the target.
 env:
   FLOATING_TAGS: ${{ (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main') && 'true' || 'false' }}
 
@@ -512,7 +513,7 @@ jobs:
           category: zot-minimal-multiarch-nonroot
 
   update-helm-chart:
-    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') && (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') && (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main' || startsWith(github.event.release.target_commitish, 'support/') || startsWith(github.event.release.target_commitish, 'refs/heads/support/')) }}
     needs: push-multiarch-image
     name: Update Helm Chart
     permissions:
@@ -525,6 +526,12 @@ jobs:
           ref: main
           fetch-depth: '0'
           persist-credentials: false
+
+      - name: Resolve helm-charts branch
+        id: helm-branch
+        env:
+          TARGET: ${{ github.event.release.target_commitish }}
+        run: echo "branch=${TARGET#refs/heads/}" >> "$GITHUB_OUTPUT"
 
       - name: Generate helm-charts token
         id: helm-app-token
@@ -539,7 +546,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: project-zot/helm-charts
-          ref: main
+          ref: ${{ steps.helm-branch.outputs.branch }}
           fetch-depth: '0'
           token: ${{ steps.helm-app-token.outputs.token }}
           path: ./helm-charts
@@ -574,7 +581,7 @@ jobs:
         with:
           commit_message: 'build: automated update of Helm Chart'
           repo: project-zot/helm-charts
-          branch: main
+          branch: ${{ steps.helm-branch.outputs.branch }}
           repository: helm-charts
           file_pattern: 'charts/zot/Chart.yaml charts/zot/values.yaml'
         env:
