@@ -66,26 +66,244 @@ Example scenarios:
 
 ## Proposed design
 
-### 1) Capabilities exposed to agents
+### 1) Tools exposed to agents
 
-The initial catalog is small, task-oriented and read-only. Each capability is backed by data zot already serves through
-its search extension. Capabilities that depend on vulnerability scanning are offered only when scanning is enabled, and
-they return only results from completed background scans.
+Each capability is exposed as one MCP tool. The initial set has ten tools; all are read-only and task oriented, and each
+is backed by a query that zot's search extension already serves. Tools that depend on vulnerability scanning are offered
+only when scanning is enabled, and they return only results from completed background scans.
 
-| Capability | Answers | Relative cost |
-|---|---|---|
-| Search images and repositories | "Do we have a Redis image?" | Low |
-| Describe a repository | "What tags exist for `team/api`, and when were they pushed?" | Low |
-| Describe an image | "Which platforms, size, labels and signatures does `nginx:1.27` have?" | Low |
-| List vulnerabilities in an image | "What critical CVEs are in `app:1.5`?" | Medium |
-| Compare vulnerabilities between images | "What does `app:1.5` add compared to `app:1.4`?" | Medium |
-| Find images affected by a vulnerability | "Which images contain CVE-2026-1234?" | High |
-| Find tags that fix a vulnerability | "Which tag of `team/api` no longer has CVE-2026-1234?" | High |
-| Image lineage (base and derived images) | "What is built on `alpine:3.20`?" | Medium |
-| Supply-chain artifacts (referrers) | "Is this image signed? Does it have an SBOM?" | Low |
+| # | Tool | Answers | Cost | Enabled by default |
+|---|---|---|---|---|
+| 1 | `search_images` | "Do we have a Redis image?" | Low | Yes |
+| 2 | `get_repository` | "What tags exist for `team/api`?" | Low | Yes |
+| 3 | `get_image` | "What platforms and labels does `nginx:1.27` have?" | Low | Yes |
+| 4 | `list_referrers` | "Is this image signed? Does it have an SBOM?" | Low | Yes |
+| 5 | `list_image_vulnerabilities` | "What critical CVEs are in `app:1.5`?" | Medium | Yes |
+| 6 | `compare_image_vulnerabilities` | "What does `app:1.5` add over `app:1.4`?" | Medium | Yes |
+| 7 | `list_base_images` | "What is `app:1.5` built on?" | Medium | Yes |
+| 8 | `list_derived_images` | "What is built on `alpine:3.20`?" | Medium | Yes |
+| 9 | `find_images_by_vulnerability` | "Which images contain CVE-2026-1234?" | High | No |
+| 10 | `find_fixed_tags` | "Which `team/api` tag fixes CVE-2026-1234?" | High | No |
 
-The relative cost column drives the usage limits described in the [security model](#security-model). Exact names
-and parameters for each capability are left to implementation review.
+The cost class drives the usage limits described in the [security model](#security-model). Tool names, parameters and
+result fields below are proposed for review.
+
+**Conventions shared by all tools**
+
+- Every tool is annotated as read-only and idempotent (`readOnlyHint: true`, `idempotentHint: true`).
+- Image references use `repository:tag`, or `repository@digest` where noted.
+- `limit` is capped by the operator's `maxResults` setting. Results report a total and a `truncated` flag, so agents
+  know when more data exists instead of retrying.
+- Results are returned as structured JSON (`structuredContent`) plus a text copy for clients that only display text.
+- Invalid input, unknown images and inaccessible repositories return a tool error (`isError: true`) with a hint for the
+  next step. The message is the same whether a repository does not exist or the caller cannot read it.
+
+**Tool reference**
+
+Each tool maps to an operation that zot users can already perform today with `zli` or the zot API; the MCP extension
+exposes the same data to agents with the limits described in the [security model](#security-model).
+
+<table>
+  <thead>
+    <tr>
+      <th>Tool</th>
+      <th>Inputs</th>
+      <th>Returns</th>
+      <th>Equivalent <code>zli</code> command / zot API</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>search_images</code></td>
+      <td>
+        <code>query</code> (required): name or keyword<br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>Matching repositories with newest image, last update, platforms and size</td>
+      <td>
+        <code>zli search query redis</code><br>
+        GraphQL <code>GlobalSearch</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>get_repository</code></td>
+      <td>
+        <code>repository</code> (required)<br>
+        <code>limit</code>: maximum tags returned
+      </td>
+      <td>
+        Repository summary and its tags, each with digest, push time, size, signature status and vulnerability counts
+      </td>
+      <td>
+        <code>zli search query &quot;team/api:&quot;</code><br>
+        GraphQL <code>ExpandedRepoInfo</code><br>
+        REST <code>GET /v2/&lt;repo&gt;/tags/list</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>get_image</code></td>
+      <td>
+        <code>image</code> (required): <code>repository:tag</code>
+      </td>
+      <td>
+        Digest, media type, per-platform manifests, size, push time, annotations, signature status and vulnerability
+        counts
+      </td>
+      <td>
+        <code>zli image name nginx:1.27</code><br>
+        GraphQL <code>Image</code><br>
+        REST <code>GET /v2/&lt;repo&gt;/manifests/&lt;tag&gt;</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>list_referrers</code></td>
+      <td>
+        <code>image</code> (required): <code>repository:tag</code> or <code>repository@digest</code><br>
+        <code>artifact_types</code>: optional filter
+      </td>
+      <td>Signatures, SBOMs and attestations: artifact type, media type, digest, size and annotations</td>
+      <td>
+        <code>zli search subject nginx:1.27</code><br>
+        GraphQL <code>Referrers</code><br>
+        REST <code>GET /v2/&lt;repo&gt;/referrers/&lt;digest&gt;</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>list_image_vulnerabilities</code></td>
+      <td>
+        <code>image</code> (required): <code>repository:tag</code> or <code>repository@digest</code><br>
+        <code>severity</code>: <code>CRITICAL</code>, <code>HIGH</code>, <code>MEDIUM</code>, <code>LOW</code> or
+        <code>UNKNOWN</code><br>
+        <code>search</code>: CVE ID or title<br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>
+        Counts by severity; for each CVE its ID, severity, title and affected packages with installed and fixed versions
+      </td>
+      <td>
+        <code>zli cve list app:1.5</code><br>
+        GraphQL <code>CVEListForImage</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>compare_image_vulnerabilities</code></td>
+      <td>
+        <code>image</code> (required): image being evaluated<br>
+        <code>compared_to</code> (required): reference image<br>
+        <code>platform</code>: <code>os/arch</code><br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>
+        <code>introduced</code>: CVEs only in <code>image</code>; <code>resolved</code>: CVEs only in
+        <code>compared_to</code>
+      </td>
+      <td>
+        <code>zli cve diff app:1.5 app:1.4</code><br>
+        GraphQL <code>CVEDiffListForImages</code> (both directions)
+      </td>
+    </tr>
+    <tr>
+      <td><code>list_base_images</code></td>
+      <td>
+        <code>image</code> (required): <code>repository:tag</code><br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>Images this image is built on: repository, tag, digest, last update</td>
+      <td>
+        <code>zli image base app:1.5</code><br>
+        GraphQL <code>BaseImageList</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>list_derived_images</code></td>
+      <td>
+        <code>image</code> (required): <code>repository:tag</code><br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>Images built on this image: repository, tag, digest, last update</td>
+      <td>
+        <code>zli image derived alpine:3.20</code><br>
+        GraphQL <code>DerivedImageList</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>find_images_by_vulnerability</code></td>
+      <td>
+        <code>cve_id</code> (required)<br>
+        <code>platform</code>: <code>os/arch</code><br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>
+        Affected images: repository, tag, digest, last update; images without a completed scan are counted as
+        <code>not_scanned</code>
+      </td>
+      <td>
+        <code>zli cve affected CVE-2026-1234</code><br>
+        GraphQL <code>ImageListForCVE</code>
+      </td>
+    </tr>
+    <tr>
+      <td><code>find_fixed_tags</code></td>
+      <td>
+        <code>cve_id</code> (required)<br>
+        <code>repository</code> (required)<br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>Tags without the CVE, with digest and push time, newest first</td>
+      <td>
+        <code>zli cve fixed team/api CVE-2026-1234</code><br>
+        GraphQL <code>ImageListWithCVEFixed</code>
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+**Example**
+
+The entry for `list_image_vulnerabilities` in a `tools/list` response:
+
+```json
+{
+  "name": "list_image_vulnerabilities",
+  "title": "List image vulnerabilities",
+  "description": "List known vulnerabilities in one image. Use severity to narrow the results.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "image": { "type": "string", "description": "repository:tag or repository@digest" },
+      "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] },
+      "search": { "type": "string", "description": "Filter by CVE ID or title" },
+      "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+    },
+    "required": ["image"],
+    "additionalProperties": false
+  },
+  "annotations": { "readOnlyHint": true, "idempotentHint": true }
+}
+```
+
+A call and its result (`structuredContent`, shortened):
+
+```json
+{ "name": "list_image_vulnerabilities", "arguments": { "image": "team/api:1.5", "severity": "CRITICAL" } }
+```
+
+```json
+{
+  "image": "team/api:1.5",
+  "summary": { "total": 42, "critical": 1, "high": 6, "medium": 20, "low": 15 },
+  "vulnerabilities": [
+    {
+      "id": "CVE-2026-1234",
+      "severity": "CRITICAL",
+      "title": "Example title",
+      "packages": [{ "name": "openssl", "installed": "3.4.0", "fixed": "3.4.2" }]
+    }
+  ],
+  "total": 1,
+  "truncated": false
+}
+```
 
 ### 2) System context
 
@@ -447,8 +665,8 @@ Indicative configuration, illustrating the intended controls. Field names and de
         "allowAnonymous": false,
         "allowedGroups": ["ai-agents"]
       },
-      "capabilities": {
-        "deny": ["find-images-by-vulnerability"]
+      "tools": {
+        "deny": ["list_derived_images"]
       },
       "limits": {
         "requestsPerMinute": 60,
@@ -468,7 +686,7 @@ Indicative configuration, illustrating the intended controls. Field names and de
 | `enable` | off | Operator opt-in and kill switch |
 | `access.allowAnonymous` | `false` | Anonymous MCP access, independent of anonymous pull |
 | `access.allowedGroups` / `allowedUsers` | all authenticated users | Restrict who may use MCP |
-| `capabilities.allow` / `deny` | low- and medium-cost capabilities | Restrict what agents can ask |
+| `tools.allow` / `deny` | tools enabled by default (low and medium cost) | Restrict what agents can ask |
 | `limits.*` | conservative values | Bound rate, concurrency, cost and result size per identity |
 | `audit.events` | `false` | Forward audit records to configured event sinks |
 
