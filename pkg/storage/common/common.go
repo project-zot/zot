@@ -859,8 +859,14 @@ func GetReferrers(imgStore storageTypes.ImageStore, repo string, gdigest godiges
 	result := []ispec.Descriptor{}
 	seenDigests := make(map[godigest.Digest]struct{})
 
+	var subjects *SubjectCache
+
+	if cacher, ok := imgStore.(subjectCacher); ok {
+		subjects = cacher.SubjectCache()
+	}
+
 	// A subject is looked for in image manifests and image indexes only, so
-	// nothing else is read.
+	// nothing else is read, and neither is one known to refer to something else.
 	candidates := make([]ispec.Descriptor, 0, len(index.Manifests))
 
 	for _, descriptor := range index.Manifests {
@@ -876,9 +882,15 @@ func GetReferrers(imgStore storageTypes.ImageStore, repo string, gdigest godiges
 		// Mark as seen early to avoid processing duplicates
 		seenDigests[descriptor.Digest] = struct{}{}
 
-		if descriptor.MediaType == ispec.MediaTypeImageManifest || descriptor.MediaType == ispec.MediaTypeImageIndex {
-			candidates = append(candidates, descriptor)
+		if descriptor.MediaType != ispec.MediaTypeImageManifest && descriptor.MediaType != ispec.MediaTypeImageIndex {
+			continue
 		}
+
+		if subject, known := subjects.Get(descriptor.Digest); known && subject != gdigest {
+			continue
+		}
+
+		candidates = append(candidates, descriptor)
 	}
 
 	// skipUnreadable logs a blob that could not be read and reports whether the
@@ -921,6 +933,8 @@ func GetReferrers(imgStore storageTypes.ImageStore, repo string, gdigest godiges
 				return nilIndex, err
 			}
 
+			subjects.Put(descriptor.Digest, manifestContent.Subject)
+
 			if manifestContent.Subject == nil || manifestContent.Subject.Digest != gdigest {
 				continue
 			}
@@ -948,6 +962,8 @@ func GetReferrers(imgStore storageTypes.ImageStore, repo string, gdigest godiges
 
 				return nilIndex, err
 			}
+
+			subjects.Put(descriptor.Digest, indexContent.Subject)
 
 			if indexContent.Subject == nil || indexContent.Subject.Digest != gdigest {
 				continue
