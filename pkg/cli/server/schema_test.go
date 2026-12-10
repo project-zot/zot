@@ -93,3 +93,41 @@ func TestSchemaAllowsNullForPointerFields(t *testing.T) {
 		So(err, ShouldBeNil)
 	})
 }
+
+func TestSchemaContainsOTel(t *testing.T) {
+	Convey("generated schema describes extensions.otel", t, func() {
+		cmd := cli.NewServerRootCmd()
+		buf := bytes.NewBuffer(nil)
+
+		cmd.SetArgs([]string{"schema"})
+		cmd.SetOut(buf)
+
+		So(cmd.Execute(), ShouldBeNil)
+
+		var schemaDoc map[string]any
+		So(json.Unmarshal(buf.Bytes(), &schemaDoc), ShouldBeNil)
+
+		compiler := jsonschema.NewCompiler()
+		compiler.DefaultDraft(jsonschema.Draft7)
+		So(compiler.AddResource("zot://config-schema.json", schemaDoc), ShouldBeNil)
+
+		compiledSchema, err := compiler.Compile("zot://config-schema.json")
+		So(err, ShouldBeNil)
+
+		withRatio := func(ratio any) map[string]any {
+			return map[string]any{
+				"storage": map[string]any{"rootDirectory": "/tmp/zot"},
+				"http":    map[string]any{"address": "127.0.0.1", "port": "8080"},
+				"extensions": map[string]any{
+					"otel": map[string]any{
+						"enable": true,
+						"traces": map[string]any{"sampleRatio": ratio},
+					},
+				},
+			}
+		}
+
+		So(compiledSchema.Validate(withRatio(0.5)), ShouldBeNil)
+		So(compiledSchema.Validate(withRatio("high")), ShouldNotBeNil)
+	})
+}
