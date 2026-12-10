@@ -30,6 +30,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage/gcs"
 	"zotregistry.dev/zot/v2/pkg/storage/imagestore"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
+	"zotregistry.dev/zot/v2/pkg/storage/s3"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
@@ -2385,6 +2386,249 @@ func TestGetNextRepositoriesLastRepoProbe(t *testing.T) {
 			So(repos, ShouldResemble, []string{keepRepo})
 		})
 	})
+}
+
+// TestGetNextRepositoriesS3UnboundedSkipsValidateRepo locks the unbounded S3 catalog
+// path: repository markers come from the sorted flat Walk, so no per-directory List
+// (ValidateRepo) or Stat (catalog last probe) reaches the driver.
+func TestGetNextRepositoriesS3UnboundedSkipsValidateRepo(t *testing.T) {
+	Convey("GetNextRepositories uses the S3 flat Walk for unbounded catalogs", t, func() {
+		rootDir := path.Join(t.TempDir(), "zot")
+
+		objects := []string{
+			path.Join(rootDir, "demo/app/blobs/sha256/a"),
+			path.Join(rootDir, "demo/app/index.json"),
+			path.Join(rootDir, "demo/app/oci-layout"),
+			path.Join(rootDir, "demo/blobs/sha256/b"),
+			path.Join(rootDir, "demo/index.json"),
+			path.Join(rootDir, "demo/myblobs/index.json"),
+			path.Join(rootDir, "demo/myblobs/oci-layout"),
+			path.Join(rootDir, "demo/oci-layout"),
+			path.Join(rootDir, "demo/zeta/index.json"),
+			path.Join(rootDir, "demo/zeta/oci-layout"),
+			path.Join(rootDir, "fake/blobs/index.json"),
+			path.Join(rootDir, "fake/blobs/oci-layout"),
+			path.Join(rootDir, "fake/index.json"),
+			path.Join(rootDir, "fake/oci-layout"),
+			path.Join(rootDir, "org/group/app/index.json"),
+			path.Join(rootDir, "org/group/app/oci-layout"),
+			path.Join(rootDir, "org/team/index.json"),
+			path.Join(rootDir, "org/team/oci-layout"),
+			path.Join(rootDir, "_trivy/index.json"),
+			path.Join(rootDir, "_trivy/oci-layout"),
+		}
+
+		expectedAll := []string{
+			"demo",
+			"demo/app",
+			"demo/myblobs",
+			"demo/zeta",
+			"fake",
+			"org/group/app",
+			"org/team",
+		}
+
+		listCalls := 0
+		statCalls := 0
+		storeMock := newS3FlatWalkMock(rootDir, objects, &listCalls, &statCalls)
+		store := imagestore.NewImageStore(rootDir, "", false, false, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, s3.New(storeMock), nil, nil, nil)
+		So(store, ShouldNotBeNil)
+
+		acceptAll := func(_ string) (bool, error) { return true, nil }
+
+		Convey("a full catalog never calls ValidateRepo or probes last", func() {
+			listCalls = 0
+			statCalls = 0
+
+			repos, more, err := store.GetNextRepositories("", -1, acceptAll)
+			So(err, ShouldBeNil)
+			So(more, ShouldBeFalse)
+			So(repos, ShouldResemble, expectedAll)
+			So(listCalls, ShouldEqual, 0)
+			So(statCalls, ShouldEqual, 0)
+		})
+
+		Convey("last present in the emitted catalog resumes after it", func() {
+			listCalls = 0
+			statCalls = 0
+
+			repos, more, err := store.GetNextRepositories("demo", -1, acceptAll)
+			So(err, ShouldBeNil)
+			So(more, ShouldBeFalse)
+			So(repos, ShouldResemble, []string{
+				"demo/app",
+				"demo/myblobs",
+				"demo/zeta",
+				"fake",
+				"org/group/app",
+				"org/team",
+			})
+			So(listCalls, ShouldEqual, 0)
+			So(statCalls, ShouldEqual, 0)
+		})
+
+		Convey("last missing from the emitted catalog is placed lexically", func() {
+			listCalls = 0
+			statCalls = 0
+
+			repos, more, err := store.GetNextRepositories("demo/b", -1, acceptAll)
+			So(err, ShouldBeNil)
+			So(more, ShouldBeFalse)
+			So(repos, ShouldResemble, []string{
+				"demo/myblobs",
+				"demo/zeta",
+				"fake",
+				"org/group/app",
+				"org/team",
+			})
+			So(listCalls, ShouldEqual, 0)
+			So(statCalls, ShouldEqual, 0)
+		})
+
+		Convey("filter runs only for repositories after last", func() {
+			listCalls = 0
+			statCalls = 0
+			seen := make([]string, 0)
+
+			repos, more, err := store.GetNextRepositories("demo", -1,
+				func(repo string) (bool, error) {
+					seen = append(seen, repo)
+
+					return repo == "org/team", nil
+				})
+			So(err, ShouldBeNil)
+			So(more, ShouldBeFalse)
+			So(repos, ShouldResemble, []string{"org/team"})
+			So(seen, ShouldResemble, []string{
+				"demo/app",
+				"demo/myblobs",
+				"demo/zeta",
+				"fake",
+				"org/group/app",
+				"org/team",
+			})
+			So(listCalls, ShouldEqual, 0)
+			So(statCalls, ShouldEqual, 0)
+		})
+
+		Convey("a bounded S3 catalog still validates candidates", func() {
+			listCalls = 0
+			statCalls = 0
+
+			repos, more, err := store.GetNextRepositories("", 1, acceptAll)
+			So(err, ShouldBeNil)
+			So(more, ShouldBeTrue)
+			So(repos, ShouldResemble, []string{"demo"})
+			So(listCalls, ShouldBeGreaterThan, 0)
+		})
+	})
+}
+
+// newS3FlatWalkMock returns an S3 driver mock whose Walk emits the sorted object keys
+// (and the directories inferred from them) the same way the flat ListObjectsV2 walk
+// does. List still answers logical directory listings, so a ValidateRepo-based
+// enumeration also works, but its calls are counted.
+func newS3FlatWalkMock(rootDir string, objects []string, listCalls, statCalls *int) *mocks.StorageDriverMock {
+	children := map[string]map[string]struct{}{}
+
+	for _, object := range objects {
+		parts := strings.Split(strings.TrimPrefix(object, rootDir+"/"), "/")
+		for i := 1; i < len(parts); i++ {
+			parent := strings.Join(parts[:i], "/")
+			if children[parent] == nil {
+				children[parent] = map[string]struct{}{}
+			}
+
+			children[parent][parts[i]] = struct{}{}
+		}
+	}
+
+	return &mocks.StorageDriverMock{
+		ListFn: func(_ context.Context, listPath string) ([]string, error) {
+			*listCalls++
+
+			rel := strings.TrimPrefix(path.Clean(listPath), path.Clean(rootDir)+"/")
+			if rel == path.Clean(listPath) {
+				rel = ""
+			}
+
+			names := make([]string, 0, len(children[rel]))
+			for name := range children[rel] {
+				names = append(names, name)
+			}
+
+			sort.Strings(names)
+
+			return names, nil
+		},
+		StatFn: func(_ context.Context, _ string) (driver.FileInfo, error) {
+			*statCalls++
+
+			return mocks.FileInfoFile(10), nil
+		},
+		WalkFn: func(_ context.Context, _ string, walkFn driver.WalkFn,
+			_ ...func(*driver.WalkOptions),
+		) error {
+			sorted := append([]string(nil), objects...)
+			sort.Strings(sorted)
+
+			opened := map[string]struct{}{}
+			skipPrefix := ""
+
+			for _, object := range sorted {
+				if skipPrefix != "" {
+					if object == skipPrefix || strings.HasPrefix(object, skipPrefix+"/") {
+						continue
+					}
+
+					skipPrefix = ""
+				}
+
+				parts := strings.Split(strings.TrimPrefix(object, rootDir+"/"), "/")
+				current := rootDir
+
+				skipped := false
+
+				for i := 0; i < len(parts)-1; i++ {
+					current = path.Join(current, parts[i])
+					if _, ok := opened[current]; ok {
+						continue
+					}
+
+					opened[current] = struct{}{}
+					dirPath := current
+
+					if err := walkFn(&mocks.FileInfoMock{
+						IsDirFn: func() bool { return true },
+						PathFn:  func() string { return dirPath },
+					}); errors.Is(err, driver.ErrSkipDir) {
+						skipPrefix = dirPath
+						skipped = true
+
+						break
+					} else if err != nil {
+						return err
+					}
+				}
+
+				if skipped {
+					continue
+				}
+
+				objectPath := object
+
+				if err := walkFn(&mocks.FileInfoMock{
+					IsDirFn: func() bool { return false },
+					PathFn:  func() string { return objectPath },
+				}); err != nil && !errors.Is(err, driver.ErrSkipDir) {
+					return err
+				}
+			}
+
+			return nil
+		},
+	}
 }
 
 func TestGetNextRepositoryValidateRepoFailClosed(t *testing.T) {
