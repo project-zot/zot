@@ -104,12 +104,16 @@ submit PRs in an incremental fashion.
 ### Main-first changes and backports
 
 Target PRs at `main` by default. To also copy a change to `support/v2.1.x`, add
-the `support/v2.1.x` label before or after merging. A fix may instead target
-`support/v2.1.x` directly; add the `main` label to copy it to `main`. Unlabeled
-PRs stay on the branch they were merged into.
+the `support/v2.1.x` label. A fix may instead target `support/v2.1.x` directly;
+add the `main` label to copy it to `main`. Unlabeled PRs stay on the branch
+they were merged into.
 
-After merge, the [backport workflow](.github/workflows/backport.yaml) opens a PR
-to the other branch with [Backport Action](https://github.com/korthout/backport-action).
+After the pull request is merged, an owner, member, or collaborator starts the
+copy by commenting `/backport` on it, or by running the
+[backport workflow](.github/workflows/backport.yaml) with the pull request
+number. The workflow opens a PR to the other branch with
+[Backport Action](https://github.com/korthout/backport-action).
+Merging, or adding the label, does not start that run by itself.
 Generated PRs carry the `automated-backport` label, which stops them from being
 copied back when merged; do not remove it. They need normal review, CI, and DCO
 checks and are not merged automatically.
