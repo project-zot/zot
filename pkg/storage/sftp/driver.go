@@ -68,14 +68,24 @@ func (d *Driver) GetContent(ctx context.Context, subPath string) ([]byte, error)
 type readCloser struct {
 	*gosftp.File
 
-	pool   *pool
-	pooled *conn
-	closed bool
+	pool    *pool
+	pooled  *conn
+	subPath string
+	closed  bool
 }
 
 // asserts the embed still promotes WriteTo, so io.Copy's fast path keeps
 // reaching it if a future edit reintroduces an interface field.
 var _ io.WriterTo = (*readCloser)(nil)
+
+func (rc *readCloser) Read(buf []byte) (int, error) {
+	read, err := rc.File.Read(buf)
+	if err == nil || errors.Is(err, io.EOF) {
+		return read, err
+	}
+
+	return read, mapError(rc.subPath, err)
+}
 
 func (rc *readCloser) Close() error {
 	if rc.closed {
@@ -88,7 +98,7 @@ func (rc *readCloser) Close() error {
 
 	rc.pool.release(rc.pooled, err)
 
-	return err
+	return mapError(rc.subPath, err)
 }
 
 func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.ReadCloser, error) {
@@ -121,7 +131,7 @@ func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.R
 		}
 	}
 
-	return &readCloser{File: file, pool: d.pool, pooled: pooled}, nil
+	return &readCloser{File: file, pool: d.pool, pooled: pooled, subPath: subPath}, nil
 }
 
 // fileInfo adapts os.FileInfo to storagedriver.FileInfo, which additionally
@@ -198,7 +208,7 @@ func (d *Driver) PutContent(ctx context.Context, subPath string, content []byte)
 	if _, err := writer.Write(content); err != nil {
 		_ = writer.Cancel(ctx)
 
-		return mapError(subPath, err)
+		return err
 	}
 
 	if err := writer.Commit(ctx); err != nil {
@@ -276,6 +286,16 @@ func (d *Driver) moveFallback(ctx context.Context, sourcePath, destPath string) 
 }
 
 func (d *Driver) moveFallbackOn(client *gosftp.Client, sourcePath, destPath string) error {
+	// Removing the destination first would lose it when the source is missing,
+	// or is the destination itself.
+	if _, err := client.Stat(d.fullPath(sourcePath)); err != nil {
+		return err
+	}
+
+	if d.fullPath(sourcePath) == d.fullPath(destPath) {
+		return nil
+	}
+
 	// Only a missing destination is acceptable; anything else, permissions
 	// above all, must surface rather than be masked by the rename below.
 	if err := client.Remove(d.fullPath(destPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {

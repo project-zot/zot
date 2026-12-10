@@ -25,6 +25,7 @@ var (
 	errUsernameRequired     = errors.New("sftp: username is required")
 	errIOTimeoutNotPositive = errors.New("sftp: iotimeout must be positive")
 	errMaxThreadsTooLarge   = errors.New("sftp: maxthreads is too large")
+	errPortOutOfRange       = errors.New("sftp: port must be between 1 and 65535")
 )
 
 func init() { //nolint:gochecknoinits // driver self-registration, matching upstream drivers
@@ -108,11 +109,21 @@ func parseParameters(parameters map[string]any) (Config, string, error) {
 			return cfg, "", fmt.Errorf("sftp: invalid port: %w", err)
 		}
 
+		if parsed < 1 || parsed > 65535 {
+			return cfg, "", fmt.Errorf("%w: %d", errPortOutOfRange, parsed)
+		}
+
 		cfg.Port = parsed
 	}
 
+	// JSON configs decode numbers as float64, which GetLimitFromParameter rejects.
+	maxThreadsParam := parameters["maxthreads"]
+	if asFloat, ok := maxThreadsParam.(float64); ok {
+		maxThreadsParam = int64(asFloat)
+	}
+
 	// Parsed the way distribution's own filesystem driver parses it.
-	maxThreads, err := base.GetLimitFromParameter(parameters["maxthreads"], minThreads, defaultMaxThreads)
+	maxThreads, err := base.GetLimitFromParameter(maxThreadsParam, minThreads, defaultMaxThreads)
 	if err != nil {
 		return cfg, "", fmt.Errorf("sftp: maxthreads config error: %w", err)
 	}

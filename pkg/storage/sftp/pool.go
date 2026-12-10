@@ -132,12 +132,12 @@ func newPool(cfg Config) (*pool, error) {
 		Timeout:         dialTimeout,
 	}
 
-	// Dial once eagerly so config errors surface at startup, not on the first
+	// Dial eagerly so config errors surface at startup, not on the first
 	// push. Bounded by IOTimeout so a silent host cannot hang startup.
 	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.IOTimeout)
 	defer cancel()
 
-	probe, err := newPool.dial(probeCtx)
+	probe, err := newPool.dialWithBackoff(probeCtx)
 	if err != nil {
 		return nil, err
 	}

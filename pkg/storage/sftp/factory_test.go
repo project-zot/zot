@@ -34,6 +34,14 @@ func TestFactory(t *testing.T) {
 			So(store.Name(), ShouldEqual, "sftp")
 		})
 
+		Convey("accepts maxthreads decoded from JSON as float64", func() {
+			params["maxthreads"] = float64(8)
+
+			store, err := factory.Create(context.Background(), "sftp", params)
+			So(err, ShouldBeNil)
+			So(store.Name(), ShouldEqual, "sftp")
+		})
+
 		Convey("rejects a config with no host", func() {
 			broken := map[string]any{"username": "x", "password": "y", "insecurehostkey": true}
 

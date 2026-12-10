@@ -52,6 +52,11 @@ func mapError(path string, err error) error {
 		return errclass.MarkPermanent(invalidOffset)
 	}
 
+	// A rejected handshake (auth, host key) will not succeed on a retry.
+	if _, ok := errors.AsType[*permanentDialError](err); ok {
+		return errclass.MarkPermanent(errclass.Wrap(driverErr, err))
+	}
+
 	if errors.Is(err, fs.ErrPermission) {
 		return errclass.MarkPermanent(errclass.Wrap(driverErr, err))
 	}

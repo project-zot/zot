@@ -116,6 +116,11 @@ func (a *Adapter) SameFile(path1, path2 string) bool {
 // every non-local driver: a zero-length blob resolves to its original via the
 // cache. A real SSH hardlink would break that convention.
 func (a *Adapter) Link(src, dest string) error {
+	// PutContent ignores src; writing an empty object onto the origin would destroy content.
+	if src == dest {
+		return nil
+	}
+
 	return a.store.PutContent(context.Background(), dest, []byte{})
 }
 
