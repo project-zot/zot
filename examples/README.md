@@ -1302,6 +1302,107 @@ Set server path on which metrics will be exposed:
 
 In order to test the Metrics feature locally in a [Kind](https://kind.sigs.k8s.io/) cluster, follow [this guide](metrics/README.md).
 
+## OpenTelemetry (OTLP)
+
+zot can send traces and metrics to an OpenTelemetry collector over OTLP. For a full example see [otel config](config-otel.json).
+
+Enable and configure OTLP export with:
+
+```
+"otel": {
+    "enable": true,
+    "endpoint": "otel-collector:4317",
+    "protocol": "grpc",
+    "insecure": true,
+    "serviceName": "zot",
+    "traces": {
+        "enable": true,
+        "sampleRatio": 0.1
+    },
+    "metrics": {
+        "enable": true,
+        "interval": "60s"
+    }
+}
+```
+
+The `otel` block goes under `extensions`. All fields except `enable` are optional.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enable` | `false` | Turns OTLP export on. |
+| `endpoint` | OTLP default for the protocol | Address of the collector. If you leave it empty, zot reads `OTEL_EXPORTER_OTLP_ENDPOINT`. |
+| `protocol` | `grpc` | Use `grpc` or `http`. If you leave it empty, zot reads `OTEL_EXPORTER_OTLP_PROTOCOL`. |
+| `insecure` | `false` | Turns off TLS to the collector. It applies to a bare `host:port` endpoint only. This rule also covers an endpoint from `OTEL_EXPORTER_OTLP_ENDPOINT` or a per-signal variable. For a URL, the scheme decides. |
+| `tls.caCert` | system roots | Path to the CA certificate that verifies the collector. |
+| `tls.cert` | none | Path to the client certificate for mutual TLS. Set it together with `tls.key`. |
+| `tls.key` | none | Path to the client key for mutual TLS. Set it together with `tls.cert`. |
+| `headers` | none | Headers that zot sends with every export request, for example for authentication. If you leave it empty, zot reads `OTEL_EXPORTER_OTLP_HEADERS`. |
+| `serviceName` | `zot` | Value of the `service.name` resource attribute. If you leave it empty, zot reads `OTEL_SERVICE_NAME`. |
+| `traces.enable` | `true` | Turns trace export on or off. |
+| `traces.sampleRatio` | `1` | Fraction of new traces to record, from `0` to `1`. If a request carries a `traceparent` header, zot follows the sampling decision of the caller. If the header has the sampled flag, zot records the span whatever the value of `sampleRatio`. If you leave it empty, zot reads `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`. |
+| `metrics.enable` | `true` | Turns metric export on or off. |
+| `metrics.interval` | `60s` | Time between two metric exports. If you leave it empty, zot reads `OTEL_METRIC_EXPORT_INTERVAL`. |
+
+The `endpoint` field has two forms:
+
+- A bare `host:port`, for example `otel-collector:4317`. The `insecure` field decides whether zot uses TLS.
+- An `http` or `https` URL, for example `https://collector.example.com:4318`. The scheme decides whether zot uses TLS. The scheme is not case-sensitive. Do not set `insecure` with an `https` URL. With the `http` protocol, zot appends `/v1/traces` and `/v1/metrics` to the URL.
+
+A URL cannot contain credentials, a query or a fragment. zot rejects such a URL at startup. Put credentials in `headers`, for example an `Authorization` header.
+
+If you set `endpoint`, zot takes the host, the scheme and the path from it. zot then ignores the endpoint, the path and the `insecure` value from the `OTEL_EXPORTER_OTLP_*` variables. A configured `tls` block applies each time zot uses TLS. A plaintext endpoint (an `http` URL, or a bare `host:port` with `insecure` set to `true`) ignores the `OTEL_EXPORTER_OTLP_*CERTIFICATE` and `OTEL_EXPORTER_OTLP_*CLIENT_KEY` variables.
+
+Every trace has one span for each HTTP request. The span name is the method and the route template, for example `GET /v2/{name}/manifests/{reference}`. The name never holds a repository name or a digest. If a request matches no route, the span name is the method only. If the method is not a standard HTTP method, zot uses `HTTP` in place of the method. The `http.route` span attribute holds the route template. The health paths `/livez`, `/readyz` and `/startupz` get no span and no HTTP metrics, also with a trailing slash. The `/metrics` path, the configured Prometheus metrics path and all paths below them get no span and no HTTP metrics either.
+
+OTLP carries three groups of metrics. The names follow the OpenTelemetry semantic conventions:
+
+- HTTP server metrics: `http.server.request.duration`, `http.server.request.body.size` and `http.server.response.body.size`. The `http.route` attribute holds the route template, for example `/v2/{name}/manifests/{reference}`. These metrics keep only the attributes `http.request.method`, `http.response.status_code`, `http.route`, `url.scheme`, `network.protocol.name` and `network.protocol.version`, and `error.type` when set. zot drops `server.address` and `server.port`, because a client sets them through the `Host` header.
+- Go runtime metrics, for example `go.memory.used`, `go.goroutine.count` and `go.config.gogc`.
+- The zot metrics. zot records them with the OpenTelemetry metrics API, next to the Prometheus metrics. The table below shows the OTLP name of each Prometheus metric. The instrumentation scope is `zotregistry.dev/zot/v2/pkg/extensions/monitoring`.
+
+| Prometheus name | OTLP name | Unit | Attributes (Prometheus label → OTLP attribute) |
+|-----------------|-----------|------|------------------------------------------------|
+| `zot_http_repo_latency_seconds` | `zot.repository.request.duration` | `s` | `repo` → `zot.repository.name` |
+| `zot_repo_storage_bytes` | `zot.repository.storage.size` | `By` | `repo` → `zot.repository.name` |
+| `zot_repo_uploads_total` | `zot.repository.uploads` | `{upload}` | `repo` → `zot.repository.name` |
+| `zot_repo_downloads_total` | `zot.repository.downloads` | `{download}` | `repo` → `zot.repository.name` |
+| `zot_storage_lock_latency_seconds` | `zot.storage.lock.duration` | `s` | `storageName` → `zot.storage.name`, `lockType` → `zot.storage.lock.type` |
+| `zot_storage_operation_time_seconds` | `zot.storage.operation.duration` | `s` | `operation` → `zot.storage.operation.name`, `part` → `zot.storage.operation.part` |
+| `zot_scheduler_generators_total` | `zot.scheduler.generator.registrations` | `{generator}` | none |
+| `zot_scheduler_generators_status` | `zot.scheduler.generator.count` | `{generator}` | `priority` → `zot.scheduler.priority`, `state` → `zot.scheduler.generator.state` |
+| `zot_scheduler_workers_total` | `zot.scheduler.worker.limit` | `{worker}` | none |
+| `zot_scheduler_workers` | `zot.scheduler.worker.count` | `{worker}` | `state` → `zot.scheduler.worker.state` |
+| `zot_scheduler_tasksqueue_length` | `zot.scheduler.queue.size` | `{task}` | `priority` → `zot.scheduler.priority` |
+| `zot_scheduler_workers_tasks_duration_seconds` | `zot.scheduler.task.duration` | `s` | `name` → `zot.scheduler.task.name` |
+| `zot_gc_runs_total` | `zot.gc.runs` | `{run}` | `error` → `zot.gc.error` |
+| `zot_gc_duration_seconds` | `zot.gc.duration` | `s` | none |
+| `zot_gc_deleted_total` | `zot.gc.deleted` | `{item}` | `type` → `zot.gc.item.type` |
+
+`zot.repository.request.duration` counts only requests with a status code below 400. Over OTLP, `zot.repository.request.duration` and `zot.gc.duration` are histograms with the default zot buckets. In Prometheus they stay summaries. The other histograms keep their Prometheus buckets. OTLP does not carry `zot_http_requests_total` and `zot_http_method_latency_seconds`. `http.server.request.duration` replaces them. OTLP also does not carry `zot_info`. The resource attributes below replace it. The Prometheus `go_*`, `process_*` and `promhttp_*` metrics do not go over OTLP either.
+
+The `/metrics` endpoint does not change. It keeps the Prometheus names, labels and values. The `otel.metrics` block works without `extensions.metrics`. In that case zot pushes the metrics over OTLP. A build with the metrics extension then serves no `/metrics` endpoint.
+
+Every export carries these resource attributes:
+
+| Attribute | Value |
+|-----------|-------|
+| `service.name` | `serviceName`, or `zot` |
+| `service.version` | The release tag of the zot binary |
+| `service.instance.id` | A random UUID. zot makes a new one each time it starts. |
+| `zot.build.commit` | The commit of the zot binary |
+| `zot.build.type` | The build type of the zot binary, for example `minimal` |
+| `process.runtime.name`, `process.runtime.version`, `process.runtime.description` | The Go runtime |
+| `host.name` | The host name |
+
+`OTEL_RESOURCE_ATTRIBUTES` adds attributes and overrides these values, except `service.name` when you set `serviceName`.
+
+If the collector is down, zot still starts. Requests are not slowed. zot drops the data that it cannot send and logs the errors at a limited rate.
+
+The minimal build and the full build send the same traces and metrics over OTLP.
+
+If you change the `otel` block, restart zot. A configuration reload does not apply it.
+
 ## Storage Drivers
 
 Beside filesystem storage backend, zot also supports S3 storage backend, check below url to see how to configure it:

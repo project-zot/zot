@@ -151,6 +151,7 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 				monitoring.IncHTTPConnRequests(ctlr.Metrics, method, strconv.Itoa(statusCode))
 				monitoring.ObserveHTTPRepoLatency(ctlr.Metrics, path, latency)     // summary
 				monitoring.ObserveHTTPMethodLatency(ctlr.Metrics, method, latency) // histogram
+				monitoring.ObserveRepoRequestDuration(ctlr.Metrics, path, statusCode, latency)
 			}
 
 			log.Str("component", "session").

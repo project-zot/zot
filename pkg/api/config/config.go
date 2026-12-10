@@ -1355,6 +1355,16 @@ func (c *Config) Sanitize() *Config {
 		}
 	}
 
+	if c.Extensions != nil && c.Extensions.OTel != nil {
+		otelConfig := sanitizedConfig.Extensions.OTel
+
+		otelConfig.Endpoint = RedactSecretsInValue(otelConfig.Endpoint)
+
+		for key := range otelConfig.Headers {
+			otelConfig.Headers[key] = RedactedValue
+		}
+	}
+
 	return sanitizedConfig
 }
 

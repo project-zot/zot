@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -22,6 +23,7 @@ import (
 	syncconf "zotregistry.dev/zot/v2/pkg/extensions/config/sync"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 	. "zotregistry.dev/zot/v2/pkg/test/common"
+	tlsutils "zotregistry.dev/zot/v2/pkg/test/tls"
 )
 
 // checkAuthLogEntry checks if a log entry with the given message has the expected enabled value.
@@ -4858,6 +4860,133 @@ func TestAPIKeyMaxLifetimeConfig(t *testing.T) {
 				makeConfig(`{"apikeyMaxLifetime": "1h"}`))
 			err := cli.LoadConfiguration(conf, file)
 			So(err, ShouldBeNil)
+		})
+	})
+}
+
+func TestValidateOTelConfig(t *testing.T) {
+	Convey("Test OTel config validation", t, func() {
+		load := func(otel string) error {
+			content := `{
+				"storage": {"rootDirectory": "/tmp/zot"},
+				"http": {"address": "127.0.0.1", "port": "8080"},
+				"extensions": {"otel": ` + otel + `}
+			}`
+			cfg := config.New()
+			tmpfile := MakeTempFileWithContent(t, "zot-test.json", content)
+
+			return cli.LoadConfiguration(cfg, tmpfile)
+		}
+
+		invalid := map[string]struct {
+			otel string
+			want error
+		}{
+			"protocol http/protobuf": {`{"enable":true,"protocol":"http/protobuf"}`, zerr.ErrInvalidOTelProtocol},
+			"bad protocol":           {`{"enable":true,"protocol":"udp"}`, zerr.ErrInvalidOTelProtocol},
+			"sample ratio too high":  {`{"enable":true,"traces":{"sampleRatio":1.5}}`, zerr.ErrInvalidOTelSampleRatio},
+			"sample ratio negative":  {`{"enable":true,"traces":{"sampleRatio":-0.1}}`, zerr.ErrInvalidOTelSampleRatio},
+			"cert without key":       {`{"enable":true,"tls":{"cert":"/tmp/c.pem"}}`, zerr.ErrInvalidOTelTLS},
+			"missing CA file":        {`{"enable":true,"tls":{"caCert":"/nonexistent/ca.pem"}}`, zerr.ErrInvalidOTelTLS},
+			"insecure with tls":      {`{"enable":true,"insecure":true,"tls":{"caCert":"/x"}}`, zerr.ErrInvalidOTelTLS},
+			"https with insecure":    {`{"enable":true,"endpoint":"https://c:4318","insecure":true}`, zerr.ErrInvalidOTelTLS},
+			"http with tls": {
+				`{"enable":true,"endpoint":"http://c:4318","tls":{"cert":"/x","key":"/y"}}`,
+				zerr.ErrInvalidOTelTLS,
+			},
+			"ftp endpoint":         {`{"enable":true,"endpoint":"ftp://c"}`, zerr.ErrInvalidOTelEndpoint},
+			"non numeric port":     {`{"enable":true,"endpoint":"c:notaport"}`, zerr.ErrInvalidOTelEndpoint},
+			"URL with credentials": {`{"enable":true,"endpoint":"https://u:p@c:4318"}`, zerr.ErrInvalidOTelEndpoint},
+			"URL with query":       {`{"enable":true,"endpoint":"https://c:4318/?k=v"}`, zerr.ErrInvalidOTelEndpoint},
+			"URL with fragment":    {`{"enable":true,"endpoint":"https://c:4318/#f"}`, zerr.ErrInvalidOTelEndpoint},
+			"HTTPS with insecure":  {`{"enable":true,"endpoint":"HTTPS://c:4318","insecure":true}`, zerr.ErrInvalidOTelTLS},
+			"HTTP with tls": {
+				`{"enable":true,"endpoint":"HTTP://c:4318","tls":{"cert":"/x","key":"/y"}}`,
+				zerr.ErrInvalidOTelTLS,
+			},
+			"negative metrics period": {`{"enable":true,"metrics":{"interval":"-1s"}}`, zerr.ErrInvalidOTelInterval},
+		}
+
+		for name, tc := range invalid {
+			Convey("rejects "+name, func() {
+				err := load(tc.otel)
+				So(err, ShouldNotBeNil)
+				So(errors.Is(err, tc.want), ShouldBeTrue)
+				So(errors.Is(err, zerr.ErrBadConfig), ShouldBeTrue)
+			})
+		}
+
+		valid := map[string]string{
+			"protocol http":      `{"enable":true,"protocol":"http"}`,
+			"protocol grpc":      `{"enable":true,"protocol":"grpc"}`,
+			"host and port":      `{"enable":true,"endpoint":"c:4317"}`,
+			"https with path":    `{"enable":true,"endpoint":"https://c:4318/base"}`,
+			"empty endpoint":     `{"enable":true}`,
+			"disabled and bad":   `{"enable":false,"protocol":"udp"}`,
+			"interval and ratio": `{"enable":true,"metrics":{"interval":"30s"},"traces":{"sampleRatio":0.5}}`,
+			"http with insecure": `{"enable":true,"endpoint":"http://c:4318","insecure":true}`,
+			"upper-case scheme":  `{"enable":true,"endpoint":"HTTPS://c:4318/base"}`,
+		}
+
+		for name, otel := range valid {
+			Convey("accepts "+name, func() {
+				So(load(otel), ShouldBeNil)
+			})
+		}
+
+		Convey("the endpoint error does not show a secret from the endpoint", func() {
+			for _, endpoint := range []string{
+				"https://user:s3cr3t@c:4318", "https://c:4318/?token=s3cr3t", "https://c:4318/#s3cr3t",
+				"ftp://user:s3cr3t@c", "s3cr3t-host:notaport", "s3cr3t-host", "s3cr3t@host:4317",
+			} {
+				err := load(`{"enable":true,"endpoint":"` + endpoint + `"}`)
+				So(err, ShouldNotBeNil)
+				So(errors.Is(err, zerr.ErrInvalidOTelEndpoint), ShouldBeTrue)
+				So(err.Error(), ShouldNotContainSubstring, "s3cr3t")
+			}
+
+			err := load(`{"enable":true,"endpoint":"token@host:4317"}`)
+			So(errors.Is(err, zerr.ErrInvalidOTelEndpoint), ShouldBeTrue)
+			So(err.Error(), ShouldNotContainSubstring, "token")
+
+			err = load(`{"enable":true,"endpoint":"https://user:s3cr3t@c:4318"}`)
+			So(err.Error(), ShouldContainSubstring, "headers")
+		})
+
+		Convey("accepts TLS with existing CA, cert and key files", func() {
+			dir := t.TempDir()
+
+			caCert, caKey, err := tlsutils.GenerateCACert()
+			So(err, ShouldBeNil)
+
+			caPath := filepath.Join(dir, "ca.crt")
+			So(os.WriteFile(caPath, caCert, 0o600), ShouldBeNil)
+
+			certPath := filepath.Join(dir, "client.crt")
+			keyPath := filepath.Join(dir, "client.key")
+			So(tlsutils.GenerateClientCertToFile(caCert, caKey, certPath, keyPath, nil), ShouldBeNil)
+
+			So(load(`{"enable":true,"endpoint":"https://c:4318","tls":{"caCert":"`+caPath+
+				`","cert":"`+certPath+`","key":"`+keyPath+`"}}`), ShouldBeNil)
+			So(load(`{"enable":true,"endpoint":"c:4317","tls":{"caCert":"`+caPath+`"}}`), ShouldBeNil)
+		})
+
+		Convey("loads lowercase otel key into config", func() {
+			content := `{
+				"storage": {"rootDirectory": "/tmp/zot"},
+				"http": {"address": "127.0.0.1", "port": "8080"},
+				"extensions": {"otel": {"enable": true, "endpoint": "c:4317", "serviceName": "zot-x",
+					"headers": {"Authorization": "Bearer t"}, "metrics": {"interval": "30s"}}}
+			}`
+			cfg := config.New()
+			tmpfile := MakeTempFileWithContent(t, "zot-test.json", content)
+			So(cli.LoadConfiguration(cfg, tmpfile), ShouldBeNil)
+			So(cfg.Extensions.IsOTelEnabled(), ShouldBeTrue)
+			So(cfg.Extensions.OTel.Endpoint, ShouldEqual, "c:4317")
+			So(cfg.Extensions.OTel.ServiceName, ShouldEqual, "zot-x")
+			// viper lower-cases map keys. Header names are case-insensitive.
+			So(cfg.Extensions.OTel.Headers["authorization"], ShouldEqual, "Bearer t")
+			So(cfg.Extensions.OTel.Metrics.Interval, ShouldEqual, 30*time.Second)
 		})
 	})
 }

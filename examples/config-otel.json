@@ -1,0 +1,30 @@
+{
+    "distSpecVersion": "1.1.1",
+    "storage": {
+        "rootDirectory": "/tmp/zot"
+    },
+    "http": {
+        "address": "127.0.0.1",
+        "port": "8080"
+    },
+    "log": {
+        "level": "debug"
+    },
+    "extensions": {
+        "otel": {
+            "enable": true,
+            "endpoint": "otel-collector:4317",
+            "protocol": "grpc",
+            "insecure": true,
+            "serviceName": "zot",
+            "traces": {
+                "enable": true,
+                "sampleRatio": 0.1
+            },
+            "metrics": {
+                "enable": true,
+                "interval": "60s"
+            }
+        }
+    }
+}
