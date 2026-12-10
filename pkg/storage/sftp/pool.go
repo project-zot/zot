@@ -149,11 +149,9 @@ func newPool(cfg Config) (*pool, error) {
 }
 
 // recordExtensions caches which optional server extensions are available so
-// per-call probing is unnecessary.
+// per-call probing is unnecessary. newPool calls it before the pool is shared,
+// and the map is read-only afterwards, so it needs no lock.
 func (p *pool) recordExtensions(probeConn *conn) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
 	p.extensions = map[string]bool{}
 
 	for _, name := range []string{posixRenameExtension, fsyncExtension} {
@@ -166,9 +164,6 @@ func (p *pool) recordExtensions(probeConn *conn) {
 // recordExtensions' probe list always answers false, which is not evidence
 // the server lacks it.
 func (p *pool) hasExtension(name string) bool {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-
 	return p.extensions[name]
 }
 
