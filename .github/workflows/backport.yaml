@@ -1,0 +1,99 @@
+name: Backport merged changes
+
+on:
+  pull_request_target:
+    branches:
+      - main
+      - support/v2.1.x
+    types:
+      - closed
+      - labeled
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backport-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  backport:
+    if: >-
+      github.event.pull_request.merged == true &&
+      !contains(github.event.pull_request.labels.*.name, 'automated-backport') &&
+      (
+        (github.event.pull_request.base.ref == 'main' &&
+         contains(github.event.pull_request.labels.*.name, 'support/v2.1.x') &&
+         (github.event.action == 'closed' || github.event.label.name == 'support/v2.1.x')) ||
+        (github.event.pull_request.base.ref == 'support/v2.1.x' &&
+         contains(github.event.pull_request.labels.*.name, 'main') &&
+         (github.event.action == 'closed' || github.event.label.name == 'main'))
+      )
+    runs-on: ubuntu-latest
+    env:
+      TARGET_BRANCH: ${{ github.event.pull_request.base.ref == 'main' && 'support/v2.1.x' || 'main' }}
+    steps:
+      # Inline on purpose: the workflow file always comes from main, but
+      # anything run from the checkout below comes from the base branch and
+      # would execute with the App's write token before main reviewed it.
+      - name: Check source branch name
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$HEAD_REF" = "$TARGET_BRANCH" ]; then
+            echo "::error::Source branch name matches backport target $TARGET_BRANCH; Backport Action excludes it, including for fork branches. Port this change manually."
+            exit 1
+          fi
+      - name: Check GitHub App configuration
+        env:
+          APP_ID: ${{ vars.BACKPORT_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.BACKPORT_APP_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APP_ID" ] || [ -z "$APP_PRIVATE_KEY" ]; then
+            echo "::error::Configure BACKPORT_APP_ID and BACKPORT_APP_PRIVATE_KEY for the backport GitHub App."
+            exit 1
+          fi
+      - name: Create short-lived GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.BACKPORT_APP_ID }}
+          private-key: ${{ secrets.BACKPORT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - name: Checkout trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          token: ${{ steps.app-token.outputs.token }}
+          # The backport action uses checkout's credentials for git push.
+          persist-credentials: true
+      - name: Identify GitHub App committer
+        id: committer
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          user_id=$(gh api "users/${APP_SLUG}[bot]" --jq '.id')
+          echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+      - name: Open backport PR to ${{ env.TARGET_BRANCH }}
+        id: backport
+        uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
+        with:
+          github_token: ${{ steps.app-token.outputs.token }}
+          target_branches: ${{ env.TARGET_BRANCH }}
+          label_pattern: ''
+          add_labels: automated-backport
+          copy_requested_reviewers: true
+          auto_merge_enabled: false
+          git_committer_name: ${{ steps.committer.outputs.name }}
+          git_committer_email: ${{ steps.committer.outputs.email }}
+      - name: Require a successful backport
+        if: steps.backport.outputs.was_successful != 'true'
+        run: |
+          echo "::error::Backport to $TARGET_BRANCH failed; inspect the action logs and source PR comments."
+          exit 1

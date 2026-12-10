@@ -101,9 +101,30 @@ Please submit a PR broken down into small changes bit by bit. A PR consisting of
 a lot features and code changes may be hard to review. It is recommended to
 submit PRs in an incremental fashion.
 
-Note: If you split your pull request to small changes, please make sure any of
-the changes goes to master will not break anything. Otherwise, it can not be
-merged until this feature complete.
+### Main-first changes and backports
+
+Target PRs at `main` by default. To also copy a change to `support/v2.1.x`, add
+the `support/v2.1.x` label before or after merging. A fix may instead target
+`support/v2.1.x` directly; add the `main` label to copy it to `main`. Unlabeled
+PRs stay on the branch they were merged into.
+
+After merge, the [backport workflow](.github/workflows/backport.yaml) opens a PR
+to the other branch with [Backport Action](https://github.com/korthout/backport-action).
+Generated PRs carry the `automated-backport` label, which stops them from being
+copied back when merged; do not remove it. They need normal review, CI, and DCO
+checks and are not merged automatically.
+
+- Use squash or rebase merges, keeping conventional commit messages and DCO
+  sign-offs in the commits that will be cherry-picked.
+- Do not name your source branch after the backport destination, even in a
+  fork: Backport Action skips a target with the same name, and the workflow
+  fails instead of opening a PR.
+- If the backport fails, for example on a merge conflict, the failure is
+  reported on the original PR. Port the change manually and add
+  `automated-backport` to that PR.
+
+See the [backport behavior reference](docs/backports.md) for every label and
+event combination, with examples.
 
 ## Develop, Build and Test
 
