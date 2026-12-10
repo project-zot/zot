@@ -5,6 +5,8 @@ import (
 )
 
 const (
+	// StorageOperationTimeout bounds remote operations and internal blob transfers.
+	StorageOperationTimeout = 5 * time.Minute
 	// BlobUploadDir defines the upload directory for blob uploads.
 	BlobUploadDir               = ".uploads"
 	SchemaVersion               = 2

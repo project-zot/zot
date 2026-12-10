@@ -288,6 +288,10 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 	// "oci-layout" file - create if it doesn't exist
 	ilPath := path.Join(repoDir, ispec.ImageLayoutFile)
 	if _, err := is.storeDriver.Stat(ilPath); err != nil {
+		if !errclass.IsStorageObjectMissing(err) {
+			return err
+		}
+
 		il := ispec.ImageLayout{Version: ispec.ImageLayoutVersion}
 
 		buf, err := json.Marshal(il)
@@ -307,6 +311,10 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 	// "index.json" file - create if it doesn't exist
 	indexPath := path.Join(repoDir, ispec.ImageIndexFile)
 	if _, err := is.storeDriver.Stat(indexPath); err != nil {
+		if !errclass.IsStorageObjectMissing(err) {
+			return err
+		}
+
 		index := ispec.Index{SchemaVersion: 2}
 
 		buf, err := json.Marshal(index)
@@ -1749,8 +1757,11 @@ func (is *ImageStore) FinishBlobUploadWithSize(repo, uuid string, body io.Reader
 func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession,
 	accept func(size int64) error,
 ) error {
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
 	// complete multiUploadPart
-	fileWriter, err := is.storeDriver.Writer(src, true)
+	fileWriter, err := is.storageWriter(ctx, src, true)
 	if err != nil {
 		is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
 
@@ -1776,7 +1787,7 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 		}
 	}
 
-	if err := fileWriter.Commit(context.Background()); err != nil {
+	if err := fileWriter.Commit(ctx); err != nil {
 		is.log.Error().Err(err).Msg("failed to commit file")
 
 		if closeErr := fileWriter.Close(); closeErr != nil {
@@ -1796,7 +1807,7 @@ func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Dige
 	// upload with the PUT digest algorithm; otherwise read the upload back.
 	srcDigest, ok := session.writtenDigest(uploadSize, dstDigest.Algorithm())
 	if !ok {
-		srcDigest, err = getBlobDigest(is, src, dstDigest.Algorithm())
+		srcDigest, err = getBlobDigest(ctx, is, src, dstDigest.Algorithm())
 		if err != nil {
 			is.log.Error().Err(err).Str("blob", src).Msg("failed to open blob")
 
@@ -2154,6 +2165,9 @@ func (is *ImageStore) DedupeBlob(src string, dstDigest godigest.Digest, _ string
 // still being appended to, so an unbounded copy could be kept from ever ending while the store
 // lock is held. On a mismatch, the snapshot is removed and ErrBadBlobDigest is returned.
 func (is *ImageStore) verifiedSnapshot(src string, digest godigest.Digest, size int64) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
 	snapshotID, err := guuid.NewV4()
 	if err != nil {
 		return "", err
@@ -2162,14 +2176,14 @@ func (is *ImageStore) verifiedSnapshot(src string, digest godigest.Digest, size 
 	snapshot := src + "." + snapshotID.String() + ".verified"
 
 	err = func() error {
-		reader, err := is.storeDriver.Reader(src, 0)
+		reader, err := is.storageReader(ctx, src, 0)
 		if err != nil {
 			return mapStorageErr(err)
 		}
 
 		defer reader.Close()
 
-		writer, err := is.storeDriver.Writer(snapshot, false)
+		writer, err := is.storageWriter(ctx, snapshot, false)
 		if err != nil {
 			return mapStorageErr(err)
 		}
@@ -2182,7 +2196,7 @@ func (is *ImageStore) verifiedSnapshot(src string, digest godigest.Digest, size 
 			return err
 		}
 
-		if err := writer.Commit(context.Background()); err != nil {
+		if err := writer.Commit(ctx); err != nil {
 			_ = writer.Close()
 
 			return err
@@ -3822,9 +3836,32 @@ func (is *ImageStore) deleteMustWaitForWalk(binfo driver.FileInfo) bool {
 	return is.lifecycle.DeletesCanDestroySharedContent() && binfo.Size() > 0 && !is.dedupeRebuildDone.Load()
 }
 
-func getBlobDigest(imgStore *ImageStore, path string, digestAlgorithm godigest.Algorithm,
+// Context-aware streams bound internal transfers without imposing a lifetime on
+// streams whose pace is controlled by an upload/download client.
+type contextStreamDriver interface {
+	ReaderWithContext(context.Context, string, int64) (io.ReadCloser, error)
+	WriterWithContext(context.Context, string, bool) (driver.FileWriter, error)
+}
+
+func (is *ImageStore) storageReader(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	if storeDriver, ok := is.storeDriver.(contextStreamDriver); ok {
+		return storeDriver.ReaderWithContext(ctx, path, offset)
+	}
+
+	return is.storeDriver.Reader(path, offset)
+}
+
+func (is *ImageStore) storageWriter(ctx context.Context, path string, appendMode bool) (driver.FileWriter, error) {
+	if storeDriver, ok := is.storeDriver.(contextStreamDriver); ok {
+		return storeDriver.WriterWithContext(ctx, path, appendMode)
+	}
+
+	return is.storeDriver.Writer(path, appendMode)
+}
+
+func getBlobDigest(ctx context.Context, imgStore *ImageStore, path string, digestAlgorithm godigest.Algorithm,
 ) (godigest.Digest, error) {
-	fileReader, err := imgStore.storeDriver.Reader(path, 0)
+	fileReader, err := imgStore.storageReader(ctx, path, 0)
 	if err != nil {
 		if errclass.IsStorageObjectMissing(err) {
 			return "", zerr.ErrUploadNotFound
