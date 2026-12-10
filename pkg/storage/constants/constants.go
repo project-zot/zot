@@ -50,3 +50,14 @@ const (
 	// invalidate a previous completion, forcing the restore scan to run again.
 	DedupeRestoreMarkerInvalid = "0"
 )
+
+// IsRemoteStorageDriver reports whether name is a supported storageDriver
+// (non-local) backend.
+func IsRemoteStorageDriver(name string) bool {
+	switch name {
+	case S3StorageDriverName, GCSStorageDriverName, AzureStorageDriverName, SFTPStorageDriverName:
+		return true
+	default:
+		return false
+	}
+}

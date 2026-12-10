@@ -51,14 +51,23 @@ func newFileWriter(
 	}
 }
 
-func (fw *fileWriter) Write(buf []byte) (int, error) {
+// checkWritable rejects use after Close, Commit or Cancel.
+func (fw *fileWriter) checkWritable() error {
 	switch {
 	case fw.closed:
-		return 0, zerr.ErrFileAlreadyClosed
+		return zerr.ErrFileAlreadyClosed
 	case fw.committed:
-		return 0, zerr.ErrFileAlreadyCommitted
+		return zerr.ErrFileAlreadyCommitted
 	case fw.cancelled:
-		return 0, zerr.ErrFileAlreadyCancelled
+		return zerr.ErrFileAlreadyCancelled
+	}
+
+	return nil
+}
+
+func (fw *fileWriter) Write(buf []byte) (int, error) {
+	if err := fw.checkWritable(); err != nil {
+		return 0, err
 	}
 
 	written, err := fw.buffered.Write(buf)
@@ -68,18 +77,11 @@ func (fw *fileWriter) Write(buf []byte) (int, error) {
 }
 
 // ReadFrom delegates to bufio's ReadFrom so io.Copy's fast path reaches
-// *gosftp.File.ReadFrom directly. That is the right shape for pipelining but
-// no faster today: without gosftp.UseConcurrentWrites, File.ReadFrom stays
-// sequential. Turning that on is a separate change, since pkg/sftp warns
-// concurrent writes can reorder and leave gaps on error.
+// *gosftp.File.ReadFrom directly. It stays sequential: gosftp.UseConcurrentWrites
+// is off because pkg/sftp warns concurrent writes can reorder and leave gaps.
 func (fw *fileWriter) ReadFrom(reader io.Reader) (int64, error) {
-	switch {
-	case fw.closed:
-		return 0, zerr.ErrFileAlreadyClosed
-	case fw.committed:
-		return 0, zerr.ErrFileAlreadyCommitted
-	case fw.cancelled:
-		return 0, zerr.ErrFileAlreadyCancelled
+	if err := fw.checkWritable(); err != nil {
+		return 0, err
 	}
 
 	written, err := fw.buffered.ReadFrom(reader)
@@ -164,13 +166,8 @@ func (fw *fileWriter) flushAndSync() error {
 // complete. An append failure must not: it holds earlier chunks of a resumable
 // upload, and DeleteBlobUpload's Cancel is what cleans those up.
 func (fw *fileWriter) Commit(_ context.Context) error {
-	switch {
-	case fw.closed:
-		return zerr.ErrFileAlreadyClosed
-	case fw.committed:
-		return zerr.ErrFileAlreadyCommitted
-	case fw.cancelled:
-		return zerr.ErrFileAlreadyCancelled
+	if err := fw.checkWritable(); err != nil {
+		return err
 	}
 
 	if err := fw.flushAndSync(); err != nil {

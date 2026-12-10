@@ -145,15 +145,10 @@ func (fi fileInfo) Size() int64 {
 func (d *Driver) Stat(ctx context.Context, subPath string) (storagedriver.FileInfo, error) {
 	var info os.FileInfo
 
-	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
-		stat, statErr := client.Stat(d.fullPath(subPath))
-		if statErr != nil {
-			return statErr
-		}
+	err := d.pool.withClient(ctx, func(client *gosftp.Client) (statErr error) {
+		info, statErr = client.Stat(d.fullPath(subPath))
 
-		info = stat
-
-		return nil
+		return statErr
 	})
 	if err != nil {
 		return nil, mapError(subPath, err)
@@ -162,24 +157,29 @@ func (d *Driver) Stat(ctx context.Context, subPath string) (storagedriver.FileIn
 	return fileInfo{FileInfo: info, path: subPath}, nil
 }
 
-func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
+// readDirSorted lists subPath in one round trip, sorted by name.
+func (d *Driver) readDirSorted(ctx context.Context, subPath string) ([]os.FileInfo, error) {
 	var entries []os.FileInfo
 
-	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
-		listed, readErr := client.ReadDir(d.fullPath(subPath))
-		if readErr != nil {
-			return readErr
-		}
+	err := d.pool.withClient(ctx, func(client *gosftp.Client) (readErr error) {
+		entries, readErr = client.ReadDir(d.fullPath(subPath))
 
-		entries = listed
-
-		return nil
+		return readErr
 	})
 	if err != nil {
 		return nil, mapError(subPath, err)
 	}
 
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+
+	return entries, nil
+}
+
+func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
+	entries, err := d.readDirSorted(ctx, subPath)
+	if err != nil {
+		return nil, err
+	}
 
 	children := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -253,15 +253,12 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 	var offset int64
 
 	if isAppend {
-		end, err := file.Seek(0, io.SeekEnd)
-		if err != nil {
+		if offset, err = file.Seek(0, io.SeekEnd); err != nil {
 			_ = file.Close()
 			d.pool.release(pooled, err)
 
 			return nil, mapError(subPath, err)
 		}
-
-		offset = end
 	}
 
 	return newFileWriter(file, d.pool, pooled, fullPath, subPath, isAppend, offset), nil
@@ -317,20 +314,14 @@ func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {
 			return mkdirErr
 		}
 
-		useFallback := !d.pool.hasExtension(posixRenameExtension)
-
-		var renameErr error
-
-		if !useFallback {
-			renameErr = client.PosixRename(d.fullPath(sourcePath), d.fullPath(destPath))
-			useFallback = isOpUnsupported(renameErr)
+		if d.pool.hasExtension(posixRenameExtension) {
+			renameErr := client.PosixRename(d.fullPath(sourcePath), d.fullPath(destPath))
+			if !isOpUnsupported(renameErr) {
+				return renameErr
+			}
 		}
 
-		if useFallback {
-			renameErr = d.moveFallbackOn(client, sourcePath, destPath)
-		}
-
-		return renameErr
+		return d.moveFallbackOn(client, sourcePath, destPath)
 	})
 
 	return mapError(failedPath, err)
@@ -402,23 +393,10 @@ func (d *Driver) Walk(
 // error so no sibling anywhere in the tree is visited after it; only Walk
 // translates it back to nil, once recursion has unwound.
 func (d *Driver) walk(ctx context.Context, subPath string, walkFn storagedriver.WalkFn) error {
-	var entries []os.FileInfo
-
-	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
-		listed, readErr := client.ReadDir(d.fullPath(subPath))
-		if readErr != nil {
-			return readErr
-		}
-
-		entries = listed
-
-		return nil
-	})
+	entries, err := d.readDirSorted(ctx, subPath)
 	if err != nil {
-		return mapError(subPath, err)
+		return err
 	}
-
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, entry := range entries {
 		childPath := path.Join(subPath, entry.Name())
