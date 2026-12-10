@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -277,8 +278,9 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 const posixRenameExtension = "posix-rename@openssh.com"
 
 // moveFallback emulates replace-on-rename for servers lacking
-// posix-rename@openssh.com. It is not atomic: anything interrupting the gap
-// between the delete and the rename leaves the destination absent.
+// posix-rename@openssh.com. It is not atomic: a crash between its two renames
+// leaves the destination absent, but the old content survives beside it under
+// a ".replaced-" name rather than being deleted.
 func (d *Driver) moveFallback(ctx context.Context, sourcePath, destPath string) error {
 	return d.pool.withClient(ctx, func(client *gosftp.Client) error {
 		return d.moveFallbackOn(client, sourcePath, destPath)
@@ -296,13 +298,48 @@ func (d *Driver) moveFallbackOn(client *gosftp.Client, sourcePath, destPath stri
 		return nil
 	}
 
-	// Only a missing destination is acceptable; anything else, permissions
-	// above all, must surface rather than be masked by the rename below.
-	if err := client.Remove(d.fullPath(destPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	source, dest := d.fullPath(sourcePath), d.fullPath(destPath)
+
+	destInfo, err := client.Lstat(dest)
+	if errors.Is(err, fs.ErrNotExist) {
+		return client.Rename(source, dest)
+	}
+
+	if err != nil {
 		return err
 	}
 
-	return client.Rename(d.fullPath(sourcePath), d.fullPath(destPath))
+	// A directory is never data worth keeping: remove it, which fails on a
+	// non-empty one, rather than renaming a whole subtree aside.
+	if destInfo.IsDir() {
+		if err := client.Remove(dest); err != nil {
+			return err
+		}
+
+		return client.Rename(source, dest)
+	}
+
+	// Rename the old file aside instead of deleting it, so a failed or
+	// interrupted swap never destroys the only copy (index.json, a repaired
+	// blob). Plain SFTP rename refuses to overwrite, hence the aside step.
+	aside := dest + ".replaced-" + rand.Text()
+
+	if err := client.Rename(dest, aside); err != nil {
+		return err
+	}
+
+	if err := client.Rename(source, dest); err != nil {
+		if restoreErr := client.Rename(aside, dest); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+
+		return err
+	}
+
+	// The move already succeeded; a leftover aside file costs space, not data.
+	_ = client.Remove(aside)
+
+	return nil
 }
 
 // isOpUnsupported reports whether the server answered SSH_FX_OP_UNSUPPORTED,
