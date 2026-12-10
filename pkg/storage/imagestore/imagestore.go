@@ -62,6 +62,7 @@ type ImageStore struct {
 	commit      bool
 	compat      []compat.MediaCompatibility
 	uploads     uploadSessionRegistry
+	subjects    *common.SubjectCache
 	// dedupeRebuildDone is set once RunDedupeBlobs has walked all blobs, i.e. the
 	// cache accounts for every pre-existing blob; see deleteBlob.
 	dedupeRebuildDone atomic.Bool
@@ -114,6 +115,7 @@ func NewImageStore(rootDir string, cacheDir string, dedupe, commit bool, log zlo
 		events:      recorder,
 		lifecycle:   newBlobLifecycle(storeDriver, rootDir, metrics),
 		uploads:     newUploadSessionRegistry(),
+		subjects:    common.NewSubjectCache(common.SubjectCacheSize),
 	}
 
 	// Deletes are only gated while a dedupe/restore walk is pending; see RunDedupeBlobs.
@@ -126,6 +128,11 @@ func NewImageStore(rootDir string, cacheDir string, dedupe, commit bool, log zlo
 // goroutines at once, which lets repository-wide walks prefetch in parallel.
 func (is *ImageStore) ConcurrentReadSafe() bool {
 	return true
+}
+
+// SubjectCache returns the subjects of the manifests this store has listed referrers from.
+func (is *ImageStore) SubjectCache() *common.SubjectCache {
+	return is.subjects
 }
 
 // WithRepoLock runs wrappedFunc while holding the store's single write lock. The repo name
