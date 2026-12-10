@@ -3,14 +3,21 @@
 package api
 
 import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	. "github.com/smartystreets/goconvey/convey"
 
 	zerr "zotregistry.dev/zot/v2/errors"
+	"zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 )
 
 func TestExporterTimeoutSelection(t *testing.T) {
@@ -113,5 +120,135 @@ func TestGetCollectorBadCredentialsFile(t *testing.T) {
 
 		So(func() { GetCollector(NewController(config)) }, ShouldPanicWith,
 			"failed to load zot server credentials")
+	})
+}
+
+// newTestCollector returns a collector scraping the given metrics and its log file.
+func newTestCollector(t *testing.T, metrics *monitoring.MetricsCopy) (*Collector, string) {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(metrics)
+	}))
+	t.Cleanup(srv.Close)
+
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "zxp.log")
+
+	config := DefaultConfig()
+	config.Exporter.Log.Output = logPath
+	config.Server.Host = host
+	config.Server.Port = port
+
+	return GetCollector(NewController(config)), logPath
+}
+
+func gatheredNames(t *testing.T, collector *Collector) ([]string, error) {
+	t.Helper()
+
+	registry := prometheus.NewPedanticRegistry()
+	if err := registry.Register(collector); err != nil {
+		t.Fatal(err)
+	}
+
+	families, err := registry.Gather()
+
+	names := make([]string, 0, len(families))
+	for _, family := range families {
+		names = append(names, family.GetName())
+	}
+
+	return names, err
+}
+
+func TestCollectSkipsMetricsItCannotDescribe(t *testing.T) {
+	Convey("zot server returns metrics the exporter cannot describe", t, func() {
+		known := monitoring.GaugeValue{Name: "zot.scheduler.workers.total", Value: 4}
+
+		Convey("only known metrics", func() {
+			collector, logPath := newTestCollector(t, &monitoring.MetricsCopy{
+				Gauges: []monitoring.GaugeValue{known},
+			})
+
+			names, err := gatheredNames(t, collector)
+			So(err, ShouldBeNil)
+			So(names, ShouldResemble, []string{"zot_scheduler_workers_total", "zot_up"})
+
+			logs, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+			So(string(logs), ShouldNotContainSubstring, "skipping metric")
+		})
+
+		Convey("unknown names of every metric type", func() {
+			collector, logPath := newTestCollector(t, &monitoring.MetricsCopy{
+				Gauges: []monitoring.GaugeValue{
+					known,
+					{Name: "zot.future.gauge", Value: 1},
+				},
+				Counters: []monitoring.CounterValue{
+					{Name: "zot.future.counter", Count: 2},
+				},
+				Summaries: []monitoring.SummaryValue{
+					{Name: "zot.future.summary", Count: 3, Sum: 1.5},
+				},
+				Histograms: []monitoring.HistogramValue{
+					{
+						Name: "zot.future.histogram", Count: 1, Sum: 0.5,
+						Buckets:     map[string]int{"+Inf": 1},
+						LabelNames:  []string{"operation"},
+						LabelValues: []string{"read"},
+					},
+				},
+			})
+
+			names, err := gatheredNames(t, collector)
+			So(err, ShouldBeNil)
+			So(names, ShouldResemble, []string{"zot_scheduler_workers_total", "zot_up"})
+
+			// a second scrape must not log the same metrics again
+			_, err = gatheredNames(t, collector)
+			So(err, ShouldBeNil)
+
+			logs, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+
+			for _, name := range []string{
+				"zot.future.gauge", "zot.future.counter", "zot.future.summary", "zot.future.histogram",
+			} {
+				So(strings.Count(string(logs), `"metric":"`+name+`"`), ShouldEqual, 1)
+			}
+
+			So(strings.Count(string(logs), "skipping metric unknown to zxp"), ShouldEqual, 4)
+			So(strings.Count(string(logs), `"level":"warn"`), ShouldEqual, 4)
+		})
+
+		Convey("known name with a different number of labels", func() {
+			collector, logPath := newTestCollector(t, &monitoring.MetricsCopy{
+				Gauges: []monitoring.GaugeValue{known},
+				Counters: []monitoring.CounterValue{
+					{
+						Name: "zot.repo.downloads", Count: 7,
+						LabelNames:  []string{"repo", "tag"},
+						LabelValues: []string{"alpine", "latest"},
+					},
+				},
+			})
+
+			names, err := gatheredNames(t, collector)
+			So(err, ShouldBeNil)
+			So(names, ShouldResemble, []string{"zot_scheduler_workers_total", "zot_up"})
+
+			_, err = gatheredNames(t, collector)
+			So(err, ShouldBeNil)
+
+			logs, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+			So(strings.Count(string(logs), `"metric":"zot.repo.downloads"`), ShouldEqual, 1)
+			So(string(logs), ShouldContainSubstring, "zxp and the zot server may be different versions")
+		})
 	})
 }
