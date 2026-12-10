@@ -41,6 +41,13 @@ func TestDriverMutate(t *testing.T) {
 			content, err := driver.GetContent(ctx, "/fdst")
 			So(err, ShouldBeNil)
 			So(string(content), ShouldEqual, "new")
+
+			entries, err := os.ReadDir(rootDir)
+			So(err, ShouldBeNil)
+
+			for _, entry := range entries {
+				So(entry.Name(), ShouldNotContainSubstring, ".replaced-")
+			}
 		})
 
 		Convey("moveFallback ignores a missing destination", func() {
