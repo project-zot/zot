@@ -73,7 +73,7 @@ func (fw *fileWriter) Write(buf []byte) (int, error) {
 	written, err := fw.buffered.Write(buf)
 	fw.size += int64(written)
 
-	return written, err
+	return written, mapError(fw.subPath, err)
 }
 
 // ReadFrom delegates to bufio's ReadFrom so io.Copy's fast path reaches
