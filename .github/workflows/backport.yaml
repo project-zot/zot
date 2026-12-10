@@ -1,49 +1,100 @@
 name: Backport merged changes
 
+# The workflow file is the one on the default branch. A maintainer comments
+# /backport on a merged pull request, or runs this workflow with that pull
+# request's number. The label chooses the other branch.
 on:
-  pull_request_target:
-    branches:
-      - main
-      - support/v2.1.x
+  issue_comment:
     types:
-      - closed
-      - labeled
+      - created
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Number of the merged pull request to backport
+        required: true
+        type: string
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: backport-${{ github.event.pull_request.number }}
+  group: backport-${{ github.event.issue.number || inputs.pull_number }}
   cancel-in-progress: false
 
 jobs:
   backport:
     if: >-
-      github.event.pull_request.merged == true &&
-      !contains(github.event.pull_request.labels.*.name, 'automated-backport') &&
+      github.event_name == 'workflow_dispatch' ||
       (
-        (github.event.pull_request.base.ref == 'main' &&
-         contains(github.event.pull_request.labels.*.name, 'support/v2.1.x') &&
-         (github.event.action == 'closed' || github.event.label.name == 'support/v2.1.x')) ||
-        (github.event.pull_request.base.ref == 'support/v2.1.x' &&
-         contains(github.event.pull_request.labels.*.name, 'main') &&
-         (github.event.action == 'closed' || github.event.label.name == 'main'))
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        (
+          github.event.comment.author_association == 'OWNER' ||
+          github.event.comment.author_association == 'MEMBER' ||
+          github.event.comment.author_association == 'COLLABORATOR'
+        ) &&
+        (
+          (github.event.comment.body || '') == '/backport' ||
+          startsWith(github.event.comment.body || '', '/backport ') ||
+          startsWith(github.event.comment.body || '', '/backport\n') ||
+          startsWith(github.event.comment.body || '', '/backport\r')
+        )
       )
     runs-on: ubuntu-latest
-    env:
-      TARGET_BRANCH: ${{ github.event.pull_request.base.ref == 'main' && 'support/v2.1.x' || 'main' }}
     steps:
-      # Inline on purpose: the workflow file always comes from main, but
-      # anything run from the checkout below comes from the base branch and
-      # would execute with the App's write token before main reviewed it.
-      - name: Check source branch name
+      - name: Resolve pull request
+        id: pr
         env:
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_NUMBER: ${{ github.event.inputs.pull_number }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ "$HEAD_REF" = "$TARGET_BRANCH" ]; then
-            echo "::error::Source branch name matches backport target $TARGET_BRANCH; Backport Action excludes it, including for fork branches. Port this change manually."
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            number=$INPUT_NUMBER
+          else
+            number=$ISSUE_NUMBER
+          fi
+          case $number in
+            ''|*[!0-9]*)
+              echo "::error::Pull request number must be digits."
+              exit 1
+              ;;
+          esac
+          gh api "repos/${REPO}/pulls/${number}" > "$RUNNER_TEMP/pr.json"
+          merged=$(jq -r '.merged' "$RUNNER_TEMP/pr.json")
+          base=$(jq -r '.base.ref' "$RUNNER_TEMP/pr.json")
+          head=$(jq -r '.head.ref' "$RUNNER_TEMP/pr.json")
+          if [ "$merged" != "true" ]; then
+            echo "::error::Pull request $number is not merged."
             exit 1
           fi
+          has_label() {
+            jq -e --arg name "$1" '.labels[] | select(.name == $name)' "$RUNNER_TEMP/pr.json" >/dev/null
+          }
+          if has_label "automated-backport"; then
+            echo "::error::Pull request $number has automated-backport and is not copied again."
+            exit 1
+          fi
+          target=
+          if [ "$base" = "main" ] && has_label "support/v2.1.x"; then
+            target=support/v2.1.x
+          elif [ "$base" = "support/v2.1.x" ] && has_label "main"; then
+            target=main
+          else
+            echo "::error::Add support/v2.1.x to a pull request merged to main, or main to a pull request merged to support/v2.1.x."
+            exit 1
+          fi
+          if [ "$head" = "$target" ]; then
+            echo "::error::Source branch name matches backport target $target; Backport Action excludes it, including for fork branches. Port this change manually."
+            exit 1
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
       - name: Check GitHub App configuration
         env:
           APP_ID: ${{ vars.BACKPORT_APP_ID }}
@@ -67,7 +118,7 @@ jobs:
       - name: Checkout trusted base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          ref: refs/heads/${{ steps.pr.outputs.base }}
           token: ${{ steps.app-token.outputs.token }}
           # The backport action uses checkout's credentials for git push.
           persist-credentials: true
@@ -80,12 +131,15 @@ jobs:
           user_id=$(gh api "users/${APP_SLUG}[bot]" --jq '.id')
           echo "name=${APP_SLUG}[bot]" >> "$GITHUB_OUTPUT"
           echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
-      - name: Open backport PR to ${{ env.TARGET_BRANCH }}
+      - name: Open backport PR to ${{ steps.pr.outputs.target }}
         id: backport
         uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
+        env:
+          TARGET_BRANCH: ${{ steps.pr.outputs.target }}
         with:
           github_token: ${{ steps.app-token.outputs.token }}
-          target_branches: ${{ env.TARGET_BRANCH }}
+          source_pr_number: ${{ steps.pr.outputs.number }}
+          target_branches: ${{ steps.pr.outputs.target }}
           label_pattern: ''
           add_labels: automated-backport
           copy_requested_reviewers: true
@@ -94,6 +148,8 @@ jobs:
           git_committer_email: ${{ steps.committer.outputs.email }}
       - name: Require a successful backport
         if: steps.backport.outputs.was_successful != 'true'
+        env:
+          TARGET_BRANCH: ${{ steps.pr.outputs.target }}
         run: |
           echo "::error::Backport to $TARGET_BRANCH failed; inspect the action logs and source PR comments."
           exit 1
