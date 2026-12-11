@@ -230,6 +230,9 @@ type Backend struct {
 	// SupportsRealPermanent: the backend can produce a real Permanent error (local
 	// chmod 000) in addition to injected ones.
 	SupportsRealPermanent bool
+	// SingleWalkRepos: GetRepositories derives valid OCI layouts directly
+	// from the flat Walk stream without calling per-directory List(repo).
+	SingleWalkRepos bool
 }
 
 // IsLocal reports whether the backend is the local filesystem.
@@ -244,7 +247,7 @@ func Local() Backend {
 
 // S3 is the S3 backend. It skips without S3MOCK_ENDPOINT.
 func S3() Backend {
-	return Backend{Name: "S3", Build: buildS3}
+	return Backend{Name: "S3", Build: buildS3, SingleWalkRepos: true}
 }
 
 // Azure is the Azure Blob backend. It skips without AZURITEMOCK_ENDPOINT.

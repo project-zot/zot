@@ -591,56 +591,65 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 	defer is.RUnlock(&lockLatency)
 
 	stores := make([]string, 0)
-	repos := make(map[string]struct{})
 
-	err := is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
-		if !fileInfo.IsDir() {
-			return nil
-		}
+	var err error
 
-		rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
-		if err != nil {
-			return nil //nolint:nilerr // ignore paths that are not under root dir
-		}
+	if is.useS3RepoWalk() {
+		err = is.walkS3Repos(func(rel string) {
+			stores = append(stores, rel)
+		})
+	} else {
+		repos := make(map[string]struct{})
 
-		rel = filepath.ToSlash(rel)
-
-		// skip the uploads, sync staging and blobs of a repository, no need to validate them
-		if isRepoContentDir(rel, repos) {
-			return driver.ErrSkipDir
-		}
-
-		ok, err := is.ValidateRepo(rel)
-		if errors.Is(err, zerr.ErrInvalidRepositoryName) {
-			// Names that can never be repos (e.g. lost+found): do not descend —
-			// listing unreadable FS dirs would fail the whole walk.
-			return driver.ErrSkipDir
-		}
-
-		if err != nil {
-			// Inventory callers (GC, dedupe, scrub) must fail closed on outages.
-			// HTTP catalog soft-skips via GetNextRepositories instead.
-			if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
-				is.log.Error().Err(err).Str("repository", rel).
-					Msg("storage failure validating repository candidate")
-
-				return err
+		err = is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
+			if !fileInfo.IsDir() {
+				return nil
 			}
 
-			return nil //nolint:nilerr
-		}
+			rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
+			if err != nil {
+				return nil //nolint:nilerr // ignore paths that are not under root dir
+			}
 
-		if !ok {
-			// Not an OCI layout yet, but the name is valid — keep walking children
-			// so nested repos (path "org" → "org/team") are still discovered.
+			rel = filepath.ToSlash(rel)
+
+			// skip the uploads, sync staging and blobs of a repository, no need to validate them
+			if isRepoContentDir(rel, repos) {
+				return driver.ErrSkipDir
+			}
+
+			ok, err := is.ValidateRepo(rel)
+			if errors.Is(err, zerr.ErrInvalidRepositoryName) {
+				// Names that can never be repos (e.g. lost+found): do not descend —
+				// listing unreadable FS dirs would fail the whole walk.
+				return driver.ErrSkipDir
+			}
+
+			if err != nil {
+				// Inventory callers (GC, dedupe, scrub) must fail closed on outages.
+				// HTTP catalog soft-skips via GetNextRepositories instead.
+				if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
+					is.log.Error().Err(err).Str("repository", rel).
+						Msg("storage failure validating repository candidate")
+
+					return err
+				}
+
+				return nil //nolint:nilerr
+			}
+
+			if !ok {
+				// Not an OCI layout yet, but the name is valid — keep walking children
+				// so nested repos (path "org" → "org/team") are still discovered.
+				return nil
+			}
+
+			stores = append(stores, rel)
+			repos[rel] = struct{}{}
+
 			return nil
-		}
-
-		stores = append(stores, rel)
-		repos[rel] = struct{}{}
-
-		return nil
-	})
+		})
+	}
 
 	if errclass.IsStorageObjectMissing(err) {
 		if walkErr := is.confirmEmptyStore(err); walkErr != nil {
