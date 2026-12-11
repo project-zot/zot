@@ -711,21 +711,28 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 func validateStorageConfigSection(
 	cfg *config.Config, logger zlog.Logger, storageConfig config.GlobalStorageConfig,
 ) error {
+	driverName := storageConstants.LocalStorageDriverName
+	if len(storageConfig.StorageDriver) != 0 {
+		driverName = fmt.Sprintf("%v", storageConfig.StorageDriver["name"])
+	}
+
 	// Redirect mode requires a backend capable of issuing external signed URLs.
-	// With local storage there is no target URL to redirect clients to.
-	if storageConfig.RedirectBlobURL && len(storageConfig.StorageDriver) == 0 {
+	// With local or sftp storage there is no target URL to redirect clients to.
+	if storageConfig.RedirectBlobURL &&
+		(driverName == storageConstants.LocalStorageDriverName || driverName == storageConstants.SFTPStorageDriverName) {
 		msg := "invalid storage config, redirectBlobURL is supported only for s3/gcs/azure storage"
 		logger.Error().Err(zerr.ErrBadConfig).Bool("redirectBlobURL", storageConfig.RedirectBlobURL).
-			Str("storageDriver", storageConstants.LocalStorageDriverName).Msg(msg)
+			Str("storageDriver", driverName).Msg(msg)
 
 		return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 	}
 
 	if len(storageConfig.StorageDriver) != 0 {
-		// enforce s3/gcs/azure driver in case of using storage driver
+		// enforce s3/gcs/azure/sftp driver in case of using storage driver
 		if storageConfig.StorageDriver["name"] != storageConstants.S3StorageDriverName &&
 			storageConfig.StorageDriver["name"] != storageConstants.GCSStorageDriverName &&
-			storageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName {
+			storageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName &&
+			storageConfig.StorageDriver["name"] != storageConstants.SFTPStorageDriverName {
 			msg := "unsupported storage driver"
 			logger.Error().Err(zerr.ErrBadConfig).Interface("storageDriver", storageConfig.StorageDriver["name"]).Msg(msg)
 
@@ -745,13 +752,20 @@ func validateStorageConfigSection(
 	// enforce s3/gcs driver on subpaths in case of using storage driver
 	if len(storageConfig.SubPaths) > 0 {
 		for route, subStorageConfig := range storageConfig.SubPaths {
+			subDriverName := storageConstants.LocalStorageDriverName
+			if len(subStorageConfig.StorageDriver) != 0 {
+				subDriverName = fmt.Sprintf("%v", subStorageConfig.StorageDriver["name"])
+			}
+
 			// Apply the same redirect precondition per subpath because subpaths can
 			// override driver config independently from the default store.
-			if subStorageConfig.RedirectBlobURL && len(subStorageConfig.StorageDriver) == 0 {
+			if subStorageConfig.RedirectBlobURL &&
+				(subDriverName == storageConstants.LocalStorageDriverName ||
+					subDriverName == storageConstants.SFTPStorageDriverName) {
 				msg := "invalid storage config, redirectBlobURL is supported only for s3/gcs/azure storage"
 				logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).
 					Bool("redirectBlobURL", subStorageConfig.RedirectBlobURL).
-					Str("storageDriver", storageConstants.LocalStorageDriverName).Msg(msg)
+					Str("storageDriver", subDriverName).Msg(msg)
 
 				return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 			}
@@ -759,7 +773,8 @@ func validateStorageConfigSection(
 			if len(subStorageConfig.StorageDriver) != 0 {
 				if subStorageConfig.StorageDriver["name"] != storageConstants.S3StorageDriverName &&
 					subStorageConfig.StorageDriver["name"] != storageConstants.GCSStorageDriverName &&
-					subStorageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName {
+					subStorageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName &&
+					subStorageConfig.StorageDriver["name"] != storageConstants.SFTPStorageDriverName {
 					msg := "unsupported storage driver"
 					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).Interface("storageDriver",
 						subStorageConfig.StorageDriver["name"]).Msg(msg)
@@ -999,6 +1014,12 @@ func validateAuthzPolicies(config *config.Config, logger zlog.Logger) error {
 	return nil
 }
 
+// the cloud drivers default remoteCache to true, sftp has no remote cache.
+func defaultsToRemoteCache(storageDriver map[string]any) bool {
+	return storageDriver != nil &&
+		fmt.Sprintf("%v", storageDriver["name"]) != storageConstants.SFTPStorageDriverName
+}
+
 //nolint:gocyclo,cyclop,nestif
 func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logger zlog.Logger) {
 	defaultVal := true
@@ -1205,7 +1226,8 @@ func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logge
 
 	// if dedupe is true but remoteCache bool not set in config file
 	// for cloud based storage, remoteCache defaults to true
-	if config.Storage.Dedupe && !viperInstance.IsSet("storage::remotecache") && config.Storage.StorageDriver != nil {
+	if config.Storage.Dedupe && !viperInstance.IsSet("storage::remotecache") &&
+		defaultsToRemoteCache(config.Storage.StorageDriver) {
 		config.Storage.RemoteCache = true
 	}
 
@@ -1242,7 +1264,8 @@ func applyDefaultValues(config *config.Config, viperInstance *viper.Viper, logge
 	for name, storageConfig := range config.Storage.SubPaths {
 		// if dedupe is true but remoteCache bool not set in config file
 		// for cloud based storage, remoteCache defaults to true
-		if storageConfig.Dedupe && !viperInstance.IsSet("storage::subpaths::"+name+"::remotecache") && storageConfig.StorageDriver != nil { //nolint:lll
+		if storageConfig.Dedupe && !viperInstance.IsSet("storage::subpaths::"+name+"::remotecache") &&
+			defaultsToRemoteCache(storageConfig.StorageDriver) {
 			storageConfig.RemoteCache = true
 		}
 

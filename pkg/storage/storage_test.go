@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -50,6 +51,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/test/azurite"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
+	"zotregistry.dev/zot/v2/pkg/test/sftpd"
 	tskip "zotregistry.dev/zot/v2/pkg/test/skip"
 )
 
@@ -2121,6 +2123,75 @@ func TestStorageSubpaths(t *testing.T) {
 
 		_, err := storage.New(config, nil, nil, zlog.NewTestLogger(), nil)
 		So(err, ShouldNotBeNil)
+	})
+}
+
+// TestSFTPStoreRootWiring catches rootDir and cacheDir being passed to
+// sftp.NewImageStore swapped, which still compiles and leaves every other test
+// green while blobs land on the local cache disk. RootDir() is "/" when the
+// store is wired correctly, and the cache dir path when it is not.
+func TestSFTPStoreRootWiring(t *testing.T) {
+	Convey("sftp image store root is the remote path, not the local cache dir", t, func() {
+		Convey("default store", func() {
+			localCacheDir := t.TempDir()
+			server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir()})
+			host, port, err := net.SplitHostPort(server.Addr)
+			So(err, ShouldBeNil)
+
+			cfg := &config.Config{
+				Storage: config.GlobalStorageConfig{
+					StorageConfig: config.StorageConfig{
+						RootDirectory: localCacheDir,
+						StorageDriver: map[string]any{
+							"name":            "sftp",
+							"host":            host,
+							"port":            port,
+							"username":        server.Username,
+							"password":        server.Password,
+							"insecurehostkey": true,
+							"rootdirectory":   "/remote/zot",
+						},
+					},
+				},
+			}
+
+			storeController, err := storage.New(cfg, nil, nil, zlog.NewTestLogger(), nil)
+			So(err, ShouldBeNil)
+			So(storeController.DefaultStore.RootDir(), ShouldEqual, "/")
+			So(storeController.DefaultStore.RootDir(), ShouldNotEqual, localCacheDir)
+		})
+
+		Convey("subpath store", func() {
+			localCacheDir := t.TempDir()
+			server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir()})
+			host, port, err := net.SplitHostPort(server.Addr)
+			So(err, ShouldBeNil)
+
+			cfg := &config.Config{
+				Storage: config.GlobalStorageConfig{
+					StorageConfig: config.StorageConfig{RootDirectory: t.TempDir()},
+					SubPaths: map[string]config.StorageConfig{
+						"/a": {
+							RootDirectory: localCacheDir,
+							StorageDriver: map[string]any{
+								"name":            "sftp",
+								"host":            host,
+								"port":            port,
+								"username":        server.Username,
+								"password":        server.Password,
+								"insecurehostkey": true,
+								"rootdirectory":   "/remote/zot-a",
+							},
+						},
+					},
+				},
+			}
+
+			storeController, err := storage.New(cfg, nil, nil, zlog.NewTestLogger(), nil)
+			So(err, ShouldBeNil)
+			So(storeController.SubStore["/a"].RootDir(), ShouldEqual, "/")
+			So(storeController.SubStore["/a"].RootDir(), ShouldNotEqual, localCacheDir)
+		})
 	})
 }
 

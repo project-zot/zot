@@ -37,6 +37,7 @@ const (
 	GCSStorageDriverName        = "gcs"
 	AzureStorageDriverName      = "azure"
 	LocalStorageDriverName      = "local"
+	SFTPStorageDriverName       = "sftp"
 	// DedupeRestoreCompleteMarker is written at the image store root when a full dedupe-restore
 	// pass has completed. Its presence means no deduped blobs remain, so subsequent startups
 	// with dedupe=false can skip the expensive per-digest restore scan. The marker is deleted
