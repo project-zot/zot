@@ -3,6 +3,7 @@ package sftp //nolint:testpackage // white-box test: needs the unexported newTes
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -11,8 +12,10 @@ import (
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	. "github.com/smartystreets/goconvey/convey"
+	"golang.org/x/crypto/ssh"
 
 	zerr "zotregistry.dev/zot/v2/errors"
+	"zotregistry.dev/zot/v2/pkg/test/sftpd"
 )
 
 func TestDriverWrite(t *testing.T) {
@@ -285,12 +288,23 @@ func TestDriverWrite(t *testing.T) {
 	})
 }
 
-// TestIOCopyRoundTrip exercises fileWriter.ReadFrom and readCloser.WriteTo,
-// the two production paths zot's imagestore actually drives via io.Copy in
-// both directions (godigest.FromReader and blob upload/scrub). Every other
-// test in this package uses Write or io.ReadAll, neither of which reaches
-// either method, so this is the only behavioural coverage of them. The
-// payload is larger than pkg/sftp's 32KiB maxPacket so Reader's io.Copy
+// sftpPacketSize is pkg/sftp's default maxPacket.
+const sftpPacketSize = 32 * 1024
+
+// patternedPayload returns n bytes whose pattern does not repeat on packet
+// boundaries, so a misplaced or missing packet shows up in a comparison.
+func patternedPayload(n int) []byte {
+	payload := make([]byte, n)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	return payload
+}
+
+// TestIOCopyRoundTrip drives io.Copy in both directions, as zot's imagestore
+// does: into fileWriter's Write, and out through readCloser.WriteTo, which no
+// other test in this package reaches. The payload is larger than pkg/sftp's 32KiB maxPacket so Reader's io.Copy
 // takes File.WriteTo's size-dependent branch instead of its single-packet
 // shortcut, which is what made the UseFstat(true) client option load-bearing:
 // WriteTo sizes itself by stat'ing the file, and stat-by-path (the pre-fix
@@ -301,18 +315,13 @@ func TestIOCopyRoundTrip(t *testing.T) {
 		driver, _ := newTestDriver(t)
 		ctx := context.Background()
 
-		const payloadSize = 3*32*1024 + 17 // > maxPacket, not aligned to a packet boundary
-
-		payload := make([]byte, payloadSize)
-		for i := range payload {
-			payload[i] = byte(i % 251)
-		}
+		payload := patternedPayload(3*sftpPacketSize + 17) // not aligned to a packet boundary
 
 		writer, err := driver.Writer(ctx, "/copied", false)
 		So(err, ShouldBeNil)
 
-		// io.LimitReader strips *bytes.Reader's own WriteTo so io.Copy falls
-		// through to writer's ReadFrom instead of bypassing it.
+		// io.LimitReader strips *bytes.Reader's own WriteTo, as an HTTP body
+		// has none, so io.Copy buffers through writer's Write.
 		written, err := io.Copy(writer, io.LimitReader(bytes.NewReader(payload), int64(len(payload))))
 		So(err, ShouldBeNil)
 		So(written, ShouldEqual, int64(len(payload)))
@@ -333,4 +342,106 @@ func TestIOCopyRoundTrip(t *testing.T) {
 
 		So(out.Bytes(), ShouldResemble, payload)
 	})
+}
+
+// TestResumeAfterFailedConcurrentWrite fails one packet in the middle of a
+// concurrent write while the packets after it still land. Without the trim
+// the file would end past a hole of zeros, and an append Writer resuming at
+// the file's end would commit a corrupt upload.
+func TestResumeAfterFailedConcurrentWrite(t *testing.T) {
+	Convey("a failed concurrent write is trimmed so an append Writer resumes without a hole", t, func() {
+		const failAt = 2 * sftpPacketSize
+
+		driver, _ := newTestDriverWithOptions(t, sftpd.Options{
+			WrapChannel: func(channel ssh.Channel) io.ReadWriteCloser {
+				return &failingWriteChannel{Channel: channel, failAt: failAt}
+			},
+		})
+		ctx := context.Background()
+
+		// Larger than the write buffer, so Write hands it to pkg/sftp in one
+		// concurrent write instead of only buffering it.
+		payload := patternedPayload(writeBufferSize + 17)
+
+		writer, err := driver.Writer(ctx, "/upload", false)
+		So(err, ShouldBeNil)
+
+		_, err = writer.Write(payload)
+		So(err, ShouldNotBeNil)
+		So(writer.Size(), ShouldEqual, int64(failAt))
+		So(writer.Close(), ShouldNotBeNil)
+
+		info, err := driver.Stat(ctx, "/upload")
+		So(err, ShouldBeNil)
+		So(info.Size(), ShouldEqual, int64(failAt))
+
+		resumed, err := driver.Writer(ctx, "/upload", true)
+		So(err, ShouldBeNil)
+		So(resumed.Size(), ShouldEqual, int64(failAt))
+
+		_, err = resumed.Write(payload[failAt:])
+		So(err, ShouldBeNil)
+		So(resumed.Commit(ctx), ShouldBeNil)
+		So(resumed.Close(), ShouldBeNil)
+
+		content, err := driver.GetContent(ctx, "/upload")
+		So(err, ShouldBeNil)
+		So(bytes.Equal(content, payload), ShouldBeTrue)
+	})
+}
+
+const sshFxpWrite = 6
+
+// failingWriteChannel frames the client's SFTP packets and corrupts the handle
+// of the first WRITE at failAt, so the server answers that packet with a
+// bad-handle error and processes every other packet normally.
+type failingWriteChannel struct {
+	ssh.Channel
+
+	failAt  uint64
+	failed  bool
+	pending []byte
+}
+
+func (c *failingWriteChannel) Read(buf []byte) (int, error) {
+	if len(c.pending) == 0 {
+		var length [4]byte
+		if _, err := io.ReadFull(c.Channel, length[:]); err != nil {
+			return 0, err
+		}
+
+		body := make([]byte, binary.BigEndian.Uint32(length[:]))
+		if _, err := io.ReadFull(c.Channel, body); err != nil {
+			return 0, err
+		}
+
+		c.corruptTargetWrite(body)
+		c.pending = append(length[:], body...)
+	}
+
+	n := copy(buf, c.pending)
+	c.pending = c.pending[n:]
+
+	return n, nil
+}
+
+// corruptTargetWrite reads a WRITE body as type(1) id(4) handle-length(4)
+// handle offset(8) data.
+func (c *failingWriteChannel) corruptTargetWrite(body []byte) {
+	const handleStart = 9
+
+	if c.failed || len(body) < handleStart || body[0] != sshFxpWrite {
+		return
+	}
+
+	offsetStart := handleStart + int(binary.BigEndian.Uint32(body[5:handleStart]))
+	if len(body) < offsetStart+8 || binary.BigEndian.Uint64(body[offsetStart:]) != c.failAt {
+		return
+	}
+
+	c.failed = true
+
+	for i := handleStart; i < offsetStart; i++ {
+		body[i] = 'x'
+	}
 }
