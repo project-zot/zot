@@ -571,6 +571,84 @@ func validateRemoteSessionStoreConfig(cfg *config.Config, logger zlog.Logger) er
 	return nil
 }
 
+func validateOTelConfig(cfg *extconf.ExtensionConfig) error {
+	if !cfg.IsOTelEnabled() {
+		return nil
+	}
+
+	otelCfg := cfg.GetOTelConfig()
+
+	if otelCfg.Protocol != "" && otelCfg.Protocol != "grpc" && otelCfg.Protocol != "http" {
+		return fmt.Errorf("%w: %q", zerr.ErrInvalidOTelProtocol, otelCfg.Protocol)
+	}
+
+	if otelCfg.Traces != nil && otelCfg.Traces.SampleRatio != nil &&
+		(*otelCfg.Traces.SampleRatio < 0 || *otelCfg.Traces.SampleRatio > 1) {
+		return fmt.Errorf("%w: %v", zerr.ErrInvalidOTelSampleRatio, *otelCfg.Traces.SampleRatio)
+	}
+
+	if otelCfg.Metrics != nil && otelCfg.Metrics.Interval < 0 {
+		return fmt.Errorf("%w: %s", zerr.ErrInvalidOTelInterval, otelCfg.Metrics.Interval)
+	}
+
+	scheme, err := validateOTelEndpoint(otelCfg.Endpoint)
+	if err != nil {
+		return err
+	}
+
+	return validateOTelTLS(otelCfg, scheme)
+}
+
+// validateOTelEndpoint makes sure that the endpoint is valid. It returns its URL scheme in lower case,
+// or an empty string if it is host:port or unset.
+// The error does not contain the endpoint, because it can hold a secret.
+func validateOTelEndpoint(endpoint string) (string, error) {
+	if endpoint == "" {
+		return "", nil
+	}
+
+	parsed, err := extconf.ParseOTelEndpoint(endpoint)
+	if err != nil {
+		return "", err
+	}
+
+	return parsed.Scheme, nil
+}
+
+func validateOTelTLS(otelCfg *extconf.OTelConfig, scheme string) error {
+	if otelCfg.Insecure && scheme == "https" {
+		return fmt.Errorf("%w: insecure cannot be used with an https endpoint", zerr.ErrInvalidOTelTLS)
+	}
+
+	if otelCfg.TLS == nil {
+		return nil
+	}
+
+	if otelCfg.Insecure {
+		return fmt.Errorf("%w: insecure cannot be combined with tls", zerr.ErrInvalidOTelTLS)
+	}
+
+	if scheme == "http" {
+		return fmt.Errorf("%w: tls cannot be used with an http endpoint", zerr.ErrInvalidOTelTLS)
+	}
+
+	if (otelCfg.TLS.Cert == "") != (otelCfg.TLS.Key == "") {
+		return fmt.Errorf("%w: cert and key must be set together", zerr.ErrInvalidOTelTLS)
+	}
+
+	for _, file := range []string{otelCfg.TLS.CACert, otelCfg.TLS.Cert, otelCfg.TLS.Key} {
+		if file == "" {
+			continue
+		}
+
+		if _, err := os.Stat(file); err != nil {
+			return fmt.Errorf("%w: %w", zerr.ErrInvalidOTelTLS, err)
+		}
+	}
+
+	return nil
+}
+
 func validateMetricsConfig(cfg *extconf.ExtensionConfig) error {
 	metricsCfg := cfg.GetMetricsPrometheusConfig()
 	if metricsCfg == nil {
@@ -628,6 +706,13 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 		if metricsValErr := validateMetricsConfig(extensionsConfig); metricsValErr != nil {
 			joinedErr := errors.Join(zerr.ErrBadConfig, metricsValErr)
 			logger.Error().Err(joinedErr).Msg("invalid metrics config")
+
+			return joinedErr
+		}
+
+		if otelValErr := validateOTelConfig(extensionsConfig); otelValErr != nil {
+			joinedErr := errors.Join(zerr.ErrBadConfig, otelValErr)
+			logger.Error().Err(joinedErr).Msg("invalid otel config")
 
 			return joinedErr
 		}

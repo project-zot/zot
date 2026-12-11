@@ -112,8 +112,8 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 
 			// Stop timer
 			end := time.Now()
-			latency := end.Sub(start)
-			latency = latency.Truncate(time.Second)
+			elapsed := end.Sub(start)
+			latency := elapsed.Truncate(time.Second)
 
 			clientIP := request.RemoteAddr
 			method := request.Method
@@ -151,6 +151,9 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 				monitoring.IncHTTPConnRequests(ctlr.Metrics, method, strconv.Itoa(statusCode))
 				monitoring.ObserveHTTPRepoLatency(ctlr.Metrics, path, latency)     // summary
 				monitoring.ObserveHTTPMethodLatency(ctlr.Metrics, method, latency) // histogram
+				// The OTel histogram needs subsecond precision, and the repository name must not come
+				// from the query string, so it gets the elapsed time and the path without the query.
+				monitoring.ObserveRepoRequestDuration(ctlr.Metrics, request.URL.Path, statusCode, elapsed)
 			}
 
 			log.Str("component", "session").
