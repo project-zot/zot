@@ -141,19 +141,16 @@ given an interval and a Scheduler.
 // CleanImageStorePeriodically submits a periodic GC sweep of the image store to the scheduler,
 // and returns an OnDemand for running GC before the next periodic sweep is due.
 func (gc GarbageCollect) CleanImageStorePeriodically(interval time.Duration, sch *scheduler.Scheduler) *OnDemand {
-	processedRepos := make(map[string]struct{})
-
 	maxDelay := gc.opts.MaxSchedulerDelay
 	if maxDelay <= 0 {
 		maxDelay = 30 * time.Second // default value
 	}
 
 	generator := &GCTaskGenerator{
-		imgStore:       gc.imgStore,
-		gc:             gc,
-		processedRepos: processedRepos,
-		maxDelay:       maxDelay,
-		timeWindow:     gc.opts.TimeWindow,
+		imgStore:   gc.imgStore,
+		gc:         gc,
+		maxDelay:   maxDelay,
+		timeWindow: gc.opts.TimeWindow,
 	}
 
 	sch.SubmitGenerator(generator, interval, scheduler.MediumPriority)
@@ -168,12 +165,26 @@ It also gc referrers with missing subject if the Referrer Option is enabled
 It also gc untagged manifests.
 */
 func (gc GarbageCollect) CleanRepo(ctx context.Context, repo string) error {
+	return gc.runCleanRepo(ctx, repo, false)
+}
+
+// runCleanRepo is CleanRepo. With skipDeleted, a repository whose directory no longer exists is
+// skipped instead of being reported as a failed run: a sweep lists the repositories when it
+// starts, and one of them can be deleted before its task runs.
+func (gc GarbageCollect) runCleanRepo(ctx context.Context, repo string, skipDeleted bool) error {
 	gc.log.Info().Str("module", "gc").
 		Msg("executing gc of orphaned blobs for " + path.Join(gc.imgStore.RootDir(), repo))
 
 	start := time.Now()
 
 	if err := gc.cleanRepo(ctx, repo); err != nil {
+		if skipDeleted && errors.Is(err, zerr.ErrRepoNotFound) && common.IsRepoDirMissing(gc.imgStore, repo) {
+			gc.log.Info().Str("module", "gc").
+				Msg("skipping gc of " + path.Join(gc.imgStore.RootDir(), repo) + ", the repository no longer exists")
+
+			return nil
+		}
+
 		monitoring.ObserveGCDuration(gc.metrics, time.Since(start))
 		monitoring.IncGCRuns(gc.metrics, true)
 
@@ -1528,18 +1539,16 @@ func getDescriptorTag(desc ispec.Descriptor) (string, bool) {
 type GCTaskGenerator struct {
 	imgStore          types.ImageStore
 	gc                GarbageCollect
-	processedRepos    map[string]struct{}
 	nextRun           time.Time
 	done              bool
 	rand              *rand.Rand
 	maxDelay          time.Duration
 	timeWindow        config.GCTimeWindow
 	loggedWindowDefer bool
-	// nextRepo and nextRepoErr are the result of looking up the repository to hand out next,
-	// if nextRepoKnown, looked up with the previous one.
-	nextRepo      string
-	nextRepoErr   error
-	nextRepoKnown bool
+	// repos are the repositories the sweep has not handed out yet, if listed: the store is
+	// listed once, when the sweep starts.
+	repos  []string
+	listed bool
 	// sweep tracks the status of the current or last sweep.
 	sweep sweepState
 	// forceSweep lets the next sweep start outside the time window, when requested on demand.
@@ -1563,7 +1572,7 @@ func (gen *GCTaskGenerator) Name() string {
 }
 
 func (gen *GCTaskGenerator) Next() (scheduler.Task, error) {
-	if len(gen.processedRepos) == 0 && gen.nextRun.IsZero() {
+	if !gen.listed && gen.nextRun.IsZero() {
 		gen.rand = rand.New(rand.NewSource(time.Now().UTC().UnixNano())) //nolint: gosec
 	}
 
@@ -1571,28 +1580,21 @@ func (gen *GCTaskGenerator) Next() (scheduler.Task, error) {
 
 	gen.nextRun = time.Now().Add(delay)
 
-	// the lookup below marks repositories of other members as processed, so check this first
-	startingSweep := len(gen.processedRepos) == 0
-
-	repo, err := gen.nextRepo, gen.nextRepoErr
-	if !gen.nextRepoKnown {
-		repo, err = gen.getNextOwnedRepository()
-	}
-
-	gen.nextRepoKnown = false
-
-	if startingSweep {
+	if !gen.listed {
 		gen.sweep.start()
+
+		repos, err := gen.listOwnedRepositories()
+		if err != nil {
+			// the scheduler retries the generator later, so the sweep keeps running
+			gen.sweep.setError(err)
+
+			return nil, err
+		}
+
+		gen.repos, gen.listed = repos, true
 	}
 
-	if err != nil {
-		// the scheduler retries the generator later, so the sweep keeps running
-		gen.sweep.setError(err)
-
-		return nil, err
-	}
-
-	if repo == "" {
+	if len(gen.repos) == 0 {
 		gen.done = true
 		// a request which raced with this sweep's start is covered by this sweep
 		gen.forceSweep.Store(false)
@@ -1601,41 +1603,34 @@ func (gen *GCTaskGenerator) Next() (scheduler.Task, error) {
 		return nil, nil //nolint:nilnil
 	}
 
-	gen.processedRepos[repo] = struct{}{}
+	repo := gen.repos[0]
+	gen.repos = gen.repos[1:]
 
-	// Look up the next repository now, so that after the last one the call which ends the sweep
-	// doesn't wait for the delay. The next call returns the result, error included.
-	gen.nextRepo, gen.nextRepoErr = gen.getNextOwnedRepository()
-	gen.nextRepoKnown = true
-
-	if gen.nextRepo == "" && gen.nextRepoErr == nil {
+	// after the last repository, the call which ends the sweep doesn't wait for the delay
+	if len(gen.repos) == 0 {
 		gen.nextRun = time.Now()
 	}
 
 	gen.sweep.taskStarted()
 
 	task := NewGCTask(gen.imgStore, gen.gc, repo)
+	task.skipDeleted = true
 	task.onDone = gen.sweep.taskDone
 
 	return task, nil
 }
 
-// getNextOwnedRepository returns the next repository the local member owns by the cluster hash,
-// or an empty name when there is none left. Repositories owned by other members are marked
-// as processed, so the sweep still ends once every repository has been seen.
-func (gen *GCTaskGenerator) getNextOwnedRepository() (string, error) {
-	for {
-		repo, err := gen.imgStore.GetNextRepository(gen.processedRepos)
-		if err != nil || repo == "" {
-			return repo, err
-		}
-
-		if gen.gc.isRepoOwnedLocally(repo) {
-			return repo, nil
-		}
-
-		gen.processedRepos[repo] = struct{}{}
+// listOwnedRepositories returns the repositories of the store, without those another member
+// owns by the cluster hash.
+func (gen *GCTaskGenerator) listOwnedRepositories() ([]string, error) {
+	repos, err := gen.imgStore.GetRepositories()
+	if err != nil {
+		return nil, err
 	}
+
+	return slices.DeleteFunc(repos, func(repo string) bool {
+		return !gen.gc.isRepoOwnedLocally(repo)
+	}), nil
 }
 
 // isRepoOwnedLocally reports whether the local member owns repo by the cluster hash.
@@ -1672,10 +1667,9 @@ func (gen *GCTaskGenerator) IsReady() bool {
 	}
 
 	// Only gate the start of a new sweep on the configured time window. Once a sweep
-	// has begun (processedRepos is non-empty), let it run to completion regardless of
-	// the window, so GC work stays amortized instead of stalling mid-sweep until the
-	// window reopens the next day.
-	startingNewSweep := len(gen.processedRepos) == 0 && gen.nextRun.IsZero()
+	// has begun, let it run to completion regardless of the window, so GC work stays
+	// amortized instead of stalling mid-sweep until the window reopens the next day.
+	startingNewSweep := !gen.listed && gen.nextRun.IsZero()
 
 	// Don't start a new sweep while tasks of the last one are still queued or running, so that
 	// the status reports when each sweep finishes.
@@ -1701,16 +1695,17 @@ func (gen *GCTaskGenerator) IsReady() bool {
 }
 
 func (gen *GCTaskGenerator) Reset() {
-	gen.processedRepos = make(map[string]struct{})
+	gen.repos, gen.listed = nil, false
 	gen.done = false
 	gen.nextRun = time.Time{}
-	gen.nextRepo, gen.nextRepoErr, gen.nextRepoKnown = "", nil, false
 }
 
 type gcTask struct {
 	imgStore types.ImageStore
 	gc       GarbageCollect
 	repo     string
+	// skipDeleted is set on the tasks of a sweep, see runCleanRepo.
+	skipDeleted bool
 	// onDone, if set, is called with the result once the task has run.
 	onDone func(err error)
 }
@@ -1722,7 +1717,7 @@ func NewGCTask(imgStore types.ImageStore, gc GarbageCollect, repo string,
 
 func (gct *gcTask) DoWork(ctx context.Context) error {
 	// run task
-	err := gct.gc.CleanRepo(ctx, gct.repo) //nolint: contextcheck
+	err := gct.gc.runCleanRepo(ctx, gct.repo, gct.skipDeleted) //nolint: contextcheck
 
 	if gct.onDone != nil {
 		gct.onDone(err)

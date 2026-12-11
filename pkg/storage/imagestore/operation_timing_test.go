@@ -240,3 +240,52 @@ func TestGetNextRepositoryOperationTime(t *testing.T) {
 		So(holdSum, ShouldBeGreaterThan, 0)
 	})
 }
+
+func TestGetRepositoriesOperationTime(t *testing.T) {
+	Convey("GetRepositories records the lock wait and the walk as the lock hold", t, func() {
+		log := zlog.NewTestLogger()
+		metrics := monitoring.NewMetricsServer(true, log)
+		defer metrics.Stop()
+
+		imgStore := local.NewImageStore(t.TempDir(), false, false, log, metrics, nil, nil, nil, nil)
+		So(imgStore.InitRepo(context.Background(), "repo"), ShouldBeNil)
+
+		held := make(chan struct{})
+		released := make(chan struct{})
+
+		var releasedAt time.Time
+
+		go func() {
+			defer close(released)
+
+			_ = imgStore.WithBlobstoreLock(func() error {
+				close(held)
+				time.Sleep(30 * time.Millisecond)
+				releasedAt = time.Now()
+
+				return nil
+			})
+		}()
+
+		<-held
+
+		repos, err := imgStore.GetRepositories()
+		finished := time.Now()
+
+		<-released
+
+		So(err, ShouldBeNil)
+		So(repos, ShouldResemble, []string{"repo"})
+		So(finished.Before(releasedAt), ShouldBeFalse)
+
+		waitCount, waitSum := operationTime(metrics,
+			storageConstants.StorageOpGetRepositories, storageConstants.StoragePartLockWait)
+		So(waitCount, ShouldEqual, 1)
+		So(waitSum, ShouldBeGreaterThan, 0)
+
+		holdCount, holdSum := operationTime(metrics,
+			storageConstants.StorageOpGetRepositories, storageConstants.StoragePartLockHold)
+		So(holdCount, ShouldEqual, 1)
+		So(holdSum, ShouldBeGreaterThan, 0)
+	})
+}

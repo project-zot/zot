@@ -587,8 +587,18 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 
 	dir := is.rootDir
 
+	timing := operationTiming{operation: storageConstants.StorageOpGetRepositories}
+	defer timing.publish(is.metrics)
+
+	lockStart := time.Now()
+
 	is.RLock(&lockLatency)
 	defer is.RUnlock(&lockLatency)
+
+	lockAcquired := time.Now()
+	timing.observe(storageConstants.StoragePartLockWait, lockStart)
+
+	defer timing.observe(storageConstants.StoragePartLockHold, lockAcquired)
 
 	stores := make([]string, 0)
 	repos := make(map[string]struct{})

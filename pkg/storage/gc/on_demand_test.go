@@ -304,12 +304,8 @@ func newBlockingStore() *blockingStore {
 
 	store.MockedImageStore = mocks.MockedImageStore{
 		RootDirFn: func() string { return "/mock" },
-		GetNextRepositoryFn: func(processedRepos map[string]struct{}) (string, error) {
-			if _, ok := processedRepos[onDemandRepo]; ok {
-				return "", nil
-			}
-
-			return onDemandRepo, nil
+		GetRepositoriesFn: func() ([]string, error) {
+			return []string{onDemandRepo}, nil
 		},
 		// CleanRepo reads the repository index first
 		GetIndexContentFn: func(repo string) ([]byte, error) {
@@ -458,12 +454,12 @@ func TestGarbageCollectOnDemandListError(t *testing.T) {
 
 		store := mocks.MockedImageStore{
 			RootDirFn: func() string { return "/mock" },
-			GetNextRepositoryFn: func(processedRepos map[string]struct{}) (string, error) {
+			GetRepositoriesFn: func() ([]string, error) {
 				if failing.Load() {
-					return "", errIndexUnavailable
+					return nil, errIndexUnavailable
 				}
 
-				return "", nil
+				return []string{}, nil
 			},
 		}
 

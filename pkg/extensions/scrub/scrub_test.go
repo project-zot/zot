@@ -12,6 +12,7 @@ import (
 
 	. "github.com/smartystreets/goconvey/convey"
 
+	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
@@ -20,9 +21,11 @@ import (
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/storage"
 	"zotregistry.dev/zot/v2/pkg/storage/cache"
+	"zotregistry.dev/zot/v2/pkg/storage/errclass"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
 	test "zotregistry.dev/zot/v2/pkg/test/common"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
+	"zotregistry.dev/zot/v2/pkg/test/mocks"
 	ociutils "zotregistry.dev/zot/v2/pkg/test/oci-utils"
 )
 
@@ -277,5 +280,108 @@ func TestRunScrubRepo(t *testing.T) {
 		So(string(data), ShouldContainSubstring,
 			"failed to run scrub for "+imgStore.RootDir())
 		So(os.Chmod(path.Join(dir, repoName), 0o755), ShouldBeNil)
+	})
+}
+
+func TestRunScrubRepoDeleted(t *testing.T) {
+	Convey("A repository deleted from a local store", t, func(c C) {
+		logFile := test.MakeTempFile(t, "zot-log.txt")
+		logPath := logFile.Name()
+
+		dir := t.TempDir()
+		log := log.NewLoggerWithWriter("debug", io.MultiWriter(os.Stdout, logFile))
+		imgStore := local.NewImageStore(dir, false, false, log, monitoring.NewNopMetricServer(), nil, nil, nil, nil)
+
+		srcStorageCtlr := ociutils.GetDefaultStoreController(dir, log)
+
+		err := WriteImageToFileSystem(CreateRandomImage(), repoName, "0.0.1", srcStorageCtlr)
+		So(err, ShouldBeNil)
+
+		logs := func() string {
+			data, err := os.ReadFile(logPath)
+			So(err, ShouldBeNil)
+
+			return string(data)
+		}
+
+		Convey("has nothing to scrub for the task of a generator's run", func() {
+			So(os.RemoveAll(path.Join(dir, repoName)), ShouldBeNil)
+
+			err := scrub.NewSweepTask(imgStore, repoName, log).DoWork(context.Background())
+			So(err, ShouldBeNil)
+			So(logs(), ShouldContainSubstring, "skipping scrub of "+path.Join(dir, repoName))
+			So(logs(), ShouldNotContainSubstring, "failed to run scrub for")
+		})
+
+		Convey("is still reported outside a generator's run", func() {
+			So(os.RemoveAll(path.Join(dir, repoName)), ShouldBeNil)
+
+			err := scrub.RunScrubRepo(context.Background(), imgStore, repoName, log)
+			So(err, ShouldNotBeNil)
+
+			err = scrub.NewTask(imgStore, repoName, log).DoWork(context.Background())
+			So(err, ShouldNotBeNil)
+			So(logs(), ShouldContainSubstring, "failed to run scrub for "+path.Join(dir, repoName))
+			So(logs(), ShouldNotContainSubstring, "skipping scrub of")
+		})
+
+		Convey("is still reported when only its index.json is gone", func() {
+			So(os.Remove(path.Join(dir, repoName, "index.json")), ShouldBeNil)
+
+			err := scrub.NewSweepTask(imgStore, repoName, log).DoWork(context.Background())
+			So(err, ShouldNotBeNil)
+			So(logs(), ShouldContainSubstring, "failed to run scrub for "+path.Join(dir, repoName))
+			So(logs(), ShouldNotContainSubstring, "skipping scrub of")
+		})
+	})
+
+	Convey("The task of a generator's run", t, func(c C) {
+		logFile := test.MakeTempFile(t, "zot-log.txt")
+		logPath := logFile.Name()
+
+		log := log.NewLoggerWithWriter("debug", io.MultiWriter(os.Stdout, logFile))
+		missing := errclass.Wrap(zerr.ErrRepoNotFound, errclass.MarkMissing(os.ErrNotExist))
+		validations := 0
+
+		Convey("still reports a repository which loses its index.json while it is checked", func() {
+			imgStore := mocks.MockedImageStore{
+				ValidateRepoFn: func(name string) (bool, error) {
+					validations++
+
+					// the layout is whole when the check starts, the probe then finds it incomplete
+					return validations == 1, nil
+				},
+				GetIndexContentFn: func(repo string) ([]byte, error) {
+					return []byte{}, missing
+				},
+			}
+
+			err := scrub.NewSweepTask(imgStore, repoName, log).DoWork(context.Background())
+			So(err, ShouldEqual, missing)
+			So(validations, ShouldEqual, 2)
+		})
+
+		Convey("still reports a deleted repository when storage fails to say that it is gone", func() {
+			imgStore := mocks.MockedImageStore{
+				ValidateRepoFn: func(name string) (bool, error) {
+					validations++
+
+					if validations == 1 {
+						return false, missing
+					}
+
+					return false, errclass.MarkTransient(os.ErrDeadlineExceeded)
+				},
+			}
+
+			err := scrub.NewSweepTask(imgStore, repoName, log).DoWork(context.Background())
+			So(err, ShouldEqual, missing)
+			So(validations, ShouldEqual, 2)
+		})
+
+		data, err := os.ReadFile(logPath)
+		So(err, ShouldBeNil)
+		So(string(data), ShouldContainSubstring, "failed to run scrub for "+repoName)
+		So(string(data), ShouldNotContainSubstring, "skipping scrub of")
 	})
 }
