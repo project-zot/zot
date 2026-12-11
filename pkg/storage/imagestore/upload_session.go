@@ -45,6 +45,10 @@ type uploadSession struct {
 	// held; a nil digester means the hash is unknown.
 	digester hash.Hash
 	hashed   int64
+
+	// directDigest is set when a monolithic PUT stored the blob straight at
+	// its final path (direct_write.go), until the upload is finished.
+	directDigest atomic.Pointer[godigest.Digest]
 }
 
 // digestAlgorithmMismatch is true when the client sent POST digest-algorithm

@@ -53,6 +53,7 @@ import (
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
 	"zotregistry.dev/zot/v2/pkg/storage"
 	storageCommon "zotregistry.dev/zot/v2/pkg/storage/common"
+	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 	"zotregistry.dev/zot/v2/pkg/test/inject"
 )
@@ -2668,6 +2669,8 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 		if contentRange == "" { // monolithic upload
 			from = 0
 
+			ctx = rh.withUploadDigest(ctx, name, digest)
+
 			if contentLen > 0 {
 				to = contentLen
 				blobQuotaSize = contentLen
@@ -2713,7 +2716,6 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 	}
 
 	if err != nil { //nolint:dupl
-		details := zerr.GetDetails(err)
 		if rh.writeBlobUploadStorageError(response, err, imgStore, name, sessionID,
 			"failed to update blob upload due to storage failure") {
 			return
@@ -2723,25 +2725,19 @@ func (rh *RouteHandler) UpdateBlobUpload(response http.ResponseWriter, request *
 			return
 		}
 
-		if errors.Is(err, zerr.ErrBadUploadRange) { //nolint:gocritic // errorslint conflicts with gocritic:IfElseChain
-			details["session_id"] = sessionID
-			e := apiErr.NewError(apiErr.BLOB_UPLOAD_INVALID).AddDetail(details)
-			zcommon.WriteJSON(response, http.StatusRequestedRangeNotSatisfiable, apiErr.NewErrorList(e))
-		} else if errors.Is(err, zerr.ErrUploadNotFound) {
-			details["session_id"] = sessionID
-			e := apiErr.NewError(apiErr.BLOB_UPLOAD_UNKNOWN).AddDetail(details)
-			zcommon.WriteJSON(response, http.StatusNotFound, apiErr.NewErrorList(e))
-		} else {
-			// could be io.ErrUnexpectedEOF, syscall.EMFILE (Err:0x18 too many opened files), etc
-			rh.c.Log.Error().Err(err).Msg("unexpected error, removing .uploads/ files")
-
-			if err = imgStore.DeleteBlobUpload(name, sessionID); err != nil {
-				rh.c.Log.Error().Err(err).Str("blobUpload", sessionID).Str("repository", name).
-					Msg("failed to remove blobUpload in repo")
-			}
-
-			response.WriteHeader(http.StatusInternalServerError)
+		if writeBlobChunkError(response, err, sessionID, digest) {
+			return
 		}
+
+		// could be io.ErrUnexpectedEOF, syscall.EMFILE (Err:0x18 too many opened files), etc
+		rh.c.Log.Error().Err(err).Msg("unexpected error, removing .uploads/ files")
+
+		if err = imgStore.DeleteBlobUpload(name, sessionID); err != nil {
+			rh.c.Log.Error().Err(err).Str("blobUpload", sessionID).Str("repository", name).
+				Msg("failed to remove blobUpload in repo")
+		}
+
+		response.WriteHeader(http.StatusInternalServerError)
 
 		return
 	}
@@ -3555,6 +3551,44 @@ func getImageManifest(ctx context.Context, routeHandler *RouteHandler, imgStore 
 	}
 
 	return nil, "", "", false, localErr
+}
+
+// withUploadDigest tells the store the digest of a monolithic blob PUT before
+// its body is read, so the blob can be written to its final path. Not with a
+// repository byte quota: its final size check runs before the commit, and a
+// direct write has already committed the blob.
+func (rh *RouteHandler) withUploadDigest(ctx context.Context, name string, digest godigest.Digest) context.Context {
+	if rh.repoByteQuotaEnabled(name) {
+		return ctx
+	}
+
+	return storageConstants.WithUploadDigest(ctx, digest)
+}
+
+// writeBlobChunkError answers the PutBlobChunk errors caused by the request
+// itself. Returns true if a response was written.
+func writeBlobChunkError(response http.ResponseWriter, err error, sessionID string, digest godigest.Digest) bool {
+	details := zerr.GetDetails(err)
+
+	switch {
+	case errors.Is(err, zerr.ErrBadBlobDigest):
+		// Direct write: the digest is checked while the body is read.
+		details["digest"] = digest.String()
+		e := apiErr.NewError(apiErr.DIGEST_INVALID).AddDetail(details)
+		zcommon.WriteJSON(response, http.StatusBadRequest, apiErr.NewErrorList(e))
+	case errors.Is(err, zerr.ErrBadUploadRange):
+		details["session_id"] = sessionID
+		e := apiErr.NewError(apiErr.BLOB_UPLOAD_INVALID).AddDetail(details)
+		zcommon.WriteJSON(response, http.StatusRequestedRangeNotSatisfiable, apiErr.NewErrorList(e))
+	case errors.Is(err, zerr.ErrUploadNotFound):
+		details["session_id"] = sessionID
+		e := apiErr.NewError(apiErr.BLOB_UPLOAD_UNKNOWN).AddDetail(details)
+		zcommon.WriteJSON(response, http.StatusNotFound, apiErr.NewErrorList(e))
+	default:
+		return false
+	}
+
+	return true
 }
 
 // writeRepositoryNameError maps storage repository-name errors to distribution

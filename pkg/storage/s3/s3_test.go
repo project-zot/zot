@@ -930,9 +930,11 @@ func TestNegativeCasesObjectsStorage(t *testing.T) {
 		})
 
 		Convey("Test FullBlobUpload3", func(c C) {
+			// Without dedupe the blob is written to its final path, so the
+			// commit fails, not a move.
 			imgStore = createMockStorage(testDir, tdir, false, &mocks.StorageDriverMock{
-				MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
-					return errS3
+				WriterFn: func(ctx context.Context, path string, isAppend bool) (driver.FileWriter, error) {
+					return &mocks.FileWriterMock{CommitFn: func() error { return errS3 }}, nil
 				},
 			})
 			d := godigest.FromBytes([]byte(""))

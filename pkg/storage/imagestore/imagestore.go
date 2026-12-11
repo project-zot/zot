@@ -1573,7 +1573,9 @@ func closeAfterWrite(w driver.FileWriter, writeErr error) error {
 }
 
 func (is *ImageStore) cleanupUploadSessionIfMissing(src string, session *uploadSession) {
-	if session.isSealing() {
+	// A direct write (direct_write.go) has no staging upload left, and its
+	// session holds the only record of the stored digest until it is finished.
+	if session.isSealing() || session.directDigest.Load() != nil {
 		return
 	}
 
@@ -1656,6 +1658,32 @@ func (is *ImageStore) PutBlobChunk(ctx context.Context, repo, uuid string, from,
 				Msg("invalid range start for blob upload")
 
 			return zerr.ErrBadUploadRange
+		}
+
+		if dstDigest, ok := storageConstants.UploadDigest(ctx); ok && fsize == 0 && is.directWriteOK() &&
+			!session.digestAlgorithmMismatch(dstDigest.Algorithm()) {
+			// Monolithic PUT on an empty session with a known digest: store the
+			// blob at its final path. On failure the empty staging upload is
+			// kept, so the client can retry.
+			nbytes, err := is.writeBlobDirect(repo, dstDigest, body)
+			if err != nil {
+				_ = file.Close()
+
+				return err
+			}
+
+			session.dropHash()
+			session.directDigest.Store(&dstDigest)
+
+			if cerr := file.Cancel(context.Background()); cerr != nil {
+				is.log.Warn().Err(cerr).Str("blob", src).Msg("failed to drop staging upload")
+			}
+
+			_ = file.Close()
+
+			total = nbytes
+
+			return nil
 		}
 
 		n, copyErr := io.Copy(session.hashingWriter(file, fsize), body)
@@ -1749,6 +1777,18 @@ func (is *ImageStore) FinishBlobUploadWithSize(repo, uuid string, body io.Reader
 func (is *ImageStore) finishBlobUpload(repo, src string, dstDigest godigest.Digest, session *uploadSession,
 	accept func(size int64) error,
 ) error {
+	// The blob is already at its final path (direct_write.go). The route only
+	// writes directly when no repository byte quota applies, so accept is nil.
+	if stored := session.directDigest.Load(); stored != nil {
+		if *stored != dstDigest {
+			return zerr.ErrBadBlobDigest
+		}
+
+		session.directDigest.Store(nil)
+
+		return nil
+	}
+
 	// complete multiUploadPart
 	fileWriter, err := is.storeDriver.Writer(src, true)
 	if err != nil {
@@ -1883,6 +1923,16 @@ func (is *ImageStore) FullBlobUpload(ctx context.Context, repo string, body io.R
 	// Create .uploads without the lock; initRepo runs after the copy, under the move lock.
 	if err := is.prepareBlobUploadDir(ctx, repo); err != nil {
 		return "", -1, err
+	}
+
+	if is.directWriteOK() {
+		// Write straight to the final path (direct_write.go).
+		nbytes, err := is.writeBlobDirect(repo, dstDigest, body)
+		if err != nil {
+			return "", -1, err
+		}
+
+		return uuid, nbytes, nil
 	}
 
 	dstDigestAlgorithm := dstDigest.Algorithm()
