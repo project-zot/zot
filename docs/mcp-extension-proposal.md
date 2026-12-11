@@ -75,7 +75,7 @@ only when scanning is enabled, and they return only results from completed backg
 | # | Tool | Answers | Cost | Enabled by default |
 |---|---|---|---|---|
 | 1 | `search_images` | "Do we have a Redis image?" | Low | Yes |
-| 2 | `get_repository` | "What tags exist for `team/api`?" | Low | Yes |
+| 2 | `get_repository` | "What tags exist for `team/api`?" | Medium | Yes |
 | 3 | `get_image` | "What platforms and labels does `nginx:1.27` have?" | Low | Yes |
 | 4 | `list_referrers` | "Is this image signed? Does it have an SBOM?" | Low | Yes |
 | 5 | `list_image_vulnerabilities` | "What critical CVEs are in `app:1.5`?" | Medium | Yes |
@@ -94,6 +94,8 @@ result fields below are proposed for review.
 - Image references use `repository:tag`, or `repository@digest` where noted.
 - `limit` is capped by the operator's `maxResults` setting. Results report a total and a `truncated` flag, so agents
   know when more data exists instead of retrying.
+- Results are paged before they are enriched: signature and vulnerability data is computed only for the items that
+  are returned, never for a full repository or registry that is truncated afterwards.
 - Results are returned as structured JSON (`structuredContent`) plus a text copy for clients that only display text.
 - Invalid input, unknown images and inaccessible repositories return a tool error (`isError: true`) with a hint for the
   next step. The message is the same whether a repository does not exist or the caller cannot read it.
@@ -129,14 +131,15 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>get_repository</code></td>
       <td>
         <code>repository</code> (required)<br>
-        <code>limit</code>: maximum tags returned
+        <code>limit</code>: 1 to 100, default 20
       </td>
       <td>
-        Repository summary and its tags, each with digest, push time, size, signature status and vulnerability counts
+        One page of tags, newest first, each with digest, push time, size, signature status and vulnerability counts;
+        total number of tags
       </td>
       <td>
         <code>zli search query &quot;team/api:&quot;</code><br>
-        GraphQL <code>ExpandedRepoInfo</code><br>
+        GraphQL <code>ImageList</code> (paginated)<br>
         REST <code>GET /v2/&lt;repo&gt;/tags/list</code>
       </td>
     </tr>
@@ -247,9 +250,14 @@ exposes the same data to agents with the limits described in the [security model
       <td>
         <code>cve_id</code> (required)<br>
         <code>repository</code> (required)<br>
+        <code>platform</code>: <code>os/arch</code><br>
         <code>limit</code>: 1 to 100, default 20
       </td>
-      <td>Tags without the CVE, with digest and push time, newest first</td>
+      <td>
+        Tags in which the CVE is fixed for at least one platform, newest first. For each tag: the fixed platforms and
+        the platforms still affected, each with its manifest digest. With <code>platform</code>, only tags fixed for
+        that platform
+      </td>
       <td>
         <code>zli cve fixed team/api CVE-2026-1234</code><br>
         GraphQL <code>ImageListWithCVEFixed</code>
