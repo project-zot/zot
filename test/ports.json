@@ -572,5 +572,19 @@
       "begin": 11700,
       "end": 11709
     }
+  },
+  "blackbox/redis_authn.bats": {
+    "redis": {
+      "begin": 11770,
+      "end": 11779
+    },
+    "relay": {
+      "begin": 11790,
+      "end": 11799
+    },
+    "zot": {
+      "begin": 11810,
+      "end": 11819
+    }
   }
 }
