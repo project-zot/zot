@@ -722,8 +722,11 @@ func validateStorageConfigSection(
 	}
 
 	if len(storageConfig.StorageDriver) != 0 {
-		// enforce a supported remote driver in case of using storage driver
-		if !storageConstants.IsRemoteStorageDriver(fmt.Sprintf("%v", storageConfig.StorageDriver["name"])) {
+		// enforce s3/gcs/azure/sftp driver in case of using storage driver
+		if storageConfig.StorageDriver["name"] != storageConstants.S3StorageDriverName &&
+			storageConfig.StorageDriver["name"] != storageConstants.GCSStorageDriverName &&
+			storageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName &&
+			storageConfig.StorageDriver["name"] != storageConstants.SFTPStorageDriverName {
 			msg := "unsupported storage driver"
 			logger.Error().Err(zerr.ErrBadConfig).Interface("storageDriver", storageConfig.StorageDriver["name"]).Msg(msg)
 
@@ -765,7 +768,10 @@ func validateStorageConfigSection(
 			}
 
 			if len(subStorageConfig.StorageDriver) != 0 {
-				if !storageConstants.IsRemoteStorageDriver(fmt.Sprintf("%v", subStorageConfig.StorageDriver["name"])) {
+				if subStorageConfig.StorageDriver["name"] != storageConstants.S3StorageDriverName &&
+					subStorageConfig.StorageDriver["name"] != storageConstants.GCSStorageDriverName &&
+					subStorageConfig.StorageDriver["name"] != storageConstants.AzureStorageDriverName &&
+					subStorageConfig.StorageDriver["name"] != storageConstants.SFTPStorageDriverName {
 					msg := "unsupported storage driver"
 					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).Interface("storageDriver",
 						subStorageConfig.StorageDriver["name"]).Msg(msg)
@@ -1016,7 +1022,7 @@ func validateAuthzPolicies(config *config.Config, logger zlog.Logger) error {
 	return nil
 }
 
-// the cloud drivers default remoteCache to true, sftp has no remote cache
+// the cloud drivers default remoteCache to true, sftp has no remote cache.
 func defaultsToRemoteCache(storageDriver map[string]any) bool {
 	return storageDriver != nil &&
 		fmt.Sprintf("%v", storageDriver["name"]) != storageConstants.SFTPStorageDriverName

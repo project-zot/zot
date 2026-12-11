@@ -156,7 +156,9 @@ func (fi fileInfo) Size() int64 {
 func (d *Driver) Stat(ctx context.Context, subPath string) (storagedriver.FileInfo, error) {
 	var info os.FileInfo
 
-	err := d.pool.withClient(ctx, func(client *gosftp.Client) (statErr error) {
+	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
+		var statErr error
+
 		info, statErr = client.Stat(d.fullPath(subPath))
 
 		return statErr
@@ -172,7 +174,9 @@ func (d *Driver) Stat(ctx context.Context, subPath string) (storagedriver.FileIn
 func (d *Driver) readDirSorted(ctx context.Context, subPath string) ([]os.FileInfo, error) {
 	var entries []os.FileInfo
 
-	err := d.pool.withClient(ctx, func(client *gosftp.Client) (readErr error) {
+	err := d.pool.withClient(ctx, func(client *gosftp.Client) error {
+		var readErr error
+
 		entries, readErr = client.ReadDir(d.fullPath(subPath))
 
 		return readErr

@@ -455,8 +455,7 @@ func (p *pool) dialWithBackoff(ctx context.Context) (*conn, error) {
 
 		lastErr = err
 
-		var permErr *permanentDialError
-		if errors.As(err, &permErr) {
+		if _, ok := errors.AsType[*permanentDialError](err); ok {
 			break
 		}
 

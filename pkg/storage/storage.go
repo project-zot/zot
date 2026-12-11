@@ -69,7 +69,8 @@ func New(config *config.Config, linter common.Lint, metrics monitoring.MetricSer
 		}
 	} else {
 		storeName := fmt.Sprintf("%v", config.Storage.StorageDriver["name"])
-		if !constants.IsRemoteStorageDriver(storeName) {
+		if storeName != constants.S3StorageDriverName && storeName != constants.GCSStorageDriverName &&
+			storeName != constants.AzureStorageDriverName && storeName != constants.SFTPStorageDriverName {
 			log.Error().Err(zerr.ErrBadConfig).Str("storageDriver", storeName).
 				Msg("unsupported storage driver")
 
@@ -212,7 +213,8 @@ func getSubStore(cfg *config.Config, subPaths map[string]config.StorageConfig,
 			}
 		} else {
 			storeName := fmt.Sprintf("%v", storageConfig.StorageDriver["name"])
-			if !constants.IsRemoteStorageDriver(storeName) {
+			if storeName != constants.S3StorageDriverName && storeName != constants.GCSStorageDriverName &&
+				storeName != constants.AzureStorageDriverName && storeName != constants.SFTPStorageDriverName {
 				log.Error().Err(zerr.ErrBadConfig).Str("storageDriver", storeName).
 					Msg("unsupported storage driver")
 

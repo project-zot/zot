@@ -1018,7 +1018,7 @@ func IsSensitiveKey(key string) bool {
 		"sig", "signature", "xamzsignature", "xamzcredential", "xamzsecuritytoken",
 		"xgoogsignature", "xgoogcredential", "accesstoken", "refreshtoken", "idtoken",
 		// sftp private key passphrase.
-		"passphrase", "privatekeypassphrase":
+		"privatekeypassphrase":
 		return true
 	default:
 		return false

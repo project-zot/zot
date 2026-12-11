@@ -1,4 +1,4 @@
-package sftp //nolint:testpackage // white-box test: needs the unexported newTestDriver helper and driver.pool
+package sftp
 
 import (
 	"bytes"
