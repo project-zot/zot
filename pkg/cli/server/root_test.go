@@ -4918,7 +4918,7 @@ func TestSFTPStorageConfig(t *testing.T) {
 
 			err := cli.NewServerRootCmd().Execute()
 			So(err, ShouldNotBeNil)
-			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is not supported with the sftp storage driver")
+			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is supported only for s3/gcs/azure storage")
 		})
 
 		Convey("rejects redirectBlobURL on a subpath", func() {
@@ -4952,7 +4952,7 @@ func TestSFTPStorageConfig(t *testing.T) {
 
 			err := cli.NewServerRootCmd().Execute()
 			So(err, ShouldNotBeNil)
-			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is not supported with the sftp storage driver")
+			So(err.Error(), ShouldContainSubstring, "redirectBlobURL is supported only for s3/gcs/azure storage")
 		})
 	})
 }
