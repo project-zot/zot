@@ -17,8 +17,17 @@ import (
 func newTestDriver(t *testing.T) (*Driver, string) {
 	t.Helper()
 
+	return newTestDriverWithOptions(t, sftpd.Options{})
+}
+
+// newTestDriverWithOptions starts a test server with opts, rooted at a fresh
+// temporary directory.
+func newTestDriverWithOptions(t *testing.T, opts sftpd.Options) (*Driver, string) {
+	t.Helper()
+
 	rootDir := t.TempDir()
-	server := sftpd.Start(t, sftpd.Options{RootDir: rootDir})
+	opts.RootDir = rootDir
+	server := sftpd.Start(t, opts)
 
 	driver, err := newDriver(testConfig(server), rootDir)
 	if err != nil {

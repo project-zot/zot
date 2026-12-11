@@ -269,7 +269,10 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	//
 	// UseFstat because File.WriteTo picks its concurrency by stat'ing, and
 	// stat-by-path fails once GC unlinks a blob this handle still holds open.
-	sftpClient, err := gosftp.NewClient(sshClient, gosftp.UseFstat(true))
+	// UseConcurrentWrites so a write larger than one packet is pipelined
+	// instead of waiting a round trip per 32 KiB; fileWriter trims the holes
+	// a failed concurrent write can leave.
+	sftpClient, err := gosftp.NewClient(sshClient, gosftp.UseFstat(true), gosftp.UseConcurrentWrites(true))
 	if err != nil {
 		_ = sshClient.Close()
 

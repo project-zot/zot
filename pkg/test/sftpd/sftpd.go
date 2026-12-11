@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -27,6 +28,10 @@ type Options struct {
 	// RootDir is the server's working directory. Callers still address files
 	// by absolute path.
 	RootDir string
+
+	// WrapChannel, if set, wraps each session channel before the SFTP server
+	// reads from it, so a test can inject faults into the request stream.
+	WrapChannel func(ssh.Channel) io.ReadWriteCloser
 }
 
 // Server is a running in-process SFTP server.
@@ -183,7 +188,12 @@ func serveSubsystem(channel ssh.Channel, requests <-chan *ssh.Request, opts Opti
 			serverOpts = append(serverOpts, sftp.WithServerWorkingDirectory(opts.RootDir))
 		}
 
-		sftpServer, err := sftp.NewServer(channel, serverOpts...)
+		var serverChannel io.ReadWriteCloser = channel
+		if opts.WrapChannel != nil {
+			serverChannel = opts.WrapChannel(channel)
+		}
+
+		sftpServer, err := sftp.NewServer(serverChannel, serverOpts...)
 		if err != nil {
 			return
 		}
