@@ -711,12 +711,18 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 func validateStorageConfigSection(
 	cfg *config.Config, logger zlog.Logger, storageConfig config.GlobalStorageConfig,
 ) error {
+	driverName := storageConstants.LocalStorageDriverName
+	if len(storageConfig.StorageDriver) != 0 {
+		driverName = fmt.Sprintf("%v", storageConfig.StorageDriver["name"])
+	}
+
 	// Redirect mode requires a backend capable of issuing external signed URLs.
-	// With local storage there is no target URL to redirect clients to.
-	if storageConfig.RedirectBlobURL && len(storageConfig.StorageDriver) == 0 {
+	// With local or sftp storage there is no target URL to redirect clients to.
+	if storageConfig.RedirectBlobURL &&
+		(driverName == storageConstants.LocalStorageDriverName || driverName == storageConstants.SFTPStorageDriverName) {
 		msg := "invalid storage config, redirectBlobURL is supported only for s3/gcs/azure storage"
 		logger.Error().Err(zerr.ErrBadConfig).Bool("redirectBlobURL", storageConfig.RedirectBlobURL).
-			Str("storageDriver", storageConstants.LocalStorageDriverName).Msg(msg)
+			Str("storageDriver", driverName).Msg(msg)
 
 		return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 	}
@@ -729,16 +735,6 @@ func validateStorageConfigSection(
 			storageConfig.StorageDriver["name"] != storageConstants.SFTPStorageDriverName {
 			msg := "unsupported storage driver"
 			logger.Error().Err(zerr.ErrBadConfig).Interface("storageDriver", storageConfig.StorageDriver["name"]).Msg(msg)
-
-			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
-		}
-
-		// sftp has no signed-URL equivalent, redirect mode would silently proxy
-		if storageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
-			storageConfig.RedirectBlobURL {
-			msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
-			logger.Error().Err(zerr.ErrBadConfig).Bool("redirectBlobURL", storageConfig.RedirectBlobURL).
-				Str("storageDriver", storageConstants.SFTPStorageDriverName).Msg(msg)
 
 			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 		}
@@ -756,13 +752,20 @@ func validateStorageConfigSection(
 	// enforce s3/gcs driver on subpaths in case of using storage driver
 	if len(storageConfig.SubPaths) > 0 {
 		for route, subStorageConfig := range storageConfig.SubPaths {
+			subDriverName := storageConstants.LocalStorageDriverName
+			if len(subStorageConfig.StorageDriver) != 0 {
+				subDriverName = fmt.Sprintf("%v", subStorageConfig.StorageDriver["name"])
+			}
+
 			// Apply the same redirect precondition per subpath because subpaths can
 			// override driver config independently from the default store.
-			if subStorageConfig.RedirectBlobURL && len(subStorageConfig.StorageDriver) == 0 {
+			if subStorageConfig.RedirectBlobURL &&
+				(subDriverName == storageConstants.LocalStorageDriverName ||
+					subDriverName == storageConstants.SFTPStorageDriverName) {
 				msg := "invalid storage config, redirectBlobURL is supported only for s3/gcs/azure storage"
 				logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).
 					Bool("redirectBlobURL", subStorageConfig.RedirectBlobURL).
-					Str("storageDriver", storageConstants.LocalStorageDriverName).Msg(msg)
+					Str("storageDriver", subDriverName).Msg(msg)
 
 				return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 			}
@@ -775,17 +778,6 @@ func validateStorageConfigSection(
 					msg := "unsupported storage driver"
 					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).Interface("storageDriver",
 						subStorageConfig.StorageDriver["name"]).Msg(msg)
-
-					return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
-				}
-
-				// sftp has no signed-URL equivalent, redirect mode would silently proxy
-				if subStorageConfig.StorageDriver["name"] == storageConstants.SFTPStorageDriverName &&
-					subStorageConfig.RedirectBlobURL {
-					msg := "invalid storage config, redirectBlobURL is not supported with the sftp storage driver"
-					logger.Error().Err(zerr.ErrBadConfig).Str("subpath", route).
-						Bool("redirectBlobURL", subStorageConfig.RedirectBlobURL).
-						Str("storageDriver", storageConstants.SFTPStorageDriverName).Msg(msg)
 
 					return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
 				}
