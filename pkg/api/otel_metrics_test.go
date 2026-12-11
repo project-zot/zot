@@ -114,6 +114,11 @@ func TestOTelHTTPAndRuntimeMetrics(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
 
+		// The query string is not part of the path, so it must not create a repository series.
+		resp, err = resty.R().Get(baseURL + "/v2/?q=query-repo/manifests/x")
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
 		resp, err = resty.R().Get(baseURL + "/livez")
 		So(err, ShouldBeNil)
 		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
@@ -138,12 +143,27 @@ func TestOTelHTTPAndRuntimeMetrics(t *testing.T) {
 		So(recv.MetricScope("zot.repository.uploads"), ShouldEqual, "zotregistry.dev/zot/v2/pkg/extensions/monitoring")
 
 		repos := []string{}
+		repoDurationSum := 0.0
+
 		for _, point := range recv.Metric("zot.repository.request.duration").GetHistogram().GetDataPoints() {
-			repos = append(repos, attrValue(point.GetAttributes(), "zot.repository.name"))
+			repo := attrValue(point.GetAttributes(), "zot.repository.name")
+			repos = append(repos, repo)
+
+			if repo == "otel-repo" {
+				repoDurationSum += point.GetSum()
+			}
 		}
 
 		So(repos, ShouldContain, "otel-repo")
 		So(repos, ShouldNotContain, "missing-otel-repo")
+
+		for _, repo := range repos {
+			So(repo, ShouldNotContainSubstring, "?")
+			So(repo, ShouldNotContainSubstring, "query-repo")
+		}
+
+		// The requests take less than a second. A duration truncated to whole seconds gives a sum of 0.
+		So(repoDurationSum, ShouldBeGreaterThan, 0)
 
 		for _, name := range recv.MetricNames() {
 			So(name, ShouldNotStartWith, "zot_")
