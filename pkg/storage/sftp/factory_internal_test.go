@@ -1,4 +1,4 @@
-package sftp //nolint:testpackage // white-box tests for unexported factory error sentinels
+package sftp
 
 import (
 	"context"

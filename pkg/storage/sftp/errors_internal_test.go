@@ -1,4 +1,4 @@
-package sftp //nolint:testpackage // white-box tests for unexported mapError
+package sftp
 
 import (
 	"errors"

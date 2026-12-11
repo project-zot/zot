@@ -1,4 +1,4 @@
-package sftp //nolint:testpackage // white-box tests for unexported newDriver and Driver fields
+package sftp
 
 import (
 	"context"

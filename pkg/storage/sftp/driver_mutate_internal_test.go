@@ -1,4 +1,4 @@
-package sftp //nolint:testpackage // white-box test: needs the unexported moveFallback and driver.pool
+package sftp
 
 import (
 	"context"
