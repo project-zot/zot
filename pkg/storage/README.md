@@ -70,6 +70,18 @@ Use `errors.Is(err, ErrCacheMiss)` directly when only a cache-row miss matters.
 
 ### Caller policy decisions
 
+In the catalog policy rows, resolved decisions and test matrix below, per-candidate validation and cursor probes
+apply to bounded S3 calls (`maxEntries >= 0`) and all non-S3 calls. Unbounded S3 calls (`maxEntries < 0`) use
+`s3CatalogWalker`: canonical direct `index.json` and `oci-layout` file objects establish membership, and `last`
+is matched against emitted repositories, with lexical fallback if absent. This path makes no per-directory
+validation `List` calls or separate cursor probes, so their faults and Error/Warn logs are not observed.
+Walk failures still discard partial pages, except for the existing confirmed-empty-root handling.
+
+The flat walk is page-based, not a bucket snapshot. Already fetched markers can outlive concurrent deletion;
+marker directories and suffix-only layout names do not qualify. Rejecting a parent can expose valid layouts
+under its formerly hidden `blobs` subtree. See `imagestore/s3_catalog_walk_internal_test.go` and the unbounded
+S3 cases in `TestErrClassCatalogIntegration` for coverage.
+
 | Area | Missing / unavailable | Transient / Permanent |
 |------|----------------------|------------------------|
 | **ValidateManifest** (`StatBlob` on config/layers) | → `ErrBadManifest` (reject push as bad content) | Propagate unchanged (fail closed; do not claim the blob is absent). HTTP `UpdateManifest` maps Transient → 503 / Permanent → 500 **without** `DeleteImageManifest` cleanup (an existing tag must survive a storage blip on overwrite). |
