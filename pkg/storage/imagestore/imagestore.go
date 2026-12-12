@@ -475,9 +475,50 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 	entries := 0
 	found := false
 
-	lastExists := is.catalogLastExists(lastRepo)
+	repoWalker, hasRepoWalker := is.storeDriver.(storageTypes.RepoWalker)
+	useFlatWalk := hasRepoWalker && maxEntries < 0
+	lastExists := false
 
-	err := is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
+	if !useFlatWalk {
+		lastExists = is.catalogLastExists(lastRepo)
+	}
+
+	visitRepo := func(rel string) error {
+		if lastRepo == rel {
+			if useFlatWalk {
+				stores = stores[:0]
+				entries = 0
+			}
+
+			found = true
+
+			return nil
+		}
+
+		// A missing last is placed by name, since the walk is not in lexical order.
+		afterLast := found || lastRepo == "" || (!lastExists && rel > lastRepo)
+
+		ok, err := filterFn(rel)
+		if err != nil {
+			return err
+		}
+
+		if afterLast && ok {
+			if entries == maxEntries {
+				moreEntries = true
+
+				return io.EOF
+			}
+
+			entries++
+
+			stores = append(stores, rel)
+		}
+
+		return nil
+	}
+
+	walkFn := func(fileInfo driver.FileInfo) error {
 		if !fileInfo.IsDir() {
 			return nil
 		}
@@ -521,34 +562,15 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 
 		repos[rel] = struct{}{}
 
-		if lastRepo == rel {
-			found = true
+		return visitRepo(rel)
+	}
 
-			return nil
-		}
-
-		// A missing last is placed by name, since the walk is not in lexical order.
-		afterLast := found || lastRepo == "" || (!lastExists && rel > lastRepo)
-
-		ok, err = filterFn(rel)
-		if err != nil {
-			return err
-		}
-
-		if afterLast && ok {
-			if entries == maxEntries {
-				moreEntries = true
-
-				return io.EOF
-			}
-
-			entries++
-
-			stores = append(stores, rel)
-		}
-
-		return nil
-	})
+	var err error
+	if useFlatWalk {
+		err = repoWalker.WalkRepos(dir, visitRepo)
+	} else {
+		err = is.storeDriver.Walk(dir, walkFn)
+	}
 
 	driverErr := &driver.Error{}
 

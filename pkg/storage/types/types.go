@@ -148,3 +148,11 @@ type Driver interface { //nolint:interfacebloat
 	Link(src, dest string) error
 	RedirectURL(r *http.Request, path string) (string, error)
 }
+
+// RepoWalker is an optional capability implemented by storage drivers whose
+// Walk visits canonical object keys in strict UTF-8 lexicographical order
+// (such as S3), allowing repository discovery in a single flat pass without
+// per-directory ValidateRepo calls.
+type RepoWalker interface {
+	WalkRepos(rootDir string, emit func(repo string) error) error
+}
