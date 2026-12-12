@@ -98,6 +98,12 @@ func DoWithPolicy[T any](ctx context.Context, operation string, log zlog.Logger,
 			return zero, err
 		}
 
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			report("context_canceled", attempt, ctxErr)
+
+			return zero, ctxErr
+		}
+
 		if !errors.Is(err, zerr.ErrStorageTransient) || attempt == policy.MaxAttempts {
 			if errors.Is(err, zerr.ErrStorageTransient) {
 				report("exhausted_failure", attempt, err)

@@ -398,6 +398,51 @@ func TestGarbageCollectWithMockedImageStore(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
+		Convey("GC retries a post-mutation read without replaying the deletion", func() {
+			uploadUUID := "stale-upload"
+			uploadPresent := true
+			deleteCalls := 0
+			getAllBlobsCalls := 0
+
+			imgStore := mocks.MockedImageStore{
+				GetIndexContentFn: func(repo string) ([]byte, error) {
+					return []byte(`{"schemaVersion":2,"manifests":[]}`), nil
+				},
+				ListBlobUploadsFn: func(repo string) ([]string, error) {
+					if uploadPresent {
+						return []string{uploadUUID}, nil
+					}
+
+					return nil, nil
+				},
+				StatBlobUploadFn: func(repo, uuid string) (bool, int64, time.Time, error) {
+					return true, 1024, time.Now().Add(-2 * time.Hour), nil
+				},
+				DeleteBlobUploadIfIdleFn: func(repo, uuid string) (bool, error) {
+					deleteCalls++
+					uploadPresent = false
+
+					return true, nil
+				},
+				GetAllBlobsFn: func(repo string) ([]godigest.Digest, error) {
+					getAllBlobsCalls++
+					if getAllBlobsCalls == 2 {
+						return nil, errclass.MarkTransient(errors.New("temporary inventory")) //nolint:err113
+					}
+
+					return []godigest.Digest{}, nil
+				},
+			}
+
+			gc := NewGarbageCollect(imgStore, mocks.MetaDBMock{}, gcOptions, audit, log, metrics)
+			err := NewGCTask(imgStore, gc, repoName).DoWork(context.Background())
+
+			So(err, ShouldBeNil)
+			So(deleteCalls, ShouldEqual, 1)
+			So(getAllBlobsCalls, ShouldEqual, 3)
+			So(uploadPresent, ShouldBeFalse)
+		})
+
 		Convey("GetIndex Transient propagates from cleanRepo (not ErrRepoNotFound)", func() {
 			imgStore := mocks.MockedImageStore{
 				GetIndexContentFn: func(repo string) ([]byte, error) {

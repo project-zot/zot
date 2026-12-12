@@ -199,6 +199,31 @@ func TestDoUsesDefaultPolicyAndStopsOnCancellation(t *testing.T) {
 	}
 }
 
+func TestDoWithPolicyRechecksContextAfterFinalTransientRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempts := 0
+	transient := errclass.MarkTransient(errors.New("temporary")) //nolint:err113
+
+	_, err := retryread.DoWithPolicy(ctx, "test.read", zlog.Logger{}, testPolicy(
+		func(context.Context, time.Duration) error { return nil }), func() (struct{}, error) {
+		attempts++
+		if attempts == 3 {
+			cancel()
+		}
+
+		return struct{}{}, transient
+	})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DoWithPolicy() error = %v, want context.Canceled", err)
+	}
+
+	if attempts != 3 {
+		t.Fatalf("read attempts = %d, want 3", attempts)
+	}
+}
+
 func TestDoWithPolicyNormalizesDefaults(t *testing.T) {
 	_, err := retryread.DoWithPolicy(nil, "test.read", zlog.Logger{}, retryread.Policy{
 		MaxAttempts:    0,
