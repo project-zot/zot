@@ -9,7 +9,7 @@ The cache database can be configured independently of storage (BoltDB locally; R
 
 Goal: callers can distinguish true absence from unreliable or permanent storage failures via `errors.Is` / `errors.As`, without collapsing every failure to bare `zerr.ErrBlobNotFound` and without treating Missing as GC age-eligible.
 
-Non-goals (still open or later stages): EmptyPrefix as its own Go type; retry/backoff; flipping `isBlobOlderThan` to treat Missing as age-eligible. Permanent stays HTTP 500 (no finer Permanent → 4xx mapping).
+Non-goals (still open or later stages): EmptyPrefix as its own Go type; flipping `isBlobOlderThan` to treat Missing as age-eligible. Permanent stays HTTP 500 (no finer Permanent → 4xx mapping).
 
 **Rule:** when unsure between Missing and Transient → Transient (never invent Missing).
 
@@ -97,17 +97,13 @@ Use `errors.Is(err, ErrCacheMiss)` directly when only a cache-row miss matters.
 | 2 | ImageStore preserves classes; storage soft-skips use predicates; CheckBlob Missing-only cache fallback | Done |
 | 3 | GC / scrub / ValidateManifest / dedupe / inventory listing class-aware policy | Done |
 | 4 | Public HTTP: Transient → 503 (direct storage routes); Permanent → 500 | Done |
-| 5 | Retry/backoff for Transient | Optional — new feature; open if we want automatic Transient retries |
+| 5 | Bounded retry/backoff for Transient reads in GC, scrub, and maintenance generators | Done — caller-side read retries only; driver/ImageStore and HTTP semantics remain single-call |
 | 6 | Typed EmptyPrefix / PrefixHasNoChildren | Optional — new feature; nested Missing→Transient in `GetAllBlobs` and the repository enumerators is enough for Stage 3 |
 | 7 | Class-tagged GC/scrub metrics (skip / abort / affected by Missing / Transient / Permanent) | Optional — new feature; not required for Stage 3 policy |
 
-### Open questions
-
-1. **Retries (if stage 5 is pursued)** — Should Transient retry/backoff live in the driver, ImageStore, or only the next scheduler GC/sync interval?
-
 ### Resolved decisions
 
-- **Transient retry/backoff** — Optional later-stage new feature (stage 5). Classification + fail-closed / soft-skip policy does not require automatic retries; callers may retry at their own layer today.
+- **Transient retry/backoff** — Stage 5 is implemented at the GC, scrub, dedupe, and storage-metrics generator caller layer. Read operations get up to three attempts with bounded exponential backoff and jitter. Missing and Permanent errors do not retry. Context cancellation and deadline errors do not retry or get hidden. Writes, deletes, cleanup operations, HTTP push/pull, and driver single-call behavior are unchanged. Scheduler generators without a context use a bounded cooldown after exhausted Transient enumeration errors; in-flight driver reads cannot be interrupted through the existing ImageStore interface.
 - **Class-tagged GC/scrub metrics** — Optional later-stage new feature (stage 7). Existing `zot_gc_runs_total` / duration / deleted remain sufficient for Stage 3. Not a policy prerequisite.
 - **Deduped / cache-backed Stat (CheckBlob)** — Cache/`copyBlob`/`Link` only after classified Missing; Transient/Permanent Stat returns mapped without touching the cache.
 - **Scrub** — Soft-skip only Missing for top-level `index.json` descriptors (manifest/index may vanish mid-scrub vs concurrent delete). Transient/Permanent at that boundary, and any nested config/layer/child/subject problem (including Missing), are reported as `affected`.

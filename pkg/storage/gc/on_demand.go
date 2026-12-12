@@ -1,12 +1,14 @@
 package gc
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	zreg "zotregistry.dev/zot/v2/pkg/regexp"
 	"zotregistry.dev/zot/v2/pkg/scheduler"
+	"zotregistry.dev/zot/v2/pkg/storage/retryread"
 )
 
 // RunStatus is the status of a GC run, either a sweep of the whole image store or of a single repository.
@@ -75,7 +77,8 @@ func (od *OnDemand) CleanRepoNow(repo string) error {
 	}
 
 	// not DirExists, which reports a storage error as a missing repository
-	if _, _, _, err := od.gc.imgStore.StatIndex(repo); err != nil {
+	store := retryread.NewStore(context.Background(), od.gc.imgStore, od.gc.log, "gc-on-demand")
+	if _, _, _, err := store.StatIndex(repo); err != nil {
 		return err
 	}
 
