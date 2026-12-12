@@ -3650,9 +3650,9 @@ func TestGCTaskGeneratorTimeWindow(t *testing.T) {
 			outsideWindow := decodeGCTimeWindow(t, windowAfter(now.Hour(), now.Minute()))
 
 			gen := &GCTaskGenerator{
-				timeWindow:     outsideWindow,
-				processedRepos: map[string]struct{}{"repo1": {}},
-				nextRun:        now.Add(-time.Second),
+				timeWindow: outsideWindow,
+				listed:     true,
+				nextRun:    now.Add(-time.Second),
 			}
 			So(gen.IsReady(), ShouldBeTrue)
 		})
@@ -4502,10 +4502,9 @@ func TestGCTaskGeneratorStorageErrClasses(t *testing.T) {
 				}, zlog.NewAuditLogger("debug", "/dev/null"), zlog.NewTestLogger(), monitoring.NewNopMetricServer())
 
 				gen := &GCTaskGenerator{
-					imgStore:       imgStore,
-					gc:             gcInstance,
-					processedRepos: map[string]struct{}{},
-					maxDelay:       time.Millisecond,
+					imgStore: imgStore,
+					gc:       gcInstance,
+					maxDelay: time.Millisecond,
 				}
 
 				return gen, hooks, imgStore
@@ -4605,10 +4604,9 @@ func TestGCTaskGeneratorClusterOwnership(t *testing.T) {
 			}, zlog.NewAuditLogger("debug", "/dev/null"), zlog.NewTestLogger(), monitoring.NewNopMetricServer())
 
 			gen := &GCTaskGenerator{
-				imgStore:       imgStore,
-				gc:             gcInstance,
-				processedRepos: map[string]struct{}{},
-				maxDelay:       time.Millisecond,
+				imgStore: imgStore,
+				gc:       gcInstance,
+				maxDelay: time.Millisecond,
 			}
 
 			visited := map[string]int{}

@@ -9,15 +9,32 @@ import (
 
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/storage"
+	storageCommon "zotregistry.dev/zot/v2/pkg/storage/common"
+	"zotregistry.dev/zot/v2/pkg/storage/errclass"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
 // RunScrubRepo runs the scrub extension for a repository.
 func RunScrubRepo(ctx context.Context, imgStore storageTypes.ImageStore, repo string, log log.Logger) error {
+	return runScrubRepo(ctx, imgStore, repo, log, false)
+}
+
+// runScrubRepo is RunScrubRepo. With skipDeleted, a repository whose directory no longer exists
+// is skipped instead of being reported as a failed scrub: the generator lists the repositories
+// when its run starts, and one of them can be deleted before its task runs.
+func runScrubRepo(ctx context.Context, imgStore storageTypes.ImageStore, repo string, log log.Logger,
+	skipDeleted bool,
+) error {
 	execMsg := "executing scrub to check manifest/blob integrity for " + path.Join(imgStore.RootDir(), repo)
 	log.Info().Msg(execMsg)
 
 	results, err := storage.CheckRepo(ctx, repo, imgStore)
+	if skipDeleted && errclass.IsStorageObjectMissing(err) && storageCommon.IsRepoDirMissing(imgStore, repo) {
+		log.Info().Msg("skipping scrub of " + path.Join(imgStore.RootDir(), repo) + ", the repository no longer exists")
+
+		return nil
+	}
+
 	if err != nil {
 		errMessage := "failed to run scrub for " + path.Join(imgStore.RootDir(), repo)
 		log.Error().Err(err).Msg(errMessage)
@@ -55,14 +72,24 @@ type Task struct {
 	imgStore storageTypes.ImageStore
 	repo     string
 	log      log.Logger
+	// skipDeleted is set on the tasks of a generator's run, see runScrubRepo.
+	skipDeleted bool
 }
 
 func NewTask(imgStore storageTypes.ImageStore, repo string, log log.Logger) *Task {
-	return &Task{imgStore, repo, log}
+	return &Task{imgStore: imgStore, repo: repo, log: log}
+}
+
+// NewSweepTask returns the task of a repository the generator listed when its run started.
+func NewSweepTask(imgStore storageTypes.ImageStore, repo string, log log.Logger) *Task {
+	task := NewTask(imgStore, repo, log)
+	task.skipDeleted = true
+
+	return task
 }
 
 func (scrubT *Task) DoWork(ctx context.Context) error {
-	return RunScrubRepo(ctx, scrubT.imgStore, scrubT.repo, scrubT.log) //nolint: contextcheck
+	return runScrubRepo(ctx, scrubT.imgStore, scrubT.repo, scrubT.log, scrubT.skipDeleted) //nolint: contextcheck
 }
 
 func (scrubT *Task) String() string {
