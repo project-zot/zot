@@ -6,7 +6,7 @@ Tracking issue: [#4826][issue-4826] (revisits [#3164][issue-3164]).
 
 This proposal adds an optional, read-only **MCP endpoint** to zot so that AI assistants and agents (for example
 Claude, Cursor, VS Code, kagent or CI agents) can ask questions about the images a registry holds: what exists, what
-is vulnerable, what an image is built on, and whether it is signed.
+is vulnerable, what an image appears to be built on, and whether it is signed.
 
 The [Model Context Protocol][mcp] is an open standard for connecting AI applications to external systems. An MCP
 server describes a set of *tools*; an AI client discovers them and calls them on the user's behalf. With this
@@ -41,10 +41,11 @@ Example scenarios:
    is allowed to read.
 2. **Upgrade review.** A developer asks: *"What new vulnerabilities does `app:1.5` introduce compared to `app:1.4`?"*
    before promoting a release.
-3. **Base image rebuilds.** A platform team asks: *"Which images are built on `alpine:3.20` and need a rebuild?"*
+3. **Base image rebuilds.** A platform team asks: *"Which images are likely built on `alpine:3.20` and may need a
+   rebuild?"* zot infers this from shared layers, so the agent presents the results as candidates.
 4. **Supply-chain checks.** A CI agent verifies that an image is signed and has an SBOM before deployment.
 5. **Operator control.** A registry administrator enables the feature for one group of users, restricts it to a
-   subset of capabilities, caps usage per user, and turns it off instantly if needed.
+   subset of capabilities, caps usage per user, and turns it off without a restart if needed.
 
 ## Goals
 
@@ -69,24 +70,32 @@ Example scenarios:
 ### 1) Tools exposed to agents
 
 Each capability is exposed as one MCP tool. The initial set has ten tools; all are read-only and task oriented, and each
-is backed by a query that zot's search extension already serves. Tools that depend on vulnerability scanning are offered
-only when scanning is enabled, and they return only results from completed background scans.
+is backed by data that zot's search extension already serves. Tools that depend on vulnerability scanning are offered
+only when scanning is enabled, and they return only results from completed background scans (see Layer 4).
 
 | # | Tool | Answers | Cost | Enabled by default |
 |---|---|---|---|---|
 | 1 | `search_images` | "Do we have a Redis image?" | Low | Yes |
 | 2 | `get_repository` | "What tags exist for `team/api`?" | Medium | Yes |
-| 3 | `get_image` | "What platforms and labels does `nginx:1.27` have?" | Low | Yes |
-| 4 | `list_referrers` | "Is this image signed? Does it have an SBOM?" | Low | Yes |
+| 3 | `get_image` | "Which platforms does `nginx:1.27` have, and is it signed?" | Low | Yes |
+| 4 | `list_referrers` | "Does this image have an SBOM or attestations?" | Low | Yes |
 | 5 | `list_image_vulnerabilities` | "What critical CVEs are in `app:1.5`?" | Medium | Yes |
 | 6 | `compare_image_vulnerabilities` | "What does `app:1.5` add over `app:1.4`?" | Medium | Yes |
-| 7 | `list_base_images` | "What is `app:1.5` built on?" | Medium | Yes |
-| 8 | `list_derived_images` | "What is built on `alpine:3.20`?" | Medium | Yes |
-| 9 | `find_images_by_vulnerability` | "Which images contain CVE-2026-1234?" | High | No |
-| 10 | `find_fixed_tags` | "Which `team/api` tag fixes CVE-2026-1234?" | High | No |
+| 7 | `find_fixed_tags` | "Which `team/api` tag fixes CVE-2026-1234?" | Medium | Yes |
+| 8 | `list_base_images` | "Which images might `app:1.5` be built on?" | High | No |
+| 9 | `list_derived_images` | "Which images might be built on `alpine:3.20`?" | High | No |
+| 10 | `find_images_by_vulnerability` | "Which images contain CVE-2026-1234?" | High | No |
 
-The cost class drives the usage limits described in the [security model](#security-model). Tool names, parameters and
-result fields below are proposed for review.
+The cost class reflects how much work a call can cause, and drives the usage limits and defaults described in the
+[security model](#security-model):
+
+- **Low:** reads the metadata of one image or its referrers, or runs the same repository-name search as zot's UI search
+  box. No vulnerability data beyond cached summaries.
+- **Medium:** work proportional to one repository's tags, or cached vulnerability results for one or two images.
+- **High:** work proportional to every image in the registry, such as comparing layers or checking cached vulnerability
+  results across all images. Disabled by default.
+
+Tool names, parameters and result fields below are proposed for review.
 
 **Conventions shared by all tools**
 
@@ -97,6 +106,8 @@ result fields below are proposed for review.
 - Results are paged before they are enriched: signature and vulnerability data is computed only for the items that
   are returned, never for a full repository or registry that is truncated afterwards.
 - Results are returned as structured JSON (`structuredContent`) plus a text copy for clients that only display text.
+- Results that zot infers rather than verifies are labeled as such. Image lineage, for example, is derived from shared
+  layers, not from build provenance, so lineage results carry `inferred: true`.
 - Invalid input, unknown images and inaccessible repositories return a tool error (`isError: true`) with a hint for the
   next step. The message is the same whether a repository does not exist or the caller cannot read it.
 
@@ -134,8 +145,9 @@ exposes the same data to agents with the limits described in the [security model
         <code>limit</code>: 1 to 100, default 20
       </td>
       <td>
-        One page of tags, newest first, each with digest, push time, size, signature status and vulnerability counts;
-        total number of tags
+        One page of tags, newest first (requested with <code>sortBy: UPDATE_TIME</code>, since the query sorts
+        alphabetically by default), each with digest, push time, size, signature status and cached vulnerability
+        counts; total number of tags
       </td>
       <td>
         <code>zli search query &quot;team/api:&quot;</code><br>
@@ -149,8 +161,10 @@ exposes the same data to agents with the limits described in the [security model
         <code>image</code> (required): <code>repository:tag</code>
       </td>
       <td>
-        Digest, media type, per-platform manifests, size, push time, annotations, signature status and vulnerability
-        counts
+        Digest, media type, per-platform manifests, size, push time and annotations. Signatures for each manifest
+        as recorded in zot's signature metadata (including legacy cosign tag signatures): the tool (cosign or
+        notation) and, when zot's <code>trust</code> extension verifies signatures, whether it is trusted and the
+        signer. Cached vulnerability counts
       </td>
       <td>
         <code>zli image name nginx:1.27</code><br>
@@ -164,7 +178,11 @@ exposes the same data to agents with the limits described in the [security model
         <code>image</code> (required): <code>repository:tag</code> or <code>repository@digest</code><br>
         <code>artifact_types</code>: optional filter
       </td>
-      <td>Signatures, SBOMs and attestations: artifact type, media type, digest, size and annotations</td>
+      <td>
+        OCI referrers of the image, such as SBOMs, attestations and signatures stored as referrers: artifact type,
+        media type, digest, size and annotations. Not a complete signature check: zot records signatures separately,
+        so <code>get_image</code> is the tool for "is this image signed?"
+      </td>
       <td>
         <code>zli search subject nginx:1.27</code><br>
         GraphQL <code>Referrers</code><br>
@@ -206,12 +224,33 @@ exposes the same data to agents with the limits described in the [security model
       </td>
     </tr>
     <tr>
+      <td><code>find_fixed_tags</code></td>
+      <td>
+        <code>cve_id</code> (required)<br>
+        <code>repository</code> (required)<br>
+        <code>platform</code>: <code>os/arch</code><br>
+        <code>limit</code>: 1 to 100, default 20
+      </td>
+      <td>
+        Tags in which the CVE is fixed for at least one platform, newest first. For each tag: the fixed platforms and
+        the platforms still affected, each with its manifest digest. With <code>platform</code>, only tags fixed for
+        that platform
+      </td>
+      <td>
+        <code>zli cve fixed team/api CVE-2026-1234</code><br>
+        GraphQL <code>ImageListWithCVEFixed</code>
+      </td>
+    </tr>
+    <tr>
       <td><code>list_base_images</code></td>
       <td>
         <code>image</code> (required): <code>repository:tag</code><br>
         <code>limit</code>: 1 to 100, default 20
       </td>
-      <td>Images this image is built on: repository, tag, digest, last update</td>
+      <td>
+        Candidate base images: images whose layers are a prefix of this image's layers. Inferred from shared layers,
+        not verified build provenance; marked <code>inferred: true</code>. Repository, tag, digest, last update
+      </td>
       <td>
         <code>zli image base app:1.5</code><br>
         GraphQL <code>BaseImageList</code>
@@ -223,7 +262,10 @@ exposes the same data to agents with the limits described in the [security model
         <code>image</code> (required): <code>repository:tag</code><br>
         <code>limit</code>: 1 to 100, default 20
       </td>
-      <td>Images built on this image: repository, tag, digest, last update</td>
+      <td>
+        Candidate derived images: images whose layers start with this image's layers. Inferred from shared layers,
+        not verified build provenance; marked <code>inferred: true</code>. Repository, tag, digest, last update
+      </td>
       <td>
         <code>zli image derived alpine:3.20</code><br>
         GraphQL <code>DerivedImageList</code>
@@ -243,24 +285,6 @@ exposes the same data to agents with the limits described in the [security model
       <td>
         <code>zli cve affected CVE-2026-1234</code><br>
         GraphQL <code>ImageListForCVE</code>
-      </td>
-    </tr>
-    <tr>
-      <td><code>find_fixed_tags</code></td>
-      <td>
-        <code>cve_id</code> (required)<br>
-        <code>repository</code> (required)<br>
-        <code>platform</code>: <code>os/arch</code><br>
-        <code>limit</code>: 1 to 100, default 20
-      </td>
-      <td>
-        Tags in which the CVE is fixed for at least one platform, newest first. For each tag: the fixed platforms and
-        the platforms still affected, each with its manifest digest. With <code>platform</code>, only tags fixed for
-        that platform
-      </td>
-      <td>
-        <code>zli cve fixed team/api CVE-2026-1234</code><br>
-        GraphQL <code>ImageListWithCVEFixed</code>
       </td>
     </tr>
   </tbody>
@@ -317,9 +341,10 @@ A call and its result (`structuredContent`, shortened):
 
 zot exposes one new HTTP endpoint under its existing extension namespace (`/v2/_zot/ext/mcp`). The AI client owns the
 conversation and the model; zot only answers tool calls. Agents can never cause zot to contact a destination of their
-choosing: the MCP endpoint makes no outbound calls while serving requests. The only related outbound traffic is optional
-audit forwarding to sinks that the operator configures (see Layer 6). Existing clients (container runtimes, `zli`, the
-UI) keep using their current APIs and are not affected.
+choosing. The extension adds no outbound calls of its own except optional audit forwarding to sinks that the operator
+configures (see Layer 6); connections zot already makes to operator-configured services, such as LDAP or OIDC providers
+during authentication, are unchanged. Existing clients (container runtimes, `zli`, the UI) keep using their current APIs
+and are not affected.
 
 ```mermaid
 flowchart LR
@@ -385,12 +410,14 @@ Key design decisions:
   an identity may use the MCP endpoint and which capabilities it may call. It can only restrict access further; it
   never grants access to a repository the identity could not already read.
 - **Reuse, don't duplicate.** Capabilities execute fixed, reviewed queries against zot's existing search layer
-  in-process. Permission filtering, query budgets and vulnerability data behave exactly as they do for the UI.
+  in-process. Permission filtering and query budgets behave exactly as they do for the UI; vulnerability data is read
+  only from completed scans (see Layer 4).
 - **Official SDK.** The protocol layer uses the official [MCP Go SDK][go-sdk] rather than a custom implementation, so
   zot tracks the specification without maintaining protocol code. The SDK supports the current stateless revision of
   the specification and negotiates older revisions for existing clients.
 - **Stateless transport.** MCP's Streamable HTTP transport is used in stateless mode: every request is
-  self-contained, so any zot instance can serve any request.
+  self-contained and the endpoint keeps no session state, so a load balancer can send any request to any instance
+  (see [Deployment and scaling](#5-deployment-and-scaling) for what instances must share).
 - **Build-time and run-time opt-in.** The extension is compiled only into builds that include it and is active only
   when enabled in configuration, following the pattern of existing zot extensions.
 
@@ -431,8 +458,8 @@ repository exists if the caller cannot read it.
 
 ### 5) Deployment and scaling
 
-Because the endpoint is stateless, it scales with zot itself. In a cluster deployment, a load balancer can route
-MCP requests to any instance without session affinity.
+Because the endpoint keeps no session state, it scales with zot itself: a load balancer can route MCP requests to any
+instance without session affinity.
 
 ```mermaid
 flowchart LR
@@ -440,11 +467,23 @@ flowchart LR
     lb --> z1["zot instance 1<br/>MCP enabled"]
     lb --> z2["zot instance 2<br/>MCP enabled"]
     lb --> z3["zot instance N<br/>MCP enabled"]
-    z1 & z2 & z3 --> shared[("Shared metadata<br/>and storage")]
+    z1 & z2 & z3 --> shared[("Shared metadata database<br/>e.g. Redis or DynamoDB")]
 ```
 
-Usage limits are enforced per instance in the first iteration. Cluster-wide limits are listed under
-[open questions](#open-questions).
+Like the search API, every tool answers from the metadata database of the instance that receives the request. In zot's
+scale-out cluster mode, only the distribution API routes are proxied to the member that owns a repository; search and
+extension routes are served locally. Results are therefore complete when all instances share one metadata database (for
+example Redis or DynamoDB). When members keep local metadata, a tool sees only the repositories that member holds, as
+the search API does today.
+
+Two other kinds of state are per instance:
+
+- **Scan results.** Each instance keeps its own in-memory cache of completed vulnerability scans, filled by its
+  background scanner. After a restart, or on a newly added instance, vulnerability tools return "scan not yet available"
+  for an image until that instance has scanned it.
+- **Usage limits.** Limits are enforced by each instance in the first iteration, so behind a load balancer the effective
+  ceiling for one identity is the per-instance limit multiplied by the number of instances. Operators should size
+  per-instance limits accordingly. Cluster-wide limits are listed under [open questions](#open-questions).
 
 ## Security model
 
@@ -461,11 +500,12 @@ identity system.
    conservative usage limits, and exposes only low- and medium-cost capabilities. High-cost capabilities must be
    enabled explicitly.
 3. **No new trust.** No new authentication mechanism, no token pass-through to other services, and no outbound calls to
-   destinations chosen by agents. Outbound traffic is limited to operator-configured audit forwarding.
+   destinations chosen by agents. The only outbound traffic the extension adds is operator-configured audit forwarding.
 4. **Bounded cost.** Every call has a timeout, a result limit and a cost budget.
 5. **Treat content as data.** Registry content written by third parties is returned as data and is never interpreted
    as instructions by zot.
-6. **Accountability.** Every call is attributable to an identity and observable by operators.
+6. **Accountability.** Every call is attributable to an identity (or, for anonymous callers, a client address) and
+   observable by operators.
 
 ### Trust boundaries
 
@@ -549,8 +589,10 @@ flowchart TB
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> L6
 ```
 
-**Layer 0: operator opt-in.** The extension must be included at build time and enabled in configuration. Disabling
-it takes effect through zot's existing configuration reload, providing an immediate kill switch.
+**Layer 0: operator opt-in.** The extension must be included at build time and enabled in configuration. zot reloads
+only some settings at runtime today (for example authentication and access control), so the `mcp` section is added to
+them, and the handler checks it on every request. Disabling MCP in the configuration file therefore takes effect on
+reload without a restart, providing a kill switch.
 
 **Layer 1: transport.** TLS is strongly recommended and the existing request body limits and security headers apply.
 Requests with an unexpected `Origin` header are rejected, and cross-origin access is denied unless explicitly allowed.
@@ -598,8 +640,7 @@ flowchart LR
 
 - *Who (new):* operators can restrict MCP to specific users or groups (for example, only an `ai-agents` group). By
   default, every authenticated user may use it.
-- *What (new):* operators can allow or deny individual capabilities, for example to disable high-cost vulnerability
-  searches.
+- *What (new):* operators can enable tools that are off by default (the high-cost ones) or disable individual tools.
 - *Which data (existing):* repository-level access control applies unchanged; agents see exactly what their identity
   can read.
 
@@ -639,12 +680,15 @@ flowchart LR
   were truncated instead of retrying.
 - The search layer's existing query complexity and size budgets still apply underneath.
 
-**Vulnerability capabilities never start a scan.** zot scans images in the background and caches the results. When the
-search layer misses that cache, it starts a scan that is detached from the caller's request, so a timeout would stop the
-wait but not the scan, and repeated agent calls could queue scan work beyond any per-call limit. MCP vulnerability
-capabilities therefore return only results from completed scans. If results for an image are not available yet, the
-agent receives a clear "scan not yet available" result and can retry later. This keeps the work done for every MCP call
-bounded by its timeout.
+**Vulnerability capabilities never start a scan.** zot scans images in the background and caches the results in memory.
+Vulnerability summaries embedded in image results already read only that cache. The vulnerability list, diff, fixed-tag
+and affected-image queries, however, start a scan when they miss the cache, and that scan is detached from the caller's
+request: a timeout would stop the wait but not the scan, and repeated agent calls could queue scan work beyond any
+per-call limit. The extension therefore runs these queries in a cache-only mode: for a single image it checks the cache
+before running the query, and for registry-wide queries it needs a cache-only option in the vulnerability layer, which
+is a small addition to zot. If results for an image are not available yet, the agent receives a clear "scan not yet
+available" result (or, for registry-wide tools, a `not_scanned` count) and can retry later. This keeps the work done for
+every MCP call bounded by its timeout.
 
 Limit responses are explicit and machine-readable so that well-behaved agents back off rather than retry blindly.
 
@@ -674,7 +718,8 @@ Indicative configuration, illustrating the intended controls. Field names and de
         "allowedGroups": ["ai-agents"]
       },
       "tools": {
-        "deny": ["list_derived_images"]
+        "allow": ["list_base_images", "list_derived_images"],
+        "deny": ["compare_image_vulnerabilities"]
       },
       "limits": {
         "requestsPerMinute": 60,
@@ -694,7 +739,7 @@ Indicative configuration, illustrating the intended controls. Field names and de
 | `enable` | off | Operator opt-in and kill switch |
 | `access.allowAnonymous` | `false` | Anonymous MCP access, independent of anonymous pull |
 | `access.allowedGroups` / `allowedUsers` | all authenticated users | Restrict who may use MCP |
-| `tools.allow` / `deny` | tools enabled by default (low and medium cost) | Restrict what agents can ask |
+| `tools.allow` / `deny` | low- and medium-cost tools | `allow` enables off-by-default tools; `deny` disables tools |
 | `limits.*` | conservative values | Bound rate, concurrency, cost and result size per identity |
 | `audit.events` | `false` | Forward audit records to configured event sinks |
 
@@ -714,10 +759,12 @@ For production registries, the proposal recommends and documents:
 
 - **Observability.** Metrics per capability (calls, outcomes, latency, limit rejections) and structured audit logs.
 - **Failure behavior.** If vulnerability scanning is unavailable, related capabilities are hidden or return a clear
-  error; other capabilities keep working. Failures in the MCP extension never affect the OCI distribution API.
+  error; other capabilities keep working. Tool errors are returned to the agent and do not change the behavior of
+  other APIs. The endpoint shares zot's process, so its load is bounded by the usage limits rather than isolated.
 - **Performance.** Capabilities reuse existing search paths and their caches. Cost budgets and timeouts protect the
   registry's primary workload (pulls and pushes) from agent traffic.
-- **Configuration reload.** Enablement, access policy and limits are designed to be reloadable without a restart.
+- **Configuration reload.** Enablement, access policy and limits are added to zot's runtime-reloadable settings, so
+  they change without a restart.
 - **Documentation.** User documentation will cover client setup, the security profile above and guidance for client
   operators on handling untrusted registry content.
 
@@ -739,7 +786,12 @@ For production registries, the proposal recommends and documents:
   `allowAnonymous` setting.
 - Limit tests: rate, concurrency and cost budgets reject excess calls with a clear, machine-readable response.
 - Scan tests: a vulnerability capability called for an image without cached results returns "scan not yet available"
-  and does not start a scan.
+  and does not start a scan; registry-wide tools report uncached images as `not_scanned`.
+- Contract tests: `get_image` reports signatures for images signed with OCI referrers and with legacy cosign tags;
+  lineage results are marked `inferred: true`; `find_fixed_tags` reports fixed and still-affected platforms for a
+  multi-platform tag fixed on only one platform.
+- Reload tests: disabling MCP or changing its access policy and limits through a configuration reload takes effect
+  without a restart.
 - Identity tests: callers using OIDC bearer tokens, distribution bearer tokens with and without a subject, and API
   keys map to the expected identity for the access policy, limits and audit records.
 - Configuration tests: invalid combinations (for example MCP without search) fail validation; vulnerability
