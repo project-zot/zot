@@ -39,7 +39,7 @@ jobs:
         with:
           artifact-name: ecosystem-bins-${{ github.sha }}
       # Needed for Dex build in setup-ecosystem-tools and for Makefile/helpers `go env`.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: false
           check-latest: true
@@ -71,7 +71,7 @@ jobs:
         with:
           artifact-name: ecosystem-bins-${{ github.sha }}
       # Makefile and bats helpers resolve bin paths via `go env GOOS/GOARCH`.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: false
           check-latest: true
@@ -114,7 +114,7 @@ jobs:
         with:
           artifact-name: ecosystem-bins-${{ github.sha }}
       # Makefile and bats helpers resolve bin paths via `go env GOOS/GOARCH`.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           cache: false
           check-latest: true
