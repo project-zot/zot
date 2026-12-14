@@ -314,24 +314,21 @@ func TestPrefetchStopsAfterNonMissingError(t *testing.T) {
 	}
 }
 
-func TestPrefetchDoesNotMemoizeMissing(t *testing.T) {
+func TestPrefetchMemoizesMissing(t *testing.T) {
 	missingDigest := godigest.FromString("missing-idx")
 	emptyIndex, err := json.Marshal(ispec.Index{SchemaVersion: 2})
 	if err != nil {
 		t.Fatalf("marshal index: %v", err)
 	}
 
-	var (
-		calls       atomic.Int64
-		missingOnce atomic.Bool
-	)
+	var calls atomic.Int64
 
 	store := &concurrentPrefetchStore{}
 	store.RootDirFn = func() string { return "/tmp" }
 	store.GetBlobContentFn = func(repo string, digest godigest.Digest) ([]byte, error) {
 		calls.Add(1)
 
-		if digest == missingDigest && missingOnce.CompareAndSwap(false, true) {
+		if digest == missingDigest {
 			return nil, errclass.MarkMissing(errors.New("gone"))
 		}
 
@@ -348,12 +345,12 @@ func TestPrefetchDoesNotMemoizeMissing(t *testing.T) {
 		t.Fatalf("Prefetch issued %d reads, want 1", got)
 	}
 
-	if _, err := memo.GetIndex(store, "repo", missingDigest, zlog.NewTestLogger()); err != nil {
-		t.Fatalf("GetIndex after Missing Prefetch: %v", err)
+	if _, err := memo.GetIndex(store, "repo", missingDigest, zlog.NewTestLogger()); !errclass.IsBlobUnavailable(err) {
+		t.Fatalf("GetIndex after Missing Prefetch = %v, want the missing error", err)
 	}
 
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("storage reads after GetIndex = %d, want 2 (Missing not memoized)", got)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("storage reads after GetIndex = %d, want 1 (Missing memoized)", got)
 	}
 }
 
@@ -650,10 +647,10 @@ func TestCollectReferencedBlobsPrefetchSkipsSeenMissingChild(t *testing.T) {
 		t.Fatalf("GetReferencedBlobsWithMemo: %v", err)
 	}
 
-	// First parent: Prefetch + sequential GetIndex (Missing is not memoized).
-	// Second parent must not Prefetch again once seen.
-	if got := missingReads.Load(); got != 2 {
-		t.Fatalf("Missing child storage reads = %d, want 2 (Prefetch+GetIndex once; no re-Prefetch)", got)
+	// First parent: Prefetch reads the child once and memoizes the miss, so the
+	// sequential GetIndex hits the memo. The second parent must not re-Prefetch.
+	if got := missingReads.Load(); got != 1 {
+		t.Fatalf("Missing child storage reads = %d, want 1 (missing memoized once)", got)
 	}
 }
 

@@ -1281,8 +1281,8 @@ func (gc GarbageCollect) identifyManifestsReferencedInIndex(ctx context.Context,
 	}
 
 	// Nested levels only need work here; root descriptors were Prefetched in cleanRepo.
-	// Skip digests already in seen so Missing children shared by multiple parents
-	// are not Prefetched again (Missing is not memoized).
+	// Skip digests already in seen so a child shared by multiple parents is not
+	// walked or Prefetched again; the memo also remembers missing children.
 	gc.memo(repo).Prefetch(ctx, gc.imgStore, repo, common.UnseenDescriptors(index.Manifests, seen), gc.log)
 	if zcommon.IsContextDone(ctx) {
 		return ctx.Err()
