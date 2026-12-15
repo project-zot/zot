@@ -382,6 +382,50 @@ func TestGetSubStoreCreateFails(t *testing.T) {
 	})
 }
 
+func TestGetSubStoreCacheErrorDoesNotLogSecrets(t *testing.T) {
+	Convey("a subpath cache driver failure does not log storage or cache credentials", t, func() {
+		const (
+			storageSecret = "s3-secret-value"
+			redisSecret   = "redis-secret-pass"
+		)
+
+		conf := &config.Config{
+			Storage: config.GlobalStorageConfig{
+				StorageConfig: config.StorageConfig{RootDirectory: t.TempDir()},
+				SubPaths: map[string]config.StorageConfig{
+					"a/": {
+						RootDirectory: "/zot-sub",
+						RemoteCache:   true,
+						StorageDriver: map[string]any{
+							"name":           "s3",
+							"region":         "us-east-2",
+							"bucket":         "zot-storage-test",
+							"regionendpoint": "http://127.0.0.1:1",
+							"accesskey":      "s3-access-key",
+							"secretkey":      storageSecret,
+							"secure":         false,
+							"forcepathstyle": true,
+						},
+						CacheDriver: map[string]any{
+							"name": "redis",
+							// nothing listens here, so the redis ping fails
+							"url": "redis://user:" + redisSecret + "@127.0.0.1:1",
+						},
+					},
+				},
+			},
+		}
+
+		var logBuf bytes.Buffer
+
+		_, err := storage.New(conf, nil, nil, zlog.NewLoggerWithWriter("debug", &logBuf), nil)
+		So(err, ShouldNotBeNil)
+		So(logBuf.String(), ShouldContainSubstring, "failed to create storage driver")
+		So(logBuf.String(), ShouldNotContainSubstring, storageSecret)
+		So(logBuf.String(), ShouldNotContainSubstring, redisSecret)
+	})
+}
+
 // TestPutImageManifestExtraTagsAndEvents covers extra-tag digest pushes, index updates, and ImageUpdated events.
 // One Convey uses createObjectsStore (nil recorder); the rest use newLocalImageStoreWithEventRecorder.
 func TestPutImageManifestExtraTagsAndEvents(t *testing.T) {
