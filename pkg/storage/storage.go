@@ -226,7 +226,9 @@ func getSubStore(cfg *config.Config, subPaths map[string]config.StorageConfig,
 
 			cacheDriver, err := CreateCacheDatabaseDriver(storageConfig, log)
 			if err != nil {
-				log.Error().Err(err).Any("config", storageConfig).
+				// the storage and cache driver settings hold credentials, so log only their names
+				log.Error().Err(err).Str("route", route).Str("storageDriver", storeName).
+					Interface("cacheDriver", storageConfig.CacheDriver["name"]).
 					Msg("failed to create storage driver")
 
 				return nil, err
