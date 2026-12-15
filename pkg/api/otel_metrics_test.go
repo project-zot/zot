@@ -2,11 +2,13 @@ package api_test
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	godigest "github.com/opencontainers/go-digest"
 	. "github.com/smartystreets/goconvey/convey"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"gopkg.in/resty.v1"
@@ -216,5 +218,47 @@ func TestOTelHTTPMetricsDropClientAttributes(t *testing.T) {
 		}
 
 		So(found, ShouldBeTrue)
+	})
+}
+
+// repoDurationNames returns the repository name of every zot.repository.request.duration data point.
+func repoDurationNames(recv *otlp.Receiver) []string {
+	names := []string{}
+
+	for _, point := range recv.Metric("zot.repository.request.duration").GetHistogram().GetDataPoints() {
+		names = append(names, attrValue(point.GetAttributes(), "zot.repository.name"))
+	}
+
+	return names
+}
+
+func TestOTelRepoNameLabel(t *testing.T) {
+	Convey("The repository name comes from the router, and a client cannot add names of its own", t, func() {
+		recv := otlp.NewReceiver(t)
+		ctlr := newOTelMetricsController(t, recv.URL())
+		ctlrManager := test.NewControllerManager(ctlr)
+		baseURL := ctlrManager.StartAndWait()
+		stop := stopOnce(t, ctlrManager)
+
+		// "tags" and "manifests" are valid parts of a repository name. zot reserves "blobs".
+		So(image.UploadImage(image.CreateRandomImage(), baseURL, "foo/tags/bar", "1.0"), ShouldBeNil)
+
+		// A preflight request succeeds without authentication and without a look at the repository.
+		for _, path := range []string{"tags/list", "manifests/1.0", "referrers/" + godigest.FromString("x").String()} {
+			resp, err := resty.R().Options(baseURL + "/v2/preflight-repo/" + path)
+			So(err, ShouldBeNil)
+			So(resp.StatusCode(), ShouldBeLessThan, http.StatusBadRequest)
+		}
+
+		// The referrers endpoint gives 200 for a repository that does not exist.
+		resp, err := resty.R().Get(baseURL + "/v2/missing-repo/referrers/" + godigest.FromString("x").String())
+		So(err, ShouldBeNil)
+		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+
+		stop()
+
+		names := repoDurationNames(recv)
+		slices.Sort(names)
+		So(slices.Compact(names), ShouldResemble, []string{"N/A", "foo/tags/bar"})
 	})
 }

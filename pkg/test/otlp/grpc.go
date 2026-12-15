@@ -13,6 +13,7 @@ import (
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 
 	tlsutils "zotregistry.dev/zot/v2/pkg/test/tls"
 )
@@ -23,8 +24,9 @@ type GRPCReceiver struct {
 
 	addr string
 
-	mu    sync.Mutex
-	spans []*tracepb.Span
+	mu      sync.Mutex
+	spans   []*tracepb.Span
+	headers []metadata.MD
 }
 
 // NewGRPCTLSReceiver starts a gRPC receiver that serves TLS for 127.0.0.1. t.Cleanup stops it.
@@ -33,25 +35,17 @@ func NewGRPCTLSReceiver(t *testing.T) (*GRPCReceiver, string) {
 	t.Helper()
 
 	caCert, caKey, err := tlsutils.GenerateCACert()
-	if err != nil {
-		t.Fatalf("generating the receiver CA certificate: %v", err)
-	}
+	mustSucceed(t, err, "generating the receiver CA certificate")
 
 	serverCert, serverKey, err := tlsutils.GenerateServerCert(caCert, caKey,
 		&tlsutils.CertificateOptions{Hostname: "127.0.0.1"})
-	if err != nil {
-		t.Fatalf("generating the receiver server certificate: %v", err)
-	}
+	mustSucceed(t, err, "generating the receiver server certificate")
 
 	pair, err := tls.X509KeyPair(serverCert, serverKey)
-	if err != nil {
-		t.Fatalf("loading the receiver server certificate: %v", err)
-	}
+	mustSucceed(t, err, "loading the receiver server certificate")
 
 	caPath := filepath.Join(t.TempDir(), "otlp-grpc-ca.pem")
-	if err := os.WriteFile(caPath, caCert, 0o600); err != nil {
-		t.Fatalf("writing the receiver CA certificate: %v", err)
-	}
+	mustSucceed(t, os.WriteFile(caPath, caCert, 0o600), "writing the receiver CA certificate")
 
 	creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12})
 
@@ -64,9 +58,7 @@ func NewGRPCReceiver(t *testing.T, opts ...grpc.ServerOption) *GRPCReceiver {
 	t.Helper()
 
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listening for the gRPC receiver: %v", err)
-	}
+	mustSucceed(t, err, "listening for the gRPC receiver")
 
 	recv := &GRPCReceiver{addr: listener.Addr().String()}
 	server := grpc.NewServer(opts...)
@@ -86,10 +78,14 @@ func (r *GRPCReceiver) Addr() string {
 
 // Export records the spans of an export request.
 func (r *GRPCReceiver) Export(
-	_ context.Context, req *coltracepb.ExportTraceServiceRequest,
+	ctx context.Context, req *coltracepb.ExportTraceServiceRequest,
 ) (*coltracepb.ExportTraceServiceResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		r.headers = append(r.headers, md)
+	}
 
 	for _, rs := range req.GetResourceSpans() {
 		for _, ss := range rs.GetScopeSpans() {
@@ -111,4 +107,12 @@ func (r *GRPCReceiver) SpanNames() []string {
 	}
 
 	return names
+}
+
+// Headers returns the gRPC metadata of every received export request.
+func (r *GRPCReceiver) Headers() []metadata.MD {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return append([]metadata.MD(nil), r.headers...)
 }

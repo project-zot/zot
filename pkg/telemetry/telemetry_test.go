@@ -3,6 +3,9 @@ package telemetry_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -345,5 +348,48 @@ func TestSetupLeavesGlobals(t *testing.T) {
 		So(otel.GetMeterProvider(), ShouldEqual, beforeMP)
 		So(otel.GetTextMapPropagator(), ShouldEqual, beforeProp)
 		So(shutdown(prov), ShouldBeNil)
+	})
+}
+
+func TestSetupExporterErrors(t *testing.T) {
+	Convey("Setup fails if an exporter cannot be built", t, func() {
+		clearEnv(t)
+
+		signals := map[string]func(c *extconf.OTelConfig){
+			"traces": tracesOnly,
+			"metrics": func(c *extconf.OTelConfig) {
+				c.Traces = &extconf.OTelTracesConfig{Enable: boolPtr(false)}
+			},
+		}
+
+		for signal, only := range signals {
+			for _, protocol := range []string{"http", "grpc"} {
+				Convey(signal+" over "+protocol+" with a missing CA file", func() {
+					cfg := httpCfg("https://127.0.0.1:1", func(c *extconf.OTelConfig) {
+						only(c)
+						c.Protocol = protocol
+						c.TLS = &extconf.OTelTLSConfig{CACert: filepath.Join(t.TempDir(), "missing.pem")}
+					})
+
+					prov, err := telemetry.Setup(context.Background(), cfg, telemetry.VersionInfo{}, log.NewTestLogger())
+					So(errors.Is(err, os.ErrNotExist), ShouldBeTrue)
+					So(prov, ShouldBeNil)
+				})
+			}
+
+			// The SDK rejects this combination when it builds the exporter.
+			Convey(signal+" over http with a TLS configuration for a plaintext endpoint", func() {
+				_, caPath := otlp.NewTLSReceiver(t)
+				cfg := httpCfg("http://127.0.0.1:1", func(c *extconf.OTelConfig) {
+					only(c)
+					c.TLS = &extconf.OTelTLSConfig{CACert: caPath}
+				})
+
+				prov, err := telemetry.Setup(context.Background(), cfg, telemetry.VersionInfo{}, log.NewTestLogger())
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "exporter")
+				So(prov, ShouldBeNil)
+			})
+		}
 	})
 }

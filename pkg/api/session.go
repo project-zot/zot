@@ -151,9 +151,12 @@ func SessionLogger(ctlr *Controller) mux.MiddlewareFunc {
 				monitoring.IncHTTPConnRequests(ctlr.Metrics, method, strconv.Itoa(statusCode))
 				monitoring.ObserveHTTPRepoLatency(ctlr.Metrics, path, latency)     // summary
 				monitoring.ObserveHTTPMethodLatency(ctlr.Metrics, method, latency) // histogram
-				// The OTel histogram needs subsecond precision, and the repository name must not come
-				// from the query string, so it gets the elapsed time and the path without the query.
-				monitoring.ObserveRepoRequestDuration(ctlr.Metrics, request.URL.Path, statusCode, elapsed)
+
+				// A preflight request succeeds without authentication for any repository name, so it is not recorded.
+				// The OTel histogram needs subsecond precision, so it gets the elapsed time.
+				if method != http.MethodOptions {
+					monitoring.ObserveRepoRequestDuration(ctlr.Metrics, metricRepoName(request), statusCode, elapsed)
+				}
 			}
 
 			log.Str("component", "session").

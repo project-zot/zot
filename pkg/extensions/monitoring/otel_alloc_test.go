@@ -27,7 +27,7 @@ func TestNoOTelCostWhenOff(t *testing.T) {
 			monitoring.ObserveHTTPRepoLatency(metricServer, "/v2/repo/manifests/latest", time.Millisecond)
 		},
 		"ObserveRepoRequestDuration": func() {
-			monitoring.ObserveRepoRequestDuration(metricServer, "/v2/repo/manifests/latest", 200, time.Millisecond)
+			monitoring.ObserveRepoRequestDuration(metricServer, "repo", 200, time.Millisecond)
 		},
 	}
 

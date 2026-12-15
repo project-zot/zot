@@ -16,6 +16,9 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+
+	"zotregistry.dev/zot/v2/pkg/api/config"
+	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
 )
 
 func TestStripRouteVarPatterns(t *testing.T) {
@@ -242,5 +245,33 @@ func TestOTelHandlerHTTPMetrics(t *testing.T) {
 	want := []point{{"", http.StatusNotFound, 1}, {"/x/{id}", http.StatusOK, 2}}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestMetricsPath(t *testing.T) {
+	enable := true
+	metrics := func(prometheus *extconf.PrometheusConfig) *extconf.ExtensionConfig {
+		return &extconf.ExtensionConfig{Metrics: &extconf.MetricsConfig{Enable: &enable, Prometheus: prometheus}}
+	}
+
+	tests := []struct {
+		name       string
+		extensions *extconf.ExtensionConfig
+		want       string
+	}{
+		{"no extensions", nil, ""},
+		{"metrics without prometheus", metrics(nil), ""},
+		{"metrics with prometheus", metrics(&extconf.PrometheusConfig{Path: "/custom"}), "/custom"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := config.New()
+			conf.Extensions = tt.extensions
+
+			if got := NewController(conf).metricsPath(); got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
