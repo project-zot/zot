@@ -1,8 +1,13 @@
 package api_test
 
 import (
+	"bytes"
 	"encoding/hex"
+	"errors"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -17,6 +22,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
+	"zotregistry.dev/zot/v2/pkg/log"
 	test "zotregistry.dev/zot/v2/pkg/test/common"
 	"zotregistry.dev/zot/v2/pkg/test/otlp"
 )
@@ -251,5 +257,35 @@ func TestOTelDisabled(t *testing.T) {
 		resp, err := resty.R().Get(baseURL + "/v2/")
 		So(err, ShouldBeNil)
 		So(resp.StatusCode(), ShouldEqual, http.StatusOK)
+	})
+}
+
+func TestOTelSetupError(t *testing.T) {
+	Convey("Init fails if telemetry cannot be set up", t, func() {
+		ctlr := newOTelTraceController(t, "https://127.0.0.1:1")
+		ctlr.Config.Extensions.OTel.TLS = &extconf.OTelTLSConfig{CACert: filepath.Join(t.TempDir(), "missing.pem")}
+
+		So(errors.Is(ctlr.Init(), os.ErrNotExist), ShouldBeTrue)
+	})
+}
+
+func TestOTelShutdownError(t *testing.T) {
+	Convey("A collector that rejects the final flush gives a warning, and zot still stops", t, func() {
+		collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "rejected", http.StatusBadRequest)
+		}))
+		defer collector.Close()
+
+		var out bytes.Buffer
+
+		ctlr := newOTelMetricsController(t, collector.URL)
+		// Only the final flush at shutdown sends metrics.
+		ctlr.Config.Extensions.OTel.Metrics.Interval = time.Hour
+		ctlr.Log = log.NewLoggerWithWriter("debug", &out)
+
+		So(ctlr.Init(), ShouldBeNil)
+		ctlr.Shutdown()
+
+		So(out.String(), ShouldContainSubstring, "failed to shut down telemetry")
 	})
 }

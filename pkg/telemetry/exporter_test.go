@@ -64,6 +64,12 @@ func TestResolveProtocol(t *testing.T) {
 			So(got, ShouldEqual, "grpc")
 		})
 
+		Convey("an unknown protocol in the configuration is an error", func() {
+			reset()
+			_, err := resolveProtocol(&extconf.OTelConfig{Protocol: "udp"}, envTracesProtocol)
+			So(errors.Is(err, zerr.ErrInvalidOTelProtocol), ShouldBeTrue)
+		})
+
 		Convey("http/json is an error", func() {
 			reset()
 			t.Setenv(envProtocol, "http/json")
@@ -169,6 +175,19 @@ func TestEnvInsecure(t *testing.T) {
 
 			t.Setenv(envMetricsEndpoint, "https://c:4318/v1/metrics")
 			So(envInsecure(insecure, signalMetrics), ShouldBeFalse)
+		})
+
+		Convey("a bare host:port in the environment with insecure adds the insecure option", func() {
+			t.Setenv(envEndpoint, "c:4317")
+			t.Setenv(envTracesEndpoint, "")
+
+			opts, err := newTraceHTTPOptions(insecure)
+			So(err, ShouldBeNil)
+			So(opts, ShouldHaveLength, 1)
+
+			gopts, err := newTraceGRPCOptions(insecure)
+			So(err, ShouldBeNil)
+			So(gopts, ShouldHaveLength, 1)
 		})
 
 		Convey("an https URL in the environment with insecure adds no option", func() {

@@ -207,6 +207,22 @@ func TestGRPCEndpointIgnoresEnvironment(t *testing.T) {
 	}
 }
 
+func TestGRPCHeaders(t *testing.T) {
+	Convey("the configured headers go with a gRPC export", t, func() {
+		clearEnv(t)
+
+		recv := otlp.NewGRPCReceiver(t)
+		sendSpan(grpcCfg(recv.Addr(), func(c *extconf.OTelConfig) {
+			tracesOnly(c)
+			c.Insecure = true
+			c.Headers = map[string]string{"x-token": "abc"}
+		}), "grpc-header-span")
+
+		So(recv.Headers(), ShouldNotBeEmpty)
+		So(recv.Headers()[0].Get("x-token"), ShouldResemble, []string{"abc"})
+	})
+}
+
 func TestShutdownTwice(t *testing.T) {
 	Convey("a second Shutdown returns the result of the first", t, func() {
 		clearEnv(t)

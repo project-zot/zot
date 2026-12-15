@@ -103,7 +103,7 @@ func TestOTelRecordingKeepsPrometheus(t *testing.T) {
 
 	monitoring.IncHTTPConnRequests(metricServer, "PROMTEST", "299")
 	monitoring.ObserveHTTPRepoLatency(metricServer, "/v2/prom-repo/blobs/sha256:abc", 2*time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/prom-repo/blobs/sha256:abc", 200, 2*time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "prom-repo", 200, 2*time.Second)
 	monitoring.ObserveHTTPMethodLatency(metricServer, "PROMTEST", 2*time.Second)
 	monitoring.IncDownloadCounter(metricServer, "prom-repo")
 	monitoring.IncUploadCounter(metricServer, "prom-repo")

@@ -166,3 +166,16 @@ func spanRouteNameMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(response, request)
 	})
 }
+
+// metricRepoName returns the repository name that the router matched, or "" if the request has none.
+// It also returns "" for the referrers endpoint. That endpoint gives 200 for a repository that does not exist,
+// so a client could otherwise create a time series for any name.
+func metricRepoName(request *http.Request) string {
+	if route := mux.CurrentRoute(request); route != nil {
+		if template, err := route.GetPathTemplate(); err == nil && strings.HasSuffix(template, "/referrers/{digest}") {
+			return ""
+		}
+	}
+
+	return mux.Vars(request)["name"]
+}

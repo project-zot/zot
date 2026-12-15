@@ -32,6 +32,7 @@ func ClearEnv(t *testing.T) {
 
 	for _, suffix := range []string{
 		"ENDPOINT", "PROTOCOL", "INSECURE", "HEADERS", "CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY",
+		"COMPRESSION", "TIMEOUT",
 	} {
 		names = append(names, "OTEL_EXPORTER_OTLP_"+suffix,
 			"OTEL_EXPORTER_OTLP_TRACES_"+suffix, "OTEL_EXPORTER_OTLP_METRICS_"+suffix)
@@ -39,6 +40,15 @@ func ClearEnv(t *testing.T) {
 
 	for _, name := range names {
 		t.Setenv(name, "")
+	}
+}
+
+// mustSucceed stops the test if err is not nil.
+func mustSucceed(tb testing.TB, err error, action string) {
+	tb.Helper()
+
+	if err != nil {
+		tb.Fatalf("%s: %v", action, err)
 	}
 }
 
@@ -76,9 +86,7 @@ func NewTLSReceiver(t *testing.T) (*Receiver, string) {
 	caPath := filepath.Join(t.TempDir(), "otlp-ca.pem")
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: recv.server.Certificate().Raw})
 
-	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
-		t.Fatalf("writing the receiver CA certificate: %v", err)
-	}
+	mustSucceed(t, os.WriteFile(caPath, caPEM, 0o600), "writing the receiver CA certificate")
 
 	return recv, caPath
 }
@@ -104,61 +112,48 @@ func (r *Receiver) URL() string {
 }
 
 func (r *Receiver) handleTraces(w http.ResponseWriter, req *http.Request) {
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-
-		return
-	}
-
 	var msg coltracepb.ExportTraceServiceRequest
-	if err := proto.Unmarshal(body, &msg); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-
+	if !decode(w, req, &msg) {
 		return
 	}
 
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	r.traces = append(r.traces, msg.GetResourceSpans()...)
 	r.headers = append(r.headers, req.Header.Clone())
-	r.mu.Unlock()
-
-	reply(w, &coltracepb.ExportTraceServiceResponse{})
 }
 
 func (r *Receiver) handleMetrics(w http.ResponseWriter, req *http.Request) {
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-
-		return
-	}
-
 	var msg colmetricpb.ExportMetricsServiceRequest
-	if err := proto.Unmarshal(body, &msg); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-
+	if !decode(w, req, &msg) {
 		return
 	}
 
 	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	r.metrics = append(r.metrics, msg.GetResourceMetrics()...)
 	r.headers = append(r.headers, req.Header.Clone())
-	r.mu.Unlock()
-
-	reply(w, &colmetricpb.ExportMetricsServiceResponse{})
 }
 
-func reply(w http.ResponseWriter, msg proto.Message) {
-	out, err := proto.Marshal(msg)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+// decode reads an export request into msg and reports whether that succeeded. If it fails, it replies with 400.
+// The success reply needs no body, because an empty protobuf message has no bytes.
+func decode(w http.ResponseWriter, req *http.Request, msg proto.Message) bool {
+	body, err := io.ReadAll(req.Body)
+	if err == nil {
+		err = proto.Unmarshal(body, msg)
+	}
 
-		return
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+
+		return false
 	}
 
 	w.Header().Set("Content-Type", "application/x-protobuf")
-	_, _ = w.Write(out)
+
+	return true
 }
 
 // Spans returns all received spans.

@@ -305,16 +305,16 @@ func (o *otelInstruments) addGCDeleted(artifactType string, count int) {
 // ObserveRepoRequestDuration records the latency of a request for a repository in zot.repository.request.duration.
 // It records only requests with a status below 400. A client can then not create a series for a repository
 // that does not exist or that it cannot access. It does nothing if OTel metrics are off.
+// An empty repo means that the request has no repository name, and is recorded as "N/A".
 // The Prometheus metric zot_http_repo_latency_seconds comes from ObserveHTTPRepoLatency and does not change.
-func ObserveRepoRequestDuration(ms MetricServer, path string, statusCode int, latency time.Duration) {
+func ObserveRepoRequestDuration(ms MetricServer, repo string, statusCode int, latency time.Duration) {
 	instruments := otelOf(ms)
 	if instruments == nil || statusCode >= http.StatusBadRequest {
 		return
 	}
 
-	repo := "N/A"
-	if match := re.FindStringSubmatch(path); len(match) > 1 {
-		repo = match[1]
+	if repo == "" {
+		repo = "N/A"
 	}
 
 	instruments.observeRepoLatency(repo, latency.Seconds())

@@ -38,7 +38,7 @@ func TestParseOTelEndpoint(t *testing.T) {
 			"https://user:s3cr3t@c:4318", "https://user@c:4318", "https://c:4318?token=s3cr3t",
 			"https://c:4318/?", "https://c:4318#s3cr3t", "https://c:4318/#",
 			"token@host:4317", "s3cr3t@host:4317", "ho st:4317", "host/path:4317", "host?x=1:4317", "host#f:4317",
-			":4317", "host\t:4317",
+			":4317", "host\t:4317", `ho\st:4317`,
 		}
 
 		for _, endpoint := range invalid {

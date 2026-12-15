@@ -1,11 +1,14 @@
 package monitoring_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,8 +127,8 @@ func TestOTelRecording(t *testing.T) {
 	monitoring.IncDownloadCounter(metricServer, "otel-repo")
 	monitoring.IncUploadCounter(metricServer, "otel-repo")
 	monitoring.IncUploadCounter(metricServer, "otel-repo")
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/otel-repo/manifests/latest", 200, 2*time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/_catalog", 200, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "otel-repo", 200, 2*time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "", 200, time.Second)
 	monitoring.SetStorageUsage(metricServer, rootDir, "otel-repo")
 	monitoring.ObserveStorageLockLatency(metricServer, 3*time.Millisecond, "otel-store", "RW")
 	monitoring.ObserveStorageOperationTime(metricServer, 5*time.Millisecond, "otel-op", "otel-part")
@@ -243,11 +246,11 @@ func TestOTelRepoRequestDurationStatus(t *testing.T) {
 	metricServer, reader := newOTelServer(t)
 
 	// Only a status below 400 records a point. A missing repository or a failed login creates no series.
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/ok-repo/manifests/latest", 200, time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/ok-repo/blobs/uploads/x", 202, time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/missing-repo/manifests/latest", 404, time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/secret-repo/manifests/latest", 401, time.Second)
-	monitoring.ObserveRepoRequestDuration(metricServer, "/v2/broken-repo/manifests/latest", 500, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "ok-repo", 200, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "ok-repo", 202, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "missing-repo", 404, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "secret-repo", 401, time.Second)
+	monitoring.ObserveRepoRequestDuration(metricServer, "broken-repo", 500, time.Second)
 
 	points := collectPoints(t, reader)["zot.repository.request.duration"]
 	if len(points) != 1 || points[0].attrs["zot.repository.name"] != "ok-repo" || points[0].count != 2 {
@@ -319,7 +322,36 @@ func TestOTelRecordingWithoutMeter(t *testing.T) {
 		monitoring.ObserveGCDuration(metricServer, time.Second)
 		monitoring.SetSchedulerNumWorkers(metricServer, 1)
 		monitoring.IncGCDeleted(metricServer, "manifest", 1)
-		monitoring.ObserveRepoRequestDuration(metricServer, "/v2/repo/manifests/latest", 200, time.Second)
+		monitoring.ObserveRepoRequestDuration(metricServer, "repo", 200, time.Second)
 		metricServer.Stop()
 	}
+}
+
+var errInstrument = errors.New("instrument error")
+
+// failingMeterProvider gives a meter that cannot create an Int64Counter.
+type failingMeterProvider struct{ metricnoop.MeterProvider }
+
+func (failingMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter { return failingMeter{} }
+
+type failingMeter struct{ metricnoop.Meter }
+
+func (failingMeter) Int64Counter(string, ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	return metricnoop.Int64Counter{}, errInstrument
+}
+
+func TestOTelInstrumentError(t *testing.T) {
+	var out bytes.Buffer
+
+	metricServer := monitoring.NewMetricsServer(false, log.NewLoggerWithWriter("debug", &out),
+		monitoring.WithMeterProvider(failingMeterProvider{}))
+	defer metricServer.Stop()
+
+	if !strings.Contains(out.String(), "failed to create some otel metric instruments") ||
+		!strings.Contains(out.String(), errInstrument.Error()) {
+		t.Errorf("the instrument error is not in the log: %s", out.String())
+	}
+
+	// The helpers still work with the no-op instrument.
+	monitoring.IncUploadCounter(metricServer, "repo")
 }
