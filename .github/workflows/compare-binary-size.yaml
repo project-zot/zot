@@ -3,7 +3,7 @@ on:
   pull_request:
     branches:
       - main
-      - 'support/**'
+      - 'support/v**'
 
 permissions: read-all
 

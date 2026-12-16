@@ -2,11 +2,11 @@ on:
   push:
     branches:
       - main
-      - 'support/**'
+      - 'support/v**'
   pull_request:
     branches:
       - main
-      - 'support/**'
+      - 'support/v**'
 name: Container Test
 
 permissions: read-all
