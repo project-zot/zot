@@ -65,7 +65,7 @@ jobs:
           # Show data in the job summary
           summary-always: true
       - name: Upload benchmark baseline
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/support/'))
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/support/v'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.baseline.outputs.branch == 'main' && 'benchmark-baseline-minimal' || format('benchmark-baseline-minimal-{0}', steps.baseline.outputs.slug) }}

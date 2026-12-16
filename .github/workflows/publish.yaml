@@ -513,7 +513,7 @@ jobs:
           category: zot-minimal-multiarch-nonroot
 
   update-helm-chart:
-    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') && (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main' || startsWith(github.event.release.target_commitish, 'support/') || startsWith(github.event.release.target_commitish, 'refs/heads/support/')) }}
+    if: ${{ github.event_name == 'release' && github.event.action == 'published' && !contains(github.event.release.tag_name, 'rc') && (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main' || startsWith(github.event.release.target_commitish, 'support/v') || startsWith(github.event.release.target_commitish, 'refs/heads/support/v')) }}
     needs: push-multiarch-image
     name: Update Helm Chart
     permissions:
