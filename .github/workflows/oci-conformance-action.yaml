@@ -8,11 +8,11 @@ on:
   push:
     branches:
       - main
-      - 'support/**'
+      - 'support/v**'
   pull_request:
     branches:
       - main
-      - 'support/**'
+      - 'support/v**'
 
 permissions: read-all
 

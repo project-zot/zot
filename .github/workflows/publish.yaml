@@ -5,7 +5,7 @@ on:
 name: Publish OCI images
 
 # latest and nonroot follow the default branch. The Helm chart update goes to the
-# helm-charts branch with the same name as the release target (main or support/**).
+# helm-charts branch with the same name as the release target (main or support/v**).
 # Publish a support release with that branch as the target.
 env:
   FLOATING_TAGS: ${{ (github.event.release.target_commitish == 'main' || github.event.release.target_commitish == 'refs/heads/main') && 'true' || 'false' }}
