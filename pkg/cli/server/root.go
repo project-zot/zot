@@ -28,6 +28,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	"zotregistry.dev/zot/v2/pkg/api/constants"
+	"zotregistry.dev/zot/v2/pkg/extensions"
 	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
 	eventsconf "zotregistry.dev/zot/v2/pkg/extensions/config/events"
 	syncconf "zotregistry.dev/zot/v2/pkg/extensions/config/sync"
@@ -683,6 +684,21 @@ func validateExtensionsConfig(cfg *config.Config, logger zlog.Logger) error {
 			logger.Error().Err(zerr.ErrBadConfig).Msg(msg)
 
 			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
+		}
+	}
+
+	if extensionsConfig.IsMCPEnabled() {
+		if !extensionsConfig.IsSearchEnabled() {
+			msg := "failed to enable mcp, search extension must be enabled"
+			logger.Error().Err(zerr.ErrBadConfig).Msg(msg)
+
+			return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
+		}
+
+		if err := extensions.ValidateMCPConfig(extensionsConfig.GetMCPConfig()); err != nil {
+			logger.Error().Err(err).Msg("invalid mcp extension config")
+
+			return fmt.Errorf("%w: %w", zerr.ErrBadConfig, err)
 		}
 	}
 

@@ -35,4 +35,9 @@ const (
 	UserPrefs     = "/userprefs"
 	ExtUserPrefs  = ExtPrefix + UserPrefs
 	FullUserPrefs = RoutePrefix + ExtUserPrefs
+
+	// MCP is the Model Context Protocol extension.
+	MCP     = "/mcp"
+	ExtMCP  = ExtPrefix + MCP
+	FullMCP = RoutePrefix + ExtMCP
 )
