@@ -24,19 +24,21 @@ import (
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 )
 
-// listingStore counts how the repositories of a store are looked up. afterListing, if set,
-// runs once GetRepositories has its list, receiving the 1-based listing count. failOnWalk,
-// when non-zero, makes that listing return listErr after running afterListing. validateErrs
-// are what ValidateRepo answers for the repositories they name.
+// listingStore counts how the repositories of a store are looked up. beforeListing, if set,
+// runs before GetRepositories reads the store; afterListing, if set, runs once GetRepositories
+// has its list, both receiving the 1-based listing count. failOnWalk, when non-zero, makes that
+// listing return listErr after running afterListing. validateErrs are what ValidateRepo answers
+// for the repositories they name.
 type listingStore struct {
 	storageTypes.ImageStore
 
-	listings     atomic.Int64
-	lookups      atomic.Int64
-	afterListing func(walk int64)
-	failOnWalk   int64
-	listErr      error
-	validateErrs map[string]error
+	listings      atomic.Int64
+	lookups       atomic.Int64
+	beforeListing func(walk int64)
+	afterListing  func(walk int64)
+	failOnWalk    int64
+	listErr       error
+	validateErrs  map[string]error
 }
 
 func (store *listingStore) ValidateRepo(name string) (bool, error) {
@@ -49,6 +51,10 @@ func (store *listingStore) ValidateRepo(name string) (bool, error) {
 
 func (store *listingStore) GetRepositories() ([]string, error) {
 	walk := store.listings.Add(1)
+
+	if store.beforeListing != nil {
+		store.beforeListing(walk)
+	}
 
 	if store.failOnWalk > 0 && walk == store.failOnWalk {
 		if store.afterListing != nil {
@@ -212,8 +218,8 @@ func TestGarbageCollectSweepListing(t *testing.T) {
 		Convey("does not re-collect a repository that receives a new tag after being handed out", func() {
 			var tagErr error
 
-			store.afterListing = func(walk int64) {
-				if walk == 1 {
+			store.beforeListing = func(walk int64) {
+				if walk == 2 {
 					tagErr = WriteImageToFileSystem(CreateRandomImage(), "a/repo", "v2",
 						storage.StoreController{DefaultStore: imgStore})
 				}
