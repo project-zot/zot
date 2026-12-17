@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
+	"github.com/gorilla/mux"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	. "github.com/smartystreets/goconvey/convey"
 	"gopkg.in/resty.v1"
@@ -16,10 +18,13 @@ import (
 	"zotregistry.dev/zot/v2/pkg/api"
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	"zotregistry.dev/zot/v2/pkg/api/constants"
+	"zotregistry.dev/zot/v2/pkg/extensions"
 	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
 	"zotregistry.dev/zot/v2/pkg/extensions/mcp"
+	"zotregistry.dev/zot/v2/pkg/log"
 	test "zotregistry.dev/zot/v2/pkg/test/common"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
+	"zotregistry.dev/zot/v2/pkg/test/mocks"
 )
 
 type basicAuthTransport struct {
@@ -213,5 +218,42 @@ func TestMCPExtension(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(session.Close(), ShouldBeNil)
 		})
+	})
+}
+
+func TestSetupMCPRoutes(t *testing.T) {
+	Convey("The mcp route is only set up when its prerequisites are met", t, func() {
+		enable, disable := true, false
+
+		routeExists := func(conf *config.Config) bool {
+			router := mux.NewRouter()
+			extensions.SetupMCPRoutes(conf, router, mocks.MetaDBMock{}, log.NewTestLogger())
+
+			request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, constants.ExtMCP, nil)
+
+			return router.Match(request, &mux.RouteMatch{})
+		}
+
+		conf := config.New()
+		conf.Extensions = &extconf.ExtensionConfig{
+			Search: &extconf.SearchConfig{Enable: &enable},
+			MCP:    &extconf.MCPConfig{Enable: &enable},
+		}
+		So(routeExists(conf), ShouldBeTrue)
+
+		conf.Extensions.Search.Enable = &disable
+		So(routeExists(conf), ShouldBeFalse)
+
+		conf.Extensions.Search.Enable = &enable
+		conf.Extensions.MCP.Enable = &disable
+		So(routeExists(conf), ShouldBeFalse)
+	})
+
+	Convey("The mcp config is validated", t, func() {
+		So(extensions.IsBuiltWithMCPExtension(), ShouldBeTrue)
+		So(extensions.ValidateMCPConfig(&extconf.MCPConfig{}), ShouldBeNil)
+		So(extensions.ValidateMCPConfig(&extconf.MCPConfig{
+			Tools: &extconf.MCPToolsConfig{Allow: []string{"push_image"}},
+		}), ShouldNotBeNil)
 	})
 }
