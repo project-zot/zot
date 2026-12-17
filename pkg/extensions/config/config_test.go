@@ -51,6 +51,14 @@ func buildEventsConfig(enabled bool) *config.ExtensionConfig {
 	return ext
 }
 
+func buildMCPConfig(enabled bool) *config.ExtensionConfig {
+	ext := &config.ExtensionConfig{}
+	ext.MCP = &config.MCPConfig{}
+	ext.MCP.Enable = &enabled
+
+	return ext
+}
+
 func buildSyncConfig(enabled bool) *config.ExtensionConfig {
 	ext := &config.ExtensionConfig{}
 	ext.Sync = &sync.Config{
@@ -563,6 +571,20 @@ func TestExtensionConfig(t *testing.T) {
 		Convey("Test GetEventsConfig()", func() {
 			testGetterWithNilConfig((*config.ExtensionConfig).GetEventsConfig, nil)
 			testGetterWithValidConfig("Events", (*config.ExtensionConfig).GetEventsConfig, buildEventsConfig)
+		})
+
+		Convey("Test IsMCPEnabled()", func() {
+			testMethodWithNilConfig((*config.ExtensionConfig).IsMCPEnabled)
+			testMethodWithNilSubConfig("MCP", (*config.ExtensionConfig).IsMCPEnabled)
+			testMethodWithNilEnable("MCP", (*config.ExtensionConfig).IsMCPEnabled)
+			testMethodWithDisabledEnable("MCP", (*config.ExtensionConfig).IsMCPEnabled, buildMCPConfig)
+			testMethodWithEnabledEnable("MCP", (*config.ExtensionConfig).IsMCPEnabled, buildMCPConfig)
+		})
+
+		Convey("Test GetMCPConfig()", func() {
+			testGetterWithNilConfig((*config.ExtensionConfig).GetMCPConfig, nil)
+			testGetterWithNilSubConfig("MCP", (*config.ExtensionConfig).GetMCPConfig, nil)
+			testGetterWithValidConfig("MCP", (*config.ExtensionConfig).GetMCPConfig, buildMCPConfig)
 		})
 	})
 }

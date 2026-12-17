@@ -222,3 +222,16 @@ func TestHandler(t *testing.T) {
 		})
 	})
 }
+
+func TestHandlerTrustedOrigins(t *testing.T) {
+	Convey("Origins listed in http.allowOrigin may call the endpoint from a browser", t, func() {
+		conf := newMCPConfig(&extconf.MCPConfig{})
+		conf.HTTP.AllowOrigin = "https://ui.example.com, not-an-origin"
+
+		server := httptest.NewServer(withTestIdentity(mcp.NewHandler(conf, mocks.MetaDBMock{}, log.NewTestLogger())))
+		defer server.Close()
+
+		So(postInitialize(t, server.URL, "alice", "https://ui.example.com"), ShouldEqual, http.StatusOK)
+		So(postInitialize(t, server.URL, "alice", "https://evil.example"), ShouldEqual, http.StatusForbidden)
+	})
+}

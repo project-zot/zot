@@ -3,6 +3,8 @@ package mcp
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +14,9 @@ import (
 	. "github.com/smartystreets/goconvey/convey"
 
 	zerr "zotregistry.dev/zot/v2/errors"
+	"zotregistry.dev/zot/v2/pkg/api/config"
 	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
+	gql_generated "zotregistry.dev/zot/v2/pkg/extensions/search/gql_generated"
 	"zotregistry.dev/zot/v2/pkg/log"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
@@ -341,5 +345,100 @@ func TestTools(t *testing.T) {
 		}
 		_, err = listReferrers(ctx, &failing, ListReferrersInput{Image: "team/api:1.5"})
 		So(err, ShouldEqual, errTestMetaDB)
+	})
+}
+
+// failingWriter is a ResponseWriter whose body writes always fail.
+type failingWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *failingWriter) Write([]byte) (int, error) {
+	return 0, errTestMetaDB
+}
+
+func (w *failingWriter) WriteHeader(status int) {
+	w.status = status
+}
+
+func TestResults(t *testing.T) {
+	Convey("Repository results", t, func() {
+		name, size := "team/api", "1024"
+		linux, amd64, empty := "linux", "amd64", ""
+
+		result := toRepositoryResult(&gql_generated.RepoSummary{
+			Name: &name,
+			Size: &size,
+			Platforms: []*gql_generated.Platform{
+				{Os: &linux, Arch: &amd64},
+				{Os: &empty, Arch: &empty},
+				nil,
+			},
+			NewestImage: &gql_generated.ImageSummary{Tag: &name},
+		})
+		So(result.Name, ShouldEqual, name)
+		So(result.SizeBytes, ShouldEqual, 1024)
+		So(result.Platforms, ShouldResemble, []string{"linux/amd64"})
+		So(result.NewestImage, ShouldBeNil)
+	})
+
+	Convey("Image results", t, func() {
+		tool, signer, trusted := "cosign", "ci@example.com", true
+		digest, description := "sha256:abc", "line\x1b"
+
+		result := toGetImageOutput(&gql_generated.ImageSummary{
+			Digest:      &digest,
+			Description: &description,
+			SignatureInfo: []*gql_generated.SignatureSummary{
+				{Tool: &tool, IsTrusted: &trusted, Author: &signer},
+				nil,
+			},
+			Manifests: []*gql_generated.ManifestSummary{{Digest: &digest}, nil},
+		})
+		So(result.Digest, ShouldEqual, digest)
+		So(result.About.Description, ShouldEqual, "line")
+		So(result.Signatures, ShouldResemble, []SignatureResult{{Tool: tool, Trusted: true, Signer: signer}})
+		So(result.Manifests, ShouldHaveLength, 1)
+		So(result.Manifests[0].Signatures, ShouldBeEmpty)
+	})
+
+	Convey("Caller names", t, func() {
+		So(callerName(reqCtx.NewUserAccessControl()), ShouldEqual, "anonymous")
+		So(callerName(newUser("alice")), ShouldEqual, "alice")
+	})
+}
+
+func TestServerErrors(t *testing.T) {
+	enable := true
+	conf := config.New()
+	conf.Extensions = &extconf.ExtensionConfig{MCP: &extconf.MCPConfig{}}
+	conf.Extensions.MCP.Enable = &enable
+
+	badContext := context.WithValue(context.Background(), reqCtx.GetContextKey(), "not an access control")
+
+	Convey("A request without a usable identity is rejected", t, func() {
+		handler := &gate{conf: conf, next: http.NotFoundHandler(), log: log.NewTestLogger()}
+
+		request := httptest.NewRequestWithContext(badContext, http.MethodPost, "/", nil)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, request)
+		So(response.Code, ShouldEqual, http.StatusInternalServerError)
+
+		So(newServer(conf, mocks.MetaDBMock{}, log.NewTestLogger(), request), ShouldNotBeNil)
+	})
+
+	Convey("A failed error response write is tolerated", t, func() {
+		handler := &gate{conf: conf, next: http.NotFoundHandler(), log: log.NewTestLogger()}
+		writer := &failingWriter{header: http.Header{}}
+
+		handler.writeError(writer, http.StatusForbidden, "denied")
+		So(writer.status, ShouldEqual, http.StatusForbidden)
+		So(writer.header.Get("Content-Type"), ShouldEqual, "application/json")
 	})
 }
