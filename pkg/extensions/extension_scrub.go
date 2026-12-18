@@ -3,11 +3,15 @@
 package extensions
 
 import (
+	"context"
+	"time"
+
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	"zotregistry.dev/zot/v2/pkg/extensions/scrub"
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/scheduler"
 	"zotregistry.dev/zot/v2/pkg/storage"
+	"zotregistry.dev/zot/v2/pkg/storage/retryread"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
 
@@ -55,6 +59,7 @@ type taskGenerator struct {
 	log            log.Logger
 	processedRepos map[string]struct{}
 	done           bool
+	nextRetryAt    time.Time
 }
 
 func (gen *taskGenerator) Name() string {
@@ -62,10 +67,17 @@ func (gen *taskGenerator) Name() string {
 }
 
 func (gen *taskGenerator) Next() (scheduler.Task, error) {
-	repo, err := gen.imgStore.GetNextRepository(gen.processedRepos)
+	readStore := retryread.NewStore(context.Background(), gen.imgStore, gen.log, "scrub-generator")
+	repo, err := readStore.GetNextRepository(gen.processedRepos)
 	if err != nil {
+		if retryread.IsTransient(err) {
+			gen.nextRetryAt = time.Now().Add(retryread.ExhaustedCooldown)
+		}
+
 		return nil, err
 	}
+
+	gen.nextRetryAt = time.Time{}
 
 	if repo == "" {
 		gen.done = true
@@ -83,10 +95,11 @@ func (gen *taskGenerator) IsDone() bool {
 }
 
 func (gen *taskGenerator) IsReady() bool {
-	return true
+	return time.Now().After(gen.nextRetryAt)
 }
 
 func (gen *taskGenerator) Reset() {
 	gen.processedRepos = make(map[string]struct{})
 	gen.done = false
+	gen.nextRetryAt = time.Time{}
 }

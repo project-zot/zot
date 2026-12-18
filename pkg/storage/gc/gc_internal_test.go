@@ -398,6 +398,51 @@ func TestGarbageCollectWithMockedImageStore(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
+		Convey("GC retries a post-mutation read without replaying the deletion", func() {
+			uploadUUID := "stale-upload"
+			uploadPresent := true
+			deleteCalls := 0
+			getAllBlobsCalls := 0
+
+			imgStore := mocks.MockedImageStore{
+				GetIndexContentFn: func(repo string) ([]byte, error) {
+					return []byte(`{"schemaVersion":2,"manifests":[]}`), nil
+				},
+				ListBlobUploadsFn: func(repo string) ([]string, error) {
+					if uploadPresent {
+						return []string{uploadUUID}, nil
+					}
+
+					return nil, nil
+				},
+				StatBlobUploadFn: func(repo, uuid string) (bool, int64, time.Time, error) {
+					return true, 1024, time.Now().Add(-2 * time.Hour), nil
+				},
+				DeleteBlobUploadIfIdleFn: func(repo, uuid string) (bool, error) {
+					deleteCalls++
+					uploadPresent = false
+
+					return true, nil
+				},
+				GetAllBlobsFn: func(repo string) ([]godigest.Digest, error) {
+					getAllBlobsCalls++
+					if getAllBlobsCalls == 2 {
+						return nil, errclass.MarkTransient(errors.New("temporary inventory")) //nolint:err113
+					}
+
+					return []godigest.Digest{}, nil
+				},
+			}
+
+			gc := NewGarbageCollect(imgStore, mocks.MetaDBMock{}, gcOptions, audit, log, metrics)
+			err := NewGCTask(imgStore, gc, repoName).DoWork(context.Background())
+
+			So(err, ShouldBeNil)
+			So(deleteCalls, ShouldEqual, 1)
+			So(getAllBlobsCalls, ShouldEqual, 3)
+			So(uploadPresent, ShouldBeFalse)
+		})
+
 		Convey("GetIndex Transient propagates from cleanRepo (not ErrRepoNotFound)", func() {
 			imgStore := mocks.MockedImageStore{
 				GetIndexContentFn: func(repo string) ([]byte, error) {
@@ -2246,6 +2291,40 @@ func TestGarbageCollectWithMockedImageStore(t *testing.T) {
 			deleted, err := gc.deleteUnreferencedBlobs(context.Background(), repoName, time.Hour, log)
 			So(err, ShouldBeNil)
 			So(deleted, ShouldEqual, 0)
+		})
+
+		Convey("context cancellation during orphan age check aborts cleanup", func() {
+			blobDigest := godigest.FromBytes([]byte("blob-content"))
+			returnedIndexBuf, err := json.Marshal(ispec.Index{})
+			So(err, ShouldBeNil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cleanupCalls := 0
+			imgStore := mocks.MockedImageStore{
+				GetIndexContentFn: func(repo string) ([]byte, error) {
+					return returnedIndexBuf, nil
+				},
+				GetAllBlobsFn: func(repo string) ([]godigest.Digest, error) {
+					return []godigest.Digest{blobDigest}, nil
+				},
+				StatBlobEntryFn: func(repo string, digest godigest.Digest) (bool, int64, time.Time, error) {
+					cancel()
+
+					return false, 0, time.Time{}, errclass.MarkTransient(errors.New("temporary")) //nolint:err113
+				},
+				CleanupRepoFn: func(repo string, blobs []godigest.Digest) (int, error) {
+					cleanupCalls++
+
+					return 0, nil
+				},
+			}
+
+			gc := NewGarbageCollect(imgStore, mocks.MetaDBMock{}, gcOptions, audit, log, metrics)
+			err = NewGCTask(imgStore, gc, repoName).DoWork(ctx)
+
+			So(errors.Is(err, context.Canceled), ShouldBeTrue)
+			So(cleanupCalls, ShouldEqual, 0)
 		})
 
 		Convey("fresh StatBlobEntry keeps orphan even when StatBlob reports an old original", func() {
@@ -4550,16 +4629,11 @@ func TestGCTaskGeneratorStorageErrClasses(t *testing.T) {
 				visited := map[string]int{}
 				err := runGCGenerator(ctx, gen, visited)
 
-				if backend.WalkAbortsOnNestedMissing {
-					So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
-					So(errors.Is(err, zerr.ErrStorageMissing), ShouldBeFalse)
-					So(gen.IsDone(), ShouldBeFalse)
-					So(visited, ShouldNotContainKey, "c/repo")
-				} else {
-					So(err, ShouldBeNil)
-					So(gen.IsDone(), ShouldBeTrue)
-					So(visited, ShouldContainKey, "c/repo")
-				}
+				// A one-shot nested deletion is recovered by the bounded read retry,
+				// including on backends whose first walk aborts on nested Missing.
+				So(err, ShouldBeNil)
+				So(gen.IsDone(), ShouldBeTrue)
+				So(visited, ShouldContainKey, "c/repo")
 
 				gen.Reset()
 

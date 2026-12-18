@@ -1213,3 +1213,106 @@ func TestCheckRepoTopLevelErrorClasses(t *testing.T) {
 		})
 	})
 }
+
+func TestCheckRepoRetryAndCancellationBoundaries(t *testing.T) {
+	Convey("CheckRepo retry and cancellation boundaries", t, func() {
+		manifestDigest := godigest.FromString("manifest")
+		configDigest := godigest.FromString("config")
+		layerDigest := godigest.FromString("layer")
+
+		indexContent, err := json.Marshal(ispec.Index{
+			SchemaVersion: 2,
+			Manifests: []ispec.Descriptor{{
+				MediaType:   ispec.MediaTypeImageManifest,
+				Digest:      manifestDigest,
+				Annotations: map[string]string{ispec.AnnotationRefName: "v1"},
+			}},
+		})
+		So(err, ShouldBeNil)
+
+		manifestContent, err := json.Marshal(ispec.Manifest{
+			Config: ispec.Descriptor{MediaType: ispec.MediaTypeImageConfig, Digest: configDigest},
+			Layers: []ispec.Descriptor{{MediaType: "application/test.layer", Digest: layerDigest}},
+		})
+		So(err, ShouldBeNil)
+
+		configContent, err := json.Marshal(ispec.Image{})
+		So(err, ShouldBeNil)
+
+		newStore := func(verifyFn func(string, godigest.Digest) error) storageTypes.ImageStore {
+			return mocks.MockedImageStore{
+				ValidateRepoFn: func(string) (bool, error) { return true, nil },
+				GetIndexContentFn: func(string) ([]byte, error) {
+					return indexContent, nil
+				},
+				GetBlobContentFn: func(_ string, digest godigest.Digest) ([]byte, error) {
+					switch digest {
+					case manifestDigest:
+						return manifestContent, nil
+					case configDigest:
+						return configContent, nil
+					default:
+						return nil, errUnexpectedError
+					}
+				},
+				VerifyBlobDigestValueFn: verifyFn,
+			}
+		}
+
+		Convey("retries transient layer verification", func() {
+			layerAttempts := 0
+			store := newStore(func(_ string, digest godigest.Digest) error {
+				if digest == layerDigest {
+					layerAttempts++
+					if layerAttempts == 1 {
+						return errclass.MarkTransient(errors.New("temporary layer")) //nolint:err113
+					}
+				}
+
+				return nil
+			})
+
+			results, err := storage.CheckRepo(context.Background(), "repo", store)
+			So(err, ShouldBeNil)
+			So(layerAttempts, ShouldEqual, 2)
+			So(len(results), ShouldEqual, 1)
+			So(results[0].Status, ShouldEqual, "ok")
+		})
+
+		Convey("propagates cancellation during manifest verification", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := newStore(func(_ string, digest godigest.Digest) error {
+				if digest == manifestDigest {
+					cancel()
+
+					return errclass.MarkTransient(errors.New("temporary manifest")) //nolint:err113
+				}
+
+				return nil
+			})
+
+			results, err := storage.CheckRepo(ctx, "repo", store)
+			So(errors.Is(err, context.Canceled), ShouldBeTrue)
+			So(results, ShouldBeEmpty)
+		})
+
+		Convey("propagates cancellation during layer verification", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := newStore(func(_ string, digest godigest.Digest) error {
+				if digest == layerDigest {
+					cancel()
+
+					return errclass.MarkTransient(errors.New("temporary layer")) //nolint:err113
+				}
+
+				return nil
+			})
+
+			results, err := storage.CheckRepo(ctx, "repo", store)
+			So(errors.Is(err, context.Canceled), ShouldBeTrue)
+			So(results, ShouldBeEmpty)
+		})
+	})
+}

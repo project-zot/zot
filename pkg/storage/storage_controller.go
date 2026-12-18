@@ -3,6 +3,7 @@ package storage
 import (
 	"strings"
 
+	zlog "zotregistry.dev/zot/v2/pkg/log"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 )
@@ -16,6 +17,7 @@ const (
 type StoreController struct {
 	DefaultStore storageTypes.ImageStore
 	SubStore     map[string]storageTypes.ImageStore
+	log          zlog.Logger
 	// SyncDownloadDir is extensions.sync.downloadDir when set at init. On-demand sync staging
 	// for all stores (including remote-backed ones) lives under this directory.
 	SyncDownloadDir string
