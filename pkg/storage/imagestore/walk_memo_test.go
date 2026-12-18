@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"zotregistry.dev/zot/v2/pkg/api/config"
@@ -239,10 +240,17 @@ func TestGetReferrersReadsManifestsConcurrently(t *testing.T) {
 		t.Fatalf("expected concurrent Prefetch reads, maxInFlight=%d", maxInFlight)
 	}
 
-	// A manifest whose blob is gone is skipped, with Prefetch as without it.
+	// A manifest whose blob is gone is skipped, with Prefetch as without it. The store
+	// above remembers that this manifest has no subject and would not read it, so the
+	// listing is made by a store that has read nothing yet.
 	if err := os.Remove(store.BlobPath(testRepo, lastOther.Digest())); err != nil {
 		t.Fatalf("removing a manifest blob: %v", err)
 	}
+
+	store = imagestore.NewImageStore(store.RootDir(), "", false, false,
+		zlog.NewTestLogger(), monitoring.NewNopMetricServer(), nil, counter, nil, nil, nil)
+
+	counter.reads.Store(0)
 
 	index, err = store.GetReferrers(testRepo, subject.Digest(), nil)
 	if err != nil {
@@ -251,6 +259,133 @@ func TestGetReferrersReadsManifestsConcurrently(t *testing.T) {
 
 	if got := listed(index); !slices.Equal(want, got) {
 		t.Fatalf("expected referrers %v with a missing manifest, got %v", want, got)
+	}
+
+	if reads = counter.reads.Load(); reads != otherImages+referrers {
+		t.Fatalf("expected one read of index.json and one per manifest that is still there, got %d", reads)
+	}
+}
+
+// A digest names its content, so the subject of a manifest that a listing has
+// read cannot change. The next listings read index.json and the referrers they
+// return, not every manifest of the repository again.
+func TestGetReferrersReadsOtherManifestsOnce(t *testing.T) {
+	const (
+		otherImages = 40
+		referrers   = 3
+	)
+
+	store, counter, ctrl := newCountingStore(t, 0)
+
+	subject := testImage.CreateRandomImage()
+	if err := testImage.WriteImageToFileSystem(subject, testRepo, "subject", ctrl); err != nil {
+		t.Fatalf("seeding subject: %v", err)
+	}
+
+	var lastOther testImage.Image
+
+	for i := range otherImages {
+		lastOther = testImage.CreateRandomImage()
+		if err := testImage.WriteImageToFileSystem(lastOther, testRepo, fmt.Sprintf("other-%d", i), ctrl); err != nil {
+			t.Fatalf("seeding image %d: %v", i, err)
+		}
+	}
+
+	want := make([]string, 0, referrers+1)
+
+	addReferrer := func() {
+		t.Helper()
+
+		ref := testImage.CreateRandomImageWith().Subject(subject.DescriptorRef()).Build()
+		if err := testImage.WriteImageToFileSystem(ref, testRepo, ref.DigestStr(), ctrl); err != nil {
+			t.Fatalf("seeding a referrer: %v", err)
+		}
+
+		want = append(want, ref.DigestStr())
+		sort.Strings(want)
+	}
+
+	for range referrers {
+		addReferrer()
+	}
+
+	// list returns the referrers of digest and how many reads listing them took.
+	list := func(digest godigest.Digest, artifactTypes []string) ([]string, int64) {
+		t.Helper()
+
+		before := counter.reads.Load()
+
+		index, err := store.GetReferrers(testRepo, digest, artifactTypes)
+		if err != nil {
+			t.Fatalf("referrers: %v", err)
+		}
+
+		digests := make([]string, 0, len(index.Manifests))
+		for _, desc := range index.Manifests {
+			digests = append(digests, desc.Digest.String())
+		}
+
+		sort.Strings(digests)
+
+		return digests, counter.reads.Load() - before
+	}
+
+	got, reads := list(subject.Digest(), nil)
+	if !slices.Equal(want, got) {
+		t.Fatalf("expected referrers %v, got %v", want, got)
+	}
+
+	if reads != 1+otherImages+referrers {
+		t.Fatalf("expected one read of index.json and one per other manifest, got %d", reads)
+	}
+
+	got, reads = list(subject.Digest(), nil)
+	if !slices.Equal(want, got) {
+		t.Fatalf("expected referrers %v on the second listing, got %v", want, got)
+	}
+
+	if reads != 1+referrers {
+		t.Fatalf("expected one read of index.json and one per referrer on the second listing, got %d", reads)
+	}
+
+	// A referrer is read again even when its type is filtered out: the type is in the manifest.
+	got, reads = list(subject.Digest(), []string{"application/vnd.example.absent"})
+	if len(got) != 0 || reads != 1+referrers {
+		t.Fatalf("expected no referrer of an absent type and %d reads, got %v and %d reads", 1+referrers, got, reads)
+	}
+
+	// A manifest pushed since the last listing is the only one the store has not read yet.
+	addReferrer()
+
+	got, reads = list(subject.Digest(), nil)
+	if !slices.Equal(want, got) {
+		t.Fatalf("expected referrers %v after a push, got %v", want, got)
+	}
+
+	if reads != 1+referrers+1 {
+		t.Fatalf("expected one read of index.json and one per referrer after a push, got %d", reads)
+	}
+
+	if err := store.DeleteImageManifest(context.Background(), testRepo, want[0], false); err != nil {
+		t.Fatalf("deleting a referrer: %v", err)
+	}
+
+	want = want[1:]
+
+	got, reads = list(subject.Digest(), nil)
+	if !slices.Equal(want, got) {
+		t.Fatalf("expected referrers %v after a delete, got %v", want, got)
+	}
+
+	if reads != 1+referrers {
+		t.Fatalf("expected one read of index.json and one per referrer after a delete, got %d", reads)
+	}
+
+	// What was learnt listing one digest serves the others. The first subject is the
+	// one manifest its own listings never had to read.
+	got, reads = list(lastOther.Digest(), nil)
+	if len(got) != 0 || reads != 2 {
+		t.Fatalf("expected no referrer of another image and 2 reads, got %v and %d reads", got, reads)
 	}
 }
 
