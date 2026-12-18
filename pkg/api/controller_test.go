@@ -14162,7 +14162,28 @@ func TestPeriodicGC(t *testing.T) {
 		So(err, ShouldBeNil)
 		So(string(data), ShouldContainSubstring,
 			"\"GC\":true,\"Commit\":false,\"GCDelay\":1000000000,\"GCInterval\":3600000000000")
-		So(string(data), ShouldContainSubstring, "failed to walk storage root-dir") //nolint:lll
+
+		// the GC generator reports that it could not list the storage root
+		foundGCError := false
+
+		for line := range strings.SplitSeq(string(data), "\n") {
+			var entry struct {
+				Message   string `json:"message"`
+				Generator string `json:"generator"`
+				Error     string `json:"error"`
+			}
+
+			if json.Unmarshal([]byte(line), &entry) != nil {
+				continue
+			}
+
+			if entry.Message == "failed to execute generator" && entry.Generator == "GCTaskGenerator" &&
+				strings.Contains(entry.Error, dir) {
+				foundGCError = true
+			}
+		}
+
+		So(foundGCError, ShouldBeTrue)
 	})
 }
 
