@@ -350,3 +350,22 @@ func TestGetIPsFromCIDR(t *testing.T) {
 		So(err, ShouldNotBeNil)
 	})
 }
+
+// The addresses returned by getIPsFromCIDR are bound as the source of the clients, IPv6 ones included.
+func TestGetRandomClientIPsAcceptsIPv6(t *testing.T) {
+	for _, cidr := range []string{"127.0.0.1/32", "::1/128"} {
+		ips, err := getIPsFromCIDR(cidr, 10)
+		if err != nil {
+			t.Fatalf("getIPsFromCIDR(%q): %v", cidr, err)
+		}
+
+		client, err := getRandomClientIPs("", "http://127.0.0.1:8080", ips)
+		if err != nil {
+			t.Fatalf("getRandomClientIPs for %q: %v", cidr, err)
+		}
+
+		if client == nil {
+			t.Fatalf("getRandomClientIPs for %q returned no client", cidr)
+		}
+	}
+}

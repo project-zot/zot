@@ -1120,7 +1120,7 @@ func getRandomClientIPs(auth string, url string, ips []string) (*resty.Client, e
 		ip := ips[nBig.Int64()]
 
 		// set ip in transport
-		localAddr, err := net.ResolveTCPAddr("tcp", ip+":0")
+		localAddr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			return nil, err
 		}
