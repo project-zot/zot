@@ -300,6 +300,14 @@ func UpdateIndexOnTagOverwrite(index *ispec.Index, desc *ispec.Descriptor,
 	return updateIndex, oldDgst, nil
 }
 
+// IsRepoDirMissing reports whether storage answers that the directory of a repository does not
+// exist. A probe which fails is not an answer, and neither is a directory without its index.json.
+func IsRepoDirMissing(imgStore storageTypes.ImageStore, repo string) bool {
+	_, err := imgStore.ValidateRepo(repo)
+
+	return errors.Is(err, zerr.ErrRepoNotFound) && errclass.IsStorageObjectMissing(err)
+}
+
 // GetIndex returns the contents of index.json.
 func GetIndex(imgStore storageTypes.ImageStore, repo string, log zlog.Logger) (ispec.Index, error) {
 	var index ispec.Index

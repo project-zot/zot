@@ -20,12 +20,9 @@ func EnableScrubExtension(config *config.Config, log log.Logger, storeController
 	if extensionsConfig.IsScrubEnabled() {
 		scrubInterval := extensionsConfig.GetScrubInterval()
 
-		processedRepos := make(map[string]struct{})
-
 		generator := &taskGenerator{
-			imgStore:       storeController.DefaultStore,
-			log:            log,
-			processedRepos: processedRepos,
+			imgStore: storeController.DefaultStore,
+			log:      log,
 		}
 
 		sch.SubmitGenerator(generator, scrubInterval, scheduler.LowPriority)
@@ -34,12 +31,9 @@ func EnableScrubExtension(config *config.Config, log log.Logger, storeController
 		storageConfig := config.CopyStorageConfig()
 		if storageConfig.SubPaths != nil {
 			for route := range storageConfig.SubPaths {
-				processedRepos := make(map[string]struct{})
-
 				generator := &taskGenerator{
-					imgStore:       storeController.SubStore[route],
-					log:            log,
-					processedRepos: processedRepos,
+					imgStore: storeController.SubStore[route],
+					log:      log,
 				}
 
 				sch.SubmitGenerator(generator, scrubInterval, scheduler.LowPriority)
@@ -51,8 +45,12 @@ func EnableScrubExtension(config *config.Config, log log.Logger, storeController
 }
 
 type taskGenerator struct {
-	imgStore       storageTypes.ImageStore
-	log            log.Logger
+	imgStore storageTypes.ImageStore
+	log      log.Logger
+	// repos are the repositories from the latest listing that this run has not handed out yet.
+	repos []string
+	// processedRepos tracks repositories already handed out during this run so later walks only
+	// append newly created repositories and stop once a walk adds none.
 	processedRepos map[string]struct{}
 	done           bool
 }
@@ -62,20 +60,35 @@ func (gen *taskGenerator) Name() string {
 }
 
 func (gen *taskGenerator) Next() (scheduler.Task, error) {
-	repo, err := gen.imgStore.GetNextRepository(gen.processedRepos)
-	if err != nil {
-		return nil, err
+	if len(gen.repos) == 0 {
+		repos, err := gen.imgStore.GetRepositories()
+		if err != nil {
+			return nil, err
+		}
+
+		for _, repo := range repos {
+			if _, ok := gen.processedRepos[repo]; !ok {
+				gen.repos = append(gen.repos, repo)
+			}
+		}
+
+		if len(gen.repos) == 0 {
+			gen.done = true
+
+			return nil, nil //nolint:nilnil
+		}
 	}
 
-	if repo == "" {
-		gen.done = true
+	repo := gen.repos[0]
+	gen.repos = gen.repos[1:]
 
-		return nil, nil //nolint:nilnil
+	if gen.processedRepos == nil {
+		gen.processedRepos = make(map[string]struct{})
 	}
 
 	gen.processedRepos[repo] = struct{}{}
 
-	return scrub.NewTask(gen.imgStore, repo, gen.log), nil
+	return scrub.NewSweepTask(gen.imgStore, repo, gen.log), nil
 }
 
 func (gen *taskGenerator) IsDone() bool {
@@ -87,6 +100,7 @@ func (gen *taskGenerator) IsReady() bool {
 }
 
 func (gen *taskGenerator) Reset() {
-	gen.processedRepos = make(map[string]struct{})
+	gen.repos = nil
+	gen.processedRepos = nil
 	gen.done = false
 }

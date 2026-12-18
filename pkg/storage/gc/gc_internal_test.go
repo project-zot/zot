@@ -3651,7 +3651,7 @@ func TestGCTaskGeneratorTimeWindow(t *testing.T) {
 
 			gen := &GCTaskGenerator{
 				timeWindow:     outsideWindow,
-				processedRepos: map[string]struct{}{"repo1": {}},
+				processedRepos: map[string]struct{}{"repo": {}},
 				nextRun:        now.Add(-time.Second),
 			}
 			So(gen.IsReady(), ShouldBeTrue)
@@ -4502,10 +4502,9 @@ func TestGCTaskGeneratorStorageErrClasses(t *testing.T) {
 				}, zlog.NewAuditLogger("debug", "/dev/null"), zlog.NewTestLogger(), monitoring.NewNopMetricServer())
 
 				gen := &GCTaskGenerator{
-					imgStore:       imgStore,
-					gc:             gcInstance,
-					processedRepos: map[string]struct{}{},
-					maxDelay:       time.Millisecond,
+					imgStore: imgStore,
+					gc:       gcInstance,
+					maxDelay: time.Millisecond,
 				}
 
 				return gen, hooks, imgStore
@@ -4605,10 +4604,9 @@ func TestGCTaskGeneratorClusterOwnership(t *testing.T) {
 			}, zlog.NewAuditLogger("debug", "/dev/null"), zlog.NewTestLogger(), monitoring.NewNopMetricServer())
 
 			gen := &GCTaskGenerator{
-				imgStore:       imgStore,
-				gc:             gcInstance,
-				processedRepos: map[string]struct{}{},
-				maxDelay:       time.Millisecond,
+				imgStore: imgStore,
+				gc:       gcInstance,
+				maxDelay: time.Millisecond,
 			}
 
 			visited := map[string]int{}
@@ -4632,6 +4630,76 @@ func TestGCTaskGeneratorClusterOwnership(t *testing.T) {
 			}
 		}
 
+		Convey("and re-walks ignore repositories owned by another member while picking up locally owned ones", func() {
+			findRepoForMember := func(prefix string, wantIdx uint64) string {
+				for i := range 100 {
+					candidate := fmt.Sprintf("%s-%d", prefix, i)
+					if idx, _ := cluster.ComputeTargetMember(hashKey, members, candidate); idx == wantIdx {
+						return candidate
+					}
+				}
+
+				t.Fatalf("no repo found for member %d", wantIdx)
+
+				return ""
+			}
+
+			otherRepo := findRepoForMember("late-other", 1)
+			localRepo := findRepoForMember("late-local", 0)
+
+			clusterCfg := &config.ClusterConfig{
+				Members: members,
+				HashKey: hashKey,
+				Proxy:   &config.ClusterRequestProxyConfig{LocalMemberClusterSocketIndex: 0},
+			}
+
+			runWithAfterWalk := func(afterFirstWalk func()) (map[string]int, int) {
+				var listings int
+
+				wrapped := &clusterListingStore{
+					ImageStore: imgStore,
+					afterListing: func() {
+						listings++
+						if listings == 1 && afterFirstWalk != nil {
+							afterFirstWalk()
+						}
+					},
+				}
+
+				gcInstance := NewGarbageCollect(wrapped, nil, Options{
+					Delay:          time.Hour,
+					ImageRetention: config.ImageRetention{Delay: time.Hour},
+					Cluster:        clusterCfg,
+				}, zlog.NewAuditLogger("debug", "/dev/null"), zlog.NewTestLogger(), monitoring.NewNopMetricServer())
+
+				gen := &GCTaskGenerator{
+					imgStore: wrapped,
+					gc:       gcInstance,
+					maxDelay: time.Millisecond,
+				}
+
+				visited := map[string]int{}
+				So(runGCGenerator(context.Background(), gen, visited), ShouldBeNil)
+				So(gen.IsDone(), ShouldBeTrue)
+
+				return visited, listings
+			}
+
+			visited, listings := runWithAfterWalk(func() {
+				So(WriteImageToFileSystem(CreateRandomImage(), otherRepo, "v1", storeController), ShouldBeNil)
+			})
+			So(listings, ShouldEqual, 2)
+			So(visited, ShouldNotContainKey, otherRepo)
+			So(visited, ShouldHaveLength, len(ownedBy[0]))
+
+			visited, listings = runWithAfterWalk(func() {
+				So(WriteImageToFileSystem(CreateRandomImage(), localRepo, "v1", storeController), ShouldBeNil)
+			})
+			So(listings, ShouldEqual, 3)
+			So(visited[localRepo], ShouldEqual, 1)
+			So(visited, ShouldHaveLength, len(ownedBy[0])+1)
+		})
+
 		Convey("and visits every repo when it is not part of a cluster", func() {
 			for _, clusterConfig := range []*config.ClusterConfig{
 				nil,
@@ -4654,4 +4722,19 @@ func TestGCTaskGeneratorClusterOwnership(t *testing.T) {
 			}
 		})
 	})
+}
+
+type clusterListingStore struct {
+	storageTypes.ImageStore
+
+	afterListing func()
+}
+
+func (store *clusterListingStore) GetRepositories() ([]string, error) {
+	repos, err := store.ImageStore.GetRepositories()
+	if store.afterListing != nil {
+		store.afterListing()
+	}
+
+	return repos, err
 }
