@@ -580,7 +580,8 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 }
 
 // GetRepositories returns a list of all the repositories under this store.
-// Transient/Permanent ValidateRepo failures abort (inventory fail-closed for dedupe / scrub).
+// RepoWalker drivers derive inventory from their walk; other drivers validate each candidate.
+// Walk failures and fallback ValidateRepo Transient/Permanent failures abort the inventory.
 // HTTP catalog soft-skips per-path outages via GetNextRepositories.
 func (is *ImageStore) GetRepositories() ([]string, error) {
 	var lockLatency time.Time
@@ -593,7 +594,7 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 	stores := make([]string, 0)
 	repos := make(map[string]struct{})
 
-	err := is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
+	walkFn := func(fileInfo driver.FileInfo) error {
 		if !fileInfo.IsDir() {
 			return nil
 		}
@@ -640,7 +641,18 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 		repos[rel] = struct{}{}
 
 		return nil
-	})
+	}
+
+	var err error
+	if repoWalker, ok := is.storeDriver.(storageTypes.RepoWalker); ok {
+		err = repoWalker.WalkRepos(dir, func(rel string) error {
+			stores = append(stores, rel)
+
+			return nil
+		})
+	} else {
+		err = is.storeDriver.Walk(dir, walkFn)
+	}
 
 	if errclass.IsStorageObjectMissing(err) {
 		if walkErr := is.confirmEmptyStore(err); walkErr != nil {
