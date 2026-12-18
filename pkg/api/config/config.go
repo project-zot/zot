@@ -500,6 +500,14 @@ type ClusterConfig struct {
 	// contains client TLS config.
 	TLS *TLSConfig `json:"tls" mapstructure:"tls"`
 
+	// ReadFallback serves read-only distribution-spec requests (GET for tags
+	// and referrers, GET/HEAD for manifests and blobs) from shared storage
+	// locally when the owning member cannot be dialed or resolved. Writes,
+	// upload session reads, and API-level read-time hooks (on-demand sync,
+	// blob streaming, blob hydration, and MetaDB download stats) are skipped
+	// on the fallback path.
+	ReadFallback bool `json:"readFallback,omitempty" mapstructure:"readFallback"`
+
 	// private field for storing Proxy details such as internal socket list.
 	Proxy *ClusterRequestProxyConfig `json:"-" mapstructure:"-"`
 }
