@@ -314,6 +314,21 @@ func (cbr *ChunkedBlobReader) Abort() {
 	}
 }
 
+// closeUpstream releases an upstream reader that may not have been read to the end. regclient's
+// Close drains the rest of the body to verify it, so close the HTTP body first: an abandoned or
+// failed download must not fetch the remainder of the blob only to discard it.
+func closeUpstream(upstream *blob.BReader) {
+	if upstream == nil {
+		return
+	}
+
+	if resp := upstream.Response(); resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	_ = upstream.Close()
+}
+
 // fail records err, closes the temp file and fails every client. readErr is set first, so later
 // subscribers are turned away too.
 func (cbr *ChunkedBlobReader) fail(err error) {
@@ -358,7 +373,7 @@ func (cbr *ChunkedBlobReader) Fill() error {
 			continue
 		}
 
-		// regclient's digest mismatch also matches io.EOF, so check for a failure first.
+		// A failed verification is recorded before Read returns, so check it first.
 		if readErr := cbr.Err(); readErr != nil {
 			return readErr
 		}
@@ -386,7 +401,7 @@ func (cbr *ChunkedBlobReader) Fill() error {
 }
 
 // Read reads the next chunk from upstream, writes it to the temp file, and announces the new
-// offset. regclient's digest mismatch also matches io.EOF, so integrity errors are checked first.
+// offset. The final chunk is announced only after upstream's size and digest checks pass.
 func (cbr *ChunkedBlobReader) Read(buff []byte) (int, error) {
 	cbr.readMu.Lock()
 	defer cbr.readMu.Unlock()
@@ -412,6 +427,17 @@ func (cbr *ChunkedBlobReader) Read(buff []byte) (int, error) {
 		err = io.EOF
 	}
 
+	// regclient checks the size and digest on Close, so verify before writing or announcing the
+	// final bytes: a client must never see a failed stream reach the full size.
+	if !diskFileClosed && (err != nil || numBytesRead+int64(n) >= numBytesTotal) {
+		if verifyErr := upstream.Close(); verifyErr != nil {
+			cbr.logIntegrityOrUpstreamError(verifyErr)
+			cbr.fail(verifyErr)
+
+			return n, verifyErr
+		}
+	}
+
 	if n > 0 {
 		// Only the producer writes onDiskFile, so readMu covers it.
 		if _, werr := cbr.onDiskFile.Write(buff[:n]); werr != nil {
@@ -426,19 +452,6 @@ func (cbr *ChunkedBlobReader) Read(buff []byte) (int, error) {
 	}
 
 	complete := !diskFileClosed && numBytesRead >= numBytesTotal
-	if complete && err == nil {
-		// Filled exactly at the end: upstream hasn't hit EOF, so its digest check hasn't run.
-		// Read one more byte to force it before calling the blob complete.
-		var probe [1]byte
-
-		_, verifyErr := upstream.Read(probe[:])
-		if class := classifyReadErr(verifyErr); class == readErrIntegrityFailure || class == readErrUpstream {
-			cbr.logIntegrityOrUpstreamError(verifyErr)
-			cbr.fail(verifyErr)
-
-			return n, verifyErr
-		}
-	}
 
 	cbr.bytesMu.Lock()
 	cbr.numBytesReadToDisk = numBytesRead
@@ -490,9 +503,9 @@ type readErrClass int
 
 const (
 	readErrNone readErrClass = iota
-	// readErrEOF is a clean end of stream: the digest check ran and passed.
+	// readErrEOF is the end of the upstream stream; Close still has to verify its size and digest.
 	readErrEOF
-	// readErrIntegrityFailure is a failed digest/size check (also matches io.EOF: check first).
+	// readErrIntegrityFailure is a failed size or digest check.
 	readErrIntegrityFailure
 	// readErrUpstream is any other (network/upstream) error.
 	readErrUpstream

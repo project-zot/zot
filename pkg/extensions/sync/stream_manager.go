@@ -334,12 +334,12 @@ func (sm *ChunkingStreamManager) downloadStream(ctx context.Context, streamed st
 
 	// Teardown, or the priority download, may have started the stream first.
 	if !streamed.stream.InitReader(upstream, streamed.desc) {
-		_ = upstream.Close()
+		closeUpstream(upstream)
 
 		return streamed.stream.Wait(ctx)
 	}
 
-	defer upstream.Close()
+	defer closeUpstream(upstream)
 
 	// A priority download still opening this blob has lost; don't let it wait out the throttle.
 	streamed.stream.CancelPriority()
@@ -431,7 +431,7 @@ func (sm *ChunkingStreamManager) downloadPriorityStream(ctx context.Context, fet
 		return err
 	}
 
-	defer upstream.Close()
+	defer closeUpstream(upstream)
 
 	if !streamed.stream.InitReader(upstream, streamed.desc) {
 		return nil

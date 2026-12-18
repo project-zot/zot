@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -80,8 +81,7 @@ func TestChunkedBlobReaderIntegrityFailures(t *testing.T) {
 		<-drained
 
 		require.Error(t, err)
-		// regclient wraps the mismatch around io.EOF, so it still matches io.EOF; the reader must
-		// check for the mismatch first.
+		// regclient reports the mismatch only on Close, so the reader must verify before EOF.
 		assert.True(t, errors.Is(err, errs.ErrDigestMismatch), "expected ErrDigestMismatch, got %v", err)
 
 		// The client must see the stream fail, never an offset claiming the full blob arrived.
@@ -91,7 +91,7 @@ func TestChunkedBlobReaderIntegrityFailures(t *testing.T) {
 	t.Run("short read is never reported as a clean EOF", func(t *testing.T) {
 		t.Parallel()
 
-		// A descriptor larger than the content triggers ErrShortRead, also wrapped around EOF.
+		// A descriptor larger than the content triggers ErrShortRead when upstream is closed.
 		desc := descriptor.Descriptor{Digest: godigest.FromBytes(content), Size: int64(len(content) + 16)}
 
 		onDiskPath := filepath.Join(t.TempDir(), "blob")
@@ -120,6 +120,50 @@ func TestChunkedBlobReaderIntegrityFailures(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, content, written)
 	})
+}
+
+// closableBody is an HTTP body that counts the bytes read from it and stops serving once closed.
+type closableBody struct {
+	reader    io.Reader
+	bytesRead int
+	closed    bool
+}
+
+func (b *closableBody) Read(p []byte) (int, error) {
+	if b.closed {
+		return 0, errors.New("read on closed body")
+	}
+
+	n, err := b.reader.Read(p)
+	b.bytesRead += n
+
+	return n, err
+}
+
+func (b *closableBody) Close() error {
+	b.closed = true
+
+	return nil
+}
+
+// TestCloseUpstreamDoesNotDrainBody: abandoning an upstream reader must not download the rest of
+// the blob, which regclient's Close would otherwise do to verify it.
+func TestCloseUpstreamDoesNotDrainBody(t *testing.T) {
+	t.Parallel()
+
+	content := bytes.Repeat([]byte("x"), 1<<20)
+	body := &closableBody{reader: bytes.NewReader(content)}
+	desc := descriptor.Descriptor{Digest: godigest.FromBytes(content), Size: int64(len(content))}
+	upstream := blob.NewReader(blob.WithDesc(desc), blob.WithReader(body),
+		blob.WithResp(&http.Response{Body: body}))
+
+	_, err := upstream.Read(make([]byte, 16))
+	require.NoError(t, err)
+
+	closeUpstream(upstream)
+
+	assert.True(t, body.closed)
+	assert.Equal(t, 16, body.bytesRead)
 }
 
 func TestChunkedBlobReaderSubscribeUnsubscribe(t *testing.T) {
