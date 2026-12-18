@@ -905,9 +905,9 @@ func GetReferrers(imgStore storageTypes.ImageStore, repo string, gdigest godiges
 	}
 
 	// Each candidate has to be read to learn its subject and the reads are independent, so
-	// warm them concurrently; the walk reads again what failed there. A parsed manifest is
-	// only needed until its subject has been compared, so the memo holds one window at a
-	// time, not the repository.
+	// warm them concurrently; the walk shares missing results from that window and retries
+	// only other errors. A parsed manifest is only needed until its subject has been
+	// compared, so the memo holds one window at a time, not the repository.
 	var memo *WalkMemo
 
 	for pos, descriptor := range candidates {

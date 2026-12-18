@@ -1,15 +1,18 @@
 package imagestore_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"zotregistry.dev/zot/v2/pkg/api/config"
@@ -36,6 +39,31 @@ type countingDriver struct {
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 	readDelay   time.Duration
+	stats       sync.Map // path -> *atomic.Int64
+}
+
+func (d *countingDriver) Stat(path string) (storagedriver.FileInfo, error) {
+	stored, _ := d.stats.LoadOrStore(path, &atomic.Int64{})
+
+	if reads, ok := stored.(*atomic.Int64); ok {
+		reads.Add(1)
+	}
+
+	return d.Driver.Stat(path)
+}
+
+func (d *countingDriver) statReads(path string) int64 {
+	stored, ok := d.stats.Load(path)
+	if !ok {
+		return 0
+	}
+
+	reads, ok := stored.(*atomic.Int64)
+	if !ok {
+		return 0
+	}
+
+	return reads.Load()
 }
 
 func (d *countingDriver) ReadFile(path string) ([]byte, error) {
@@ -309,6 +337,64 @@ func TestGCPassReadsEachManifestOnce(t *testing.T) {
 
 	if !slices.Equal(tagsBefore, sortedTags(t, store)) {
 		t.Fatal("gc changed the tag set")
+	}
+}
+
+// On-demand sync stores an index before the children a client has not pulled,
+// so a tagged multi-platform index can list a manifest whose blob is absent.
+// The referenced-set walk and the blob walk both visit that child during one GC
+// pass. They must share one failed read rather than each reading it again.
+func TestGCPassReadsMissingIndexChildOnce(t *testing.T) {
+	store, counter, _ := newCountingStore(t, 0)
+	log := zlog.NewTestLogger()
+	metrics := monitoring.NewNopMetricServer()
+
+	multiarch := testImage.CreateRandomMultiarch()
+	present := multiarch.Images[0].ManifestDescriptor
+	absent := multiarch.Images[1].ManifestDescriptor.Digest
+	absentPath := store.BlobPath(testRepo, absent)
+
+	// Seed what on-demand sync leaves: the index is stored whole and tagged, but
+	// only one child was pulled, so the other child never reaches the blobs dir.
+	if err := store.InitRepo(context.Background(), testRepo); err != nil {
+		t.Fatalf("init repo: %v", err)
+	}
+
+	if _, _, err := store.FullBlobUpload(context.Background(), testRepo,
+		bytes.NewReader(present.Data), present.Digest); err != nil {
+		t.Fatalf("storing the pulled child: %v", err)
+	}
+
+	if _, _, err := store.PutImageManifest(context.Background(), testRepo, "v1",
+		multiarch.Index.MediaType, multiarch.IndexDescriptor.Data, nil); err != nil {
+		t.Fatalf("seeding sparse index: %v", err)
+	}
+
+	deleteUntagged := true
+	collector := gc.NewGarbageCollect(store, mocks.MetaDBMock{}, gc.Options{
+		Delay: 0,
+		ImageRetention: config.ImageRetention{
+			Delay: 0,
+			Policies: []config.RetentionPolicy{
+				{
+					Repositories:   []string{testRepo},
+					DeleteUntagged: &deleteUntagged,
+				},
+			},
+		},
+	}, nil, log, metrics)
+
+	if err := collector.CleanRepo(context.Background(), testRepo); err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+
+	if got := counter.statReads(absentPath); got != 1 {
+		t.Fatalf("GC read absent index child %s %d times, want 1 per pass", absent, got)
+	}
+
+	tags := sortedTags(t, store)
+	if !slices.Contains(tags, "v1") {
+		t.Fatalf("GC dropped the sparse index tag, tags=%v", tags)
 	}
 }
 
