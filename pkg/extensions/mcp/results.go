@@ -38,11 +38,13 @@ type ImageRefResult struct {
 
 // RepositoryResult describes one repository found by search_images.
 type RepositoryResult struct {
-	Name        string          `json:"name"`
-	LastUpdated *time.Time      `json:"lastUpdated,omitempty"`
-	SizeBytes   int64           `json:"sizeBytes"`
-	Platforms   []string        `json:"platforms"`
-	NewestImage *ImageRefResult `json:"newestImage,omitempty"`
+	Name        string     `json:"name"`
+	LastUpdated *time.Time `json:"lastUpdated,omitempty"`
+	SizeBytes   int64      `json:"sizeBytes"`
+	Platforms   []string   `json:"platforms"`
+	// TotalPlatforms counts every platform of the repository, also those not returned.
+	TotalPlatforms int             `json:"totalPlatforms"`
+	NewestImage    *ImageRefResult `json:"newestImage,omitempty"`
 }
 
 // SearchImagesOutput is the result of search_images.
@@ -172,7 +174,10 @@ func platformString(platform *gql_generated.Platform) string {
 		return ""
 	}
 
-	osName, arch := deref(platform.Os), deref(platform.Arch)
+	// Platforms come from image configs, which publishers write.
+	osName := sanitizeText(deref(platform.Os), maxKeyLength)
+	arch := sanitizeText(deref(platform.Arch), maxKeyLength)
+
 	if osName == "" && arch == "" {
 		return ""
 	}
@@ -203,16 +208,24 @@ func toSignatureResults(signatures []*gql_generated.SignatureSummary, maxItems i
 	return results, false
 }
 
-func toRepositoryResult(summary *gql_generated.RepoSummary) RepositoryResult {
+// toRepositoryResult shapes a repository summary, returning at most maxItems platforms.
+func toRepositoryResult(summary *gql_generated.RepoSummary, maxItems int) RepositoryResult {
 	result := RepositoryResult{
 		Name:        deref(summary.Name),
 		LastUpdated: summary.LastUpdated,
 		SizeBytes:   parseSize(summary.Size),
-		Platforms:   make([]string, 0, len(summary.Platforms)),
+		Platforms:   make([]string, 0, min(len(summary.Platforms), maxItems)),
 	}
 
 	for _, platform := range summary.Platforms {
-		if value := platformString(platform); value != "" {
+		value := platformString(platform)
+		if value == "" {
+			continue
+		}
+
+		result.TotalPlatforms++
+
+		if len(result.Platforms) < maxItems {
 			result.Platforms = append(result.Platforms, value)
 		}
 	}

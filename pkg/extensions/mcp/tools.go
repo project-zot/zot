@@ -14,6 +14,7 @@ import (
 	godigest "github.com/opencontainers/go-digest"
 
 	zerr "zotregistry.dev/zot/v2/errors"
+	"zotregistry.dev/zot/v2/pkg/api/constants"
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/extensions/search/convert"
 	"zotregistry.dev/zot/v2/pkg/log"
@@ -176,8 +177,16 @@ func searchImages(ctx context.Context, env *toolEnv, input SearchImagesInput) (S
 
 	// Vulnerability data is not computed.
 	for _, repoMeta := range page {
-		output.Repositories = append(output.Repositories,
-			toRepositoryResult(convert.RepoMeta2RepoSummary(ctx, repoMeta, imageMetaMap)))
+		result := toRepositoryResult(convert.RepoMeta2RepoSummary(ctx, repoMeta, imageMetaMap), env.limits.maxResults)
+
+		// SearchRepos checks access to the repository only; leave out a newest image whose tag
+		// the caller's policy conditions do not let it read.
+		if result.NewestImage != nil &&
+			!env.uac.CanOnResource(constants.ReadPermission, result.Name, result.NewestImage.Tag) {
+			result.NewestImage = nil
+		}
+
+		output.Repositories = append(output.Repositories, result)
 	}
 
 	return output, nil
@@ -193,7 +202,7 @@ func getImage(ctx context.Context, env *toolEnv, input GetImageInput) (GetImageO
 		return GetImageOutput{}, fmt.Errorf("%w: image must be repository:tag", zerr.ErrMCPInvalidArgument)
 	}
 
-	repoMeta, err := readableRepoMeta(ctx, env, repo)
+	repoMeta, err := readableRepoMeta(ctx, env, repo, ref)
 	if err != nil {
 		return GetImageOutput{}, imageNotFound(input.Image)
 	}
@@ -227,7 +236,7 @@ func listReferrers(ctx context.Context, env *toolEnv, input ListReferrersInput) 
 		return output, err
 	}
 
-	repoMeta, err := readableRepoMeta(ctx, env, repo)
+	repoMeta, err := readableRepoMeta(ctx, env, repo, ref)
 	if err != nil {
 		return output, imageNotFound(input.Image)
 	}
@@ -265,10 +274,11 @@ func listReferrers(ctx context.Context, env *toolEnv, input ListReferrersInput) 
 	return output, nil
 }
 
-// readableRepoMeta returns the metadata of repo if the caller can read it. Access is checked before
-// the lookup so that a missing repository and an inaccessible one cannot be told apart.
-func readableRepoMeta(ctx context.Context, env *toolEnv, repo string) (mTypes.RepoMeta, error) {
-	if ok, err := reqCtx.RepoIsUserAvailable(ctx, repo); !ok || err != nil {
+// readableRepoMeta returns the metadata of repo if the caller can read reference in it. Access is
+// checked before the lookup, against the reference so that policy conditions on req.tag or req.digest
+// apply, and a missing image and an inaccessible one cannot be told apart.
+func readableRepoMeta(ctx context.Context, env *toolEnv, repo, reference string) (mTypes.RepoMeta, error) {
+	if !env.uac.CanOnResource(constants.ReadPermission, repo, reference) {
 		return mTypes.RepoMeta{}, zerr.ErrMCPRepoNotFound
 	}
 

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"zotregistry.dev/zot/v2/pkg/api/config"
 	"zotregistry.dev/zot/v2/pkg/buildinfo"
+	extconf "zotregistry.dev/zot/v2/pkg/extensions/config"
 	"zotregistry.dev/zot/v2/pkg/log"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
@@ -27,7 +29,7 @@ const (
 // permissions to the request context.
 func NewHandler(conf *config.Config, metaDB mTypes.MetaDB, logger log.Logger) http.Handler {
 	streamable := gomcp.NewStreamableHTTPHandler(func(request *http.Request) *gomcp.Server {
-		return newServer(conf, metaDB, logger, request)
+		return newServer(metaDB, logger, request)
 	}, &gomcp.StreamableHTTPOptions{
 		Stateless:    true,
 		JSONResponse: true,
@@ -116,7 +118,9 @@ func (g *gate) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	switch CheckAccess(extensionsConfig.GetMCPConfig().Access, uac) {
+	mcpConfig := extensionsConfig.GetMCPConfig()
+
+	switch CheckAccess(mcpConfig.Access, uac) {
 	case AccessUnauthenticated:
 		g.log.Info().Str("component", "mcp").Str("remoteAddr", request.RemoteAddr).
 			Msg("denied anonymous mcp request")
@@ -132,29 +136,33 @@ func (g *gate) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	case AccessAllowed:
 	}
 
-	g.next.ServeHTTP(response, request)
+	// The server for this request is built from the same configuration snapshot that admitted the
+	// caller, so that access, tools and limits never mix two versions of the configuration.
+	g.next.ServeHTTP(response, request.WithContext(context.WithValue(request.Context(), mcpConfigKey{}, mcpConfig)))
 }
 
-// newServer builds the MCP server for one request. It is cheap, and building it per request lets
-// it list only the tools allowed by the current configuration and bind them to the caller's identity.
-func newServer(conf *config.Config, metaDB mTypes.MetaDB, logger log.Logger, request *http.Request,
-) *gomcp.Server {
-	mcpConfig := conf.CopyExtensionsConfig().GetMCPConfig()
+// mcpConfigKey is the request context key of the MCP configuration snapshot that the gate admitted
+// the caller with.
+type mcpConfigKey struct{}
 
+// newServer builds the MCP server for one request. It is cheap, and building it per request lets
+// it list only the tools allowed by the gate's configuration snapshot and bind them to the caller's
+// identity. Without a snapshot or an identity, it offers no tools.
+func newServer(metaDB mTypes.MetaDB, logger log.Logger, request *http.Request) *gomcp.Server {
 	server := gomcp.NewServer(&gomcp.Implementation{
 		Name:    serverName,
 		Title:   "zot registry",
 		Version: buildinfo.ReleaseTag,
 	}, &gomcp.ServerOptions{Instructions: instructions})
 
-	uac, err := reqCtx.UserAcFromContext(request.Context())
-	if err != nil {
+	mcpConfig, ok := request.Context().Value(mcpConfigKey{}).(*extconf.MCPConfig)
+	if !ok || mcpConfig == nil {
 		return server
 	}
 
-	var enabled []string
-	if mcpConfig != nil {
-		enabled = EnabledTools(mcpConfig.Tools)
+	uac, err := reqCtx.UserAcFromContext(request.Context())
+	if err != nil {
+		return server
 	}
 
 	registerTools(server, &toolEnv{
@@ -162,7 +170,7 @@ func newServer(conf *config.Config, metaDB mTypes.MetaDB, logger log.Logger, req
 		uac:    uac,
 		limits: effectiveLimits(mcpConfig),
 		log:    logger,
-	}, enabled)
+	}, EnabledTools(mcpConfig.Tools))
 
 	return server
 }

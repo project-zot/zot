@@ -315,6 +315,34 @@ func TestTools(t *testing.T) {
 		So(errors.Is(err, zerr.ErrMCPImageNotFound), ShouldBeTrue)
 	})
 
+	Convey("Policy conditions on the reference apply", t, func() {
+		// A policy that lets the caller read the repository but not the tag 1.5, as a condition
+		// on req.tag would.
+		conditional := newUser("carol")
+		conditional.SetPermissionEvaluator(func(action, repository, reference string) bool {
+			return reference != "1.5"
+		})
+
+		conditionalEnv := *env
+		conditionalEnv.uac = conditional
+		conditionalCtx := conditional.DeriveContext(context.Background())
+
+		_, err := getImage(conditionalCtx, &conditionalEnv, GetImageInput{Image: "team/api:1.5"})
+		So(errors.Is(err, zerr.ErrMCPImageNotFound), ShouldBeTrue)
+
+		_, err = listReferrers(conditionalCtx, &conditionalEnv, ListReferrersInput{Image: "team/api:1.5"})
+		So(errors.Is(err, zerr.ErrMCPImageNotFound), ShouldBeTrue)
+
+		output, err := listReferrers(conditionalCtx, &conditionalEnv, ListReferrersInput{Image: "team/api@" + digest})
+		So(err, ShouldBeNil)
+		So(output.Digest, ShouldEqual, digest)
+
+		search, err := searchImages(conditionalCtx, &conditionalEnv, SearchImagesInput{Query: "api"})
+		So(err, ShouldBeNil)
+		So(search.Repositories, ShouldHaveLength, 1)
+		So(search.Repositories[0].NewestImage, ShouldBeNil)
+	})
+
 	Convey("list_referrers", t, func() {
 		output, err := listReferrers(ctx, env, ListReferrersInput{Image: "team/api:1.5"})
 		So(err, ShouldBeNil)
@@ -505,7 +533,7 @@ func TestResults(t *testing.T) {
 				nil,
 			},
 			NewestImage: &gql_generated.ImageSummary{Tag: &name},
-		})
+		}, DefaultMaxResults)
 		So(result.Name, ShouldEqual, name)
 		So(result.SizeBytes, ShouldEqual, 1024)
 		So(result.Platforms, ShouldResemble, []string{"linux/amd64"})
@@ -533,6 +561,24 @@ func TestResults(t *testing.T) {
 		So(result.TotalManifests, ShouldEqual, 1)
 		So(result.Truncated, ShouldBeFalse)
 		So(result.Signed, ShouldBeFalse)
+	})
+
+	Convey("Platforms are sanitized and cut to maxResults", t, func() {
+		linux, amd64, arm64 := "linux", "amd64", "arm64"
+		hostile := "linux\x1b" + strings.Repeat("x", 2*maxKeyLength)
+
+		result := toRepositoryResult(&gql_generated.RepoSummary{
+			Platforms: []*gql_generated.Platform{
+				{Os: &linux, Arch: &amd64},
+				{Os: &linux, Arch: &arm64},
+			},
+		}, 1)
+		So(result.Platforms, ShouldResemble, []string{"linux/amd64"})
+		So(result.TotalPlatforms, ShouldEqual, 2)
+
+		value := platformString(&gql_generated.Platform{Os: &hostile, Arch: &amd64})
+		So(value, ShouldNotContainSubstring, "\x1b")
+		So(len([]rune(value)), ShouldEqual, maxKeyLength+len("/amd64"))
 	})
 
 	Convey("An index is signed when any of its manifests is signed", t, func() {
@@ -597,7 +643,11 @@ func TestServerErrors(t *testing.T) {
 		handler.ServeHTTP(response, request)
 		So(response.Code, ShouldEqual, http.StatusInternalServerError)
 
-		So(newServer(conf, mocks.MetaDBMock{}, log.NewTestLogger(), request), ShouldNotBeNil)
+		So(newServer(mocks.MetaDBMock{}, log.NewTestLogger(), request), ShouldNotBeNil)
+
+		snapshot := context.WithValue(badContext, mcpConfigKey{}, conf.Extensions.MCP)
+		request = httptest.NewRequestWithContext(snapshot, http.MethodPost, "/", nil)
+		So(newServer(mocks.MetaDBMock{}, log.NewTestLogger(), request), ShouldNotBeNil)
 	})
 
 	Convey("A failed error response write is tolerated", t, func() {
