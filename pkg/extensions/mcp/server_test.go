@@ -233,5 +233,57 @@ func TestHandlerTrustedOrigins(t *testing.T) {
 
 		So(postInitialize(t, server.URL, "alice", "https://ui.example.com"), ShouldEqual, http.StatusOK)
 		So(postInitialize(t, server.URL, "alice", "https://evil.example"), ShouldEqual, http.StatusForbidden)
+
+		Convey("Preflight requests of trusted origins are answered without credentials", func() {
+			status, header := sendPreflight(t, server.URL, "https://ui.example.com")
+			So(status, ShouldEqual, http.StatusNoContent)
+			So(header.Get("Access-Control-Allow-Origin"), ShouldEqual, "https://ui.example.com")
+			So(header.Get("Access-Control-Allow-Headers"), ShouldContainSubstring, "Mcp-Protocol-Version")
+			So(header.Get("Access-Control-Allow-Headers"), ShouldContainSubstring, "Authorization")
+			So(header.Get("Vary"), ShouldEqual, "Origin")
+		})
+
+		Convey("Other origins get no CORS headers", func() {
+			status, header := sendPreflight(t, server.URL, "https://evil.example")
+			So(status, ShouldEqual, http.StatusNoContent)
+			So(header.Get("Access-Control-Allow-Origin"), ShouldBeEmpty)
+			So(header.Get("Access-Control-Allow-Headers"), ShouldBeEmpty)
+		})
 	})
+
+	Convey("A wildcard in http.allowOrigin trusts no origin", t, func() {
+		conf := newMCPConfig(&extconf.MCPConfig{})
+		conf.HTTP.AllowOrigin = "*"
+
+		server := httptest.NewServer(withTestIdentity(mcp.NewHandler(conf, mocks.MetaDBMock{}, log.NewTestLogger())))
+		defer server.Close()
+
+		_, header := sendPreflight(t, server.URL, "https://ui.example.com")
+		So(header.Get("Access-Control-Allow-Origin"), ShouldBeEmpty)
+		So(postInitialize(t, server.URL, "alice", "https://ui.example.com"), ShouldEqual, http.StatusForbidden)
+	})
+}
+
+// sendPreflight sends the CORS preflight a browser sends before an authenticated MCP request, and
+// returns the response status and headers.
+func sendPreflight(t *testing.T, endpoint, origin string) (int, http.Header) {
+	t.Helper()
+
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodOptions, endpoint, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request.Header.Set("Origin", origin)
+	request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	request.Header.Set("Access-Control-Request-Headers", "authorization, content-type, mcp-protocol-version")
+
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer response.Body.Close()
+
+	return response.StatusCode, response.Header
 }

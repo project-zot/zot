@@ -21,7 +21,8 @@ The endpoint uses the Streamable HTTP transport in stateless mode, so any zot in
 - Every result is filtered by zot's repository access control: an agent never sees a repository its identity cannot
   read. A repository that does not exist and one the caller cannot read return the same error.
 - `access.allowedUsers` and `access.allowedGroups` restrict who may use MCP at all.
-- Cross-origin browser requests are rejected unless the origin is listed in `http.allowOrigin`.
+- Cross-origin browser requests are rejected unless their origin is listed in `http.allowOrigin`. Listed origins
+  receive CORS headers naming that origin only; a wildcard (`*`) trusts no origin.
 - Disabling the extension, or changing its access policy, tools or limits, takes effect on a configuration reload.
 - Repository names, tags, annotations and descriptions are written by image publishers. They are returned as data,
   stripped of control characters and length-limited. MCP clients must not treat them as instructions.
@@ -57,8 +58,8 @@ The endpoint uses the Streamable HTTP transport in stateless mode, so any zot in
 | `access.allowedUsers` / `access.allowedGroups` | all authenticated users | Restricts who may use MCP |
 | `tools.allow` | none | Enables tools that are off by default |
 | `tools.deny` | none | Disables tools; takes precedence over `allow` |
-| `limits.maxResults` | `50` | Maximum items returned by one call, 1 to 100 |
-| `limits.callTimeout` | `30s` | Maximum duration of one call |
+| `limits.maxResults` | `50` | Maximum items in each list a call returns, 1 to 100 |
+| `limits.callTimeout` | `30s` | Maximum duration of one call; a call that runs longer fails |
 
 ## Tools
 
@@ -67,8 +68,11 @@ All tools are annotated as read-only and idempotent.
 | Tool | Inputs | Returns |
 | --- | --- | --- |
 | `search_images` | `query` (required), `limit` (1 to 100, default 20) | Matching repositories with newest image, last update, platforms and size; `total` and `truncated` |
-| `get_image` | `image` (required): `repository:tag` | Digest, media type, per-platform manifests, size, push time, descriptive annotations and signatures |
+| `get_image` | `image` (required): `repository:tag` | Digest, media type, per-platform manifests, size, push time, descriptive annotations and signatures; `totalManifests` and `truncated` |
 | `list_referrers` | `image` (required): `repository:tag` or `repository@digest`, `artifactTypes` | OCI referrers such as SBOMs and attestations; `total` and `truncated` |
+
+`limits.callTimeout` is checked between metadata lookups: a lookup that is already running is not interrupted, but a
+call that runs past the limit returns an error instead of a late result.
 
 `list_referrers` is not a complete signature check: zot records signatures separately, so use `get_image` to find
 out whether an image is signed.

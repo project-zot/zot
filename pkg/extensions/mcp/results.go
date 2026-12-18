@@ -86,7 +86,10 @@ type GetImageOutput struct {
 	Signed      bool              `json:"signed"                jsonschema:"true if the image or any manifest is signed"`
 	Signatures  []SignatureResult `json:"signatures"            jsonschema:"signatures of the image itself"`
 	Manifests   []ManifestResult  `json:"manifests"`
-	About       ImageDescription  `json:"about"`
+	// TotalManifests counts every manifest of the image, also those not returned.
+	TotalManifests int              `json:"totalManifests"`
+	Truncated      bool             `json:"truncated"      jsonschema:"true when manifests or signatures were left out"`
+	About          ImageDescription `json:"about"`
 }
 
 // ReferrerResult describes one OCI referrer of an image.
@@ -177,12 +180,17 @@ func platformString(platform *gql_generated.Platform) string {
 	return osName + "/" + arch
 }
 
-func toSignatureResults(signatures []*gql_generated.SignatureSummary) []SignatureResult {
-	results := make([]SignatureResult, 0, len(signatures))
+// toSignatureResults converts at most maxItems signatures and reports whether some were left out.
+func toSignatureResults(signatures []*gql_generated.SignatureSummary, maxItems int) ([]SignatureResult, bool) {
+	results := make([]SignatureResult, 0, min(len(signatures), maxItems))
 
 	for _, signature := range signatures {
 		if signature == nil {
 			continue
+		}
+
+		if len(results) == maxItems {
+			return results, true
 		}
 
 		results = append(results, SignatureResult{
@@ -192,7 +200,7 @@ func toSignatureResults(signatures []*gql_generated.SignatureSummary) []Signatur
 		})
 	}
 
-	return results
+	return results, false
 }
 
 func toRepositoryResult(summary *gql_generated.RepoSummary) RepositoryResult {
@@ -221,7 +229,11 @@ func toRepositoryResult(summary *gql_generated.RepoSummary) RepositoryResult {
 	return result
 }
 
-func toGetImageOutput(summary *gql_generated.ImageSummary) GetImageOutput {
+// toGetImageOutput shapes an image summary, returning at most maxItems manifests and maxItems
+// signatures per list.
+func toGetImageOutput(summary *gql_generated.ImageSummary, maxItems int) GetImageOutput {
+	signatures, truncated := toSignatureResults(summary.SignatureInfo, maxItems)
+
 	result := GetImageOutput{
 		Repository:  deref(summary.RepoName),
 		Tag:         deref(summary.Tag),
@@ -231,8 +243,9 @@ func toGetImageOutput(summary *gql_generated.ImageSummary) GetImageOutput {
 		PushedAt:    summary.PushTimestamp,
 		LastUpdated: summary.LastUpdated,
 		Signed:      deref(summary.IsSigned),
-		Signatures:  toSignatureResults(summary.SignatureInfo),
-		Manifests:   make([]ManifestResult, 0, len(summary.Manifests)),
+		Signatures:  signatures,
+		Truncated:   truncated,
+		Manifests:   make([]ManifestResult, 0, min(len(summary.Manifests), maxItems)),
 		About: ImageDescription{
 			Title:         sanitizeText(deref(summary.Title), maxTextLength),
 			Description:   sanitizeText(deref(summary.Description), maxTextLength),
@@ -249,13 +262,27 @@ func toGetImageOutput(summary *gql_generated.ImageSummary) GetImageOutput {
 			continue
 		}
 
+		result.TotalManifests++
+
+		// For an image index, the index itself may be unsigned while its manifests are signed.
+		result.Signed = result.Signed || deref(manifest.IsSigned)
+
+		if len(result.Manifests) == maxItems {
+			result.Truncated = true
+
+			continue
+		}
+
+		manifestSignatures, signaturesTruncated := toSignatureResults(manifest.SignatureInfo, maxItems)
+		result.Truncated = result.Truncated || signaturesTruncated
+
 		result.Manifests = append(result.Manifests, ManifestResult{
 			Digest:      deref(manifest.Digest),
 			Platform:    platformString(manifest.Platform),
 			SizeBytes:   parseSize(manifest.Size),
 			LastUpdated: manifest.LastUpdated,
 			Signed:      deref(manifest.IsSigned),
-			Signatures:  toSignatureResults(manifest.SignatureInfo),
+			Signatures:  manifestSignatures,
 		})
 	}
 
