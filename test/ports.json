@@ -586,5 +586,11 @@
       "begin": 11810,
       "end": 11819
     }
+  },
+  "blackbox/mcp.bats": {
+    "zot": {
+      "begin": 11830,
+      "end": 11839
+    }
   }
 }
