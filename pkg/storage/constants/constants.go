@@ -14,6 +14,7 @@ const (
 	RWLOCK                      = "RWLock"
 	StorageOpCheckBlob          = "CheckBlob"
 	StorageOpGetNextRepository  = "GetNextRepository"
+	StorageOpGetRepositories    = "GetRepositories"
 	StorageOpCleanRepo          = "CleanRepo"
 	StoragePartLockWait         = "lockWait"
 	StoragePartLockHold         = "lockHold"
