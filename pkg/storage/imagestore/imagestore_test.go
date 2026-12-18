@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage/gcs"
 	"zotregistry.dev/zot/v2/pkg/storage/imagestore"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
+	"zotregistry.dev/zot/v2/pkg/storage/s3"
 	storageTypes "zotregistry.dev/zot/v2/pkg/storage/types"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
@@ -2496,6 +2498,156 @@ func TestGetRepositoriesValidateRepoFailClosed(t *testing.T) {
 		repos, err := store.GetRepositories()
 		So(repos, ShouldBeEmpty)
 		So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
+	})
+}
+
+// newS3FlatWalkMock returns an S3 driver mock whose Walk emits the sorted object keys
+// (and the directories inferred from them) the same way the flat ListObjectsV2 walk does.
+// List still answers logical directory listings, so a ValidateRepo-based enumeration
+// also works, but its calls are counted.
+func newS3FlatWalkMock(rootDir string, objects []string, listCalls *int) *mocks.StorageDriverMock {
+	children := map[string]map[string]struct{}{}
+
+	for _, object := range objects {
+		parts := strings.Split(strings.TrimPrefix(object, rootDir+"/"), "/")
+		for i := 1; i < len(parts); i++ {
+			parent := strings.Join(parts[:i], "/")
+			if children[parent] == nil {
+				children[parent] = map[string]struct{}{}
+			}
+
+			children[parent][parts[i]] = struct{}{}
+		}
+	}
+
+	return &mocks.StorageDriverMock{
+		ListFn: func(_ context.Context, listPath string) ([]string, error) {
+			*listCalls++
+
+			rel := strings.TrimPrefix(filepath.ToSlash(listPath), rootDir+"/")
+			if rel == filepath.ToSlash(listPath) {
+				rel = ""
+			}
+
+			names := make([]string, 0, len(children[rel]))
+			for name := range children[rel] {
+				names = append(names, name)
+			}
+
+			sort.Strings(names)
+
+			return names, nil
+		},
+		WalkFn: func(_ context.Context, _ string, walkFn driver.WalkFn,
+			_ ...func(*driver.WalkOptions),
+		) error {
+			sorted := append([]string(nil), objects...)
+			sort.Strings(sorted)
+
+			opened := map[string]struct{}{}
+			skipPrefix := ""
+
+			for _, object := range sorted {
+				if skipPrefix != "" {
+					if object == skipPrefix || strings.HasPrefix(object, skipPrefix+"/") {
+						continue
+					}
+
+					skipPrefix = ""
+				}
+
+				parts := strings.Split(strings.TrimPrefix(object, rootDir+"/"), "/")
+				current := rootDir
+
+				skipped := false
+
+				for i := 0; i < len(parts)-1; i++ {
+					current = path.Join(current, parts[i])
+					if _, ok := opened[current]; ok {
+						continue
+					}
+
+					opened[current] = struct{}{}
+					dirPath := current
+
+					if err := walkFn(&mocks.FileInfoMock{
+						IsDirFn: func() bool { return true },
+						PathFn:  func() string { return dirPath },
+					}); errors.Is(err, driver.ErrSkipDir) {
+						skipPrefix = dirPath
+						skipped = true
+
+						break
+					} else if err != nil {
+						return err
+					}
+				}
+
+				if skipped {
+					continue
+				}
+
+				objectPath := object
+
+				if err := walkFn(&mocks.FileInfoMock{
+					IsDirFn: func() bool { return false },
+					PathFn:  func() string { return objectPath },
+				}); err != nil && !errors.Is(err, driver.ErrSkipDir) {
+					return err
+				}
+			}
+
+			return nil
+		},
+	}
+}
+
+func TestGetRepositoriesS3FlatWalkAvoidsValidateRepoLists(t *testing.T) {
+	Convey("GetRepositories finds S3 repositories from the flat Walk without List calls", t, func() {
+		rootDir := path.Join(t.TempDir(), "zot")
+
+		objects := []string{
+			path.Join(rootDir, "demo/app/blobs/sha256/a"),
+			path.Join(rootDir, "demo/app/index.json"),
+			path.Join(rootDir, "demo/app/oci-layout"),
+			path.Join(rootDir, "demo/blobs/sha256/b"),
+			path.Join(rootDir, "demo/index.json"),
+			path.Join(rootDir, "demo/myblobs/index.json"),
+			path.Join(rootDir, "demo/myblobs/oci-layout"),
+			path.Join(rootDir, "demo/oci-layout"),
+			path.Join(rootDir, "demo/zeta/index.json"),
+			path.Join(rootDir, "demo/zeta/oci-layout"),
+			path.Join(rootDir, "fake/blobs/index.json"),
+			path.Join(rootDir, "fake/blobs/oci-layout"),
+			path.Join(rootDir, "fake/index.json"),
+			path.Join(rootDir, "fake/oci-layout"),
+			path.Join(rootDir, "org/group/app/index.json"),
+			path.Join(rootDir, "org/group/app/oci-layout"),
+			path.Join(rootDir, "org/team/index.json"),
+			path.Join(rootDir, "org/team/oci-layout"),
+			path.Join(rootDir, "_trivy/index.json"),
+			path.Join(rootDir, "_trivy/oci-layout"),
+		}
+
+		listCalls := 0
+		storeMock := newS3FlatWalkMock(rootDir, objects, &listCalls)
+
+		store := imagestore.NewImageStore(rootDir, "", false, false, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, s3.New(storeMock), nil, nil, nil)
+		So(store, ShouldNotBeNil)
+
+		repos, err := store.GetRepositories()
+		So(err, ShouldBeNil)
+		So(repos, ShouldResemble, []string{
+			"demo",
+			"demo/app",
+			"demo/myblobs",
+			"demo/zeta",
+			"fake",
+			"org/group/app",
+			"org/team",
+		})
+		So(listCalls, ShouldEqual, 0)
 	})
 }
 

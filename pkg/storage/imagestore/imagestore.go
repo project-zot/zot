@@ -580,8 +580,10 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 }
 
 // GetRepositories returns a list of all the repositories under this store.
-// Transient/Permanent ValidateRepo failures abort (inventory fail-closed for dedupe / scrub).
-// HTTP catalog soft-skips per-path outages via GetNextRepositories.
+// On S3 it reads the layout keys from the sorted flat Walk instead of calling ValidateRepo
+// for every directory. Transient/Permanent ValidateRepo failures abort otherwise
+// (inventory fail-closed for dedupe / scrub). HTTP catalog soft-skips per-path outages via
+// GetNextRepositories.
 func (is *ImageStore) GetRepositories() ([]string, error) {
 	var lockLatency time.Time
 
@@ -593,54 +595,64 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 	stores := make([]string, 0)
 	repos := make(map[string]struct{})
 
-	err := is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
-		if !fileInfo.IsDir() {
-			return nil
-		}
+	var err error
 
-		rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
-		if err != nil {
-			return nil //nolint:nilerr // ignore paths that are not under root dir
-		}
-
-		rel = filepath.ToSlash(rel)
-
-		// skip the uploads, sync staging and blobs of a repository, no need to validate them
-		if isRepoContentDir(rel, repos) {
-			return driver.ErrSkipDir
-		}
-
-		ok, err := is.ValidateRepo(rel)
-		if errors.Is(err, zerr.ErrInvalidRepositoryName) {
-			// Names that can never be repos (e.g. lost+found): do not descend —
-			// listing unreadable FS dirs would fail the whole walk.
-			return driver.ErrSkipDir
-		}
-
-		if err != nil {
-			// Inventory callers (GC, dedupe, scrub) must fail closed on outages.
-			// HTTP catalog soft-skips via GetNextRepositories instead.
-			if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
-				is.log.Error().Err(err).Str("repository", rel).
-					Msg("storage failure validating repository candidate")
-
-				return err
+	if is.storeDriver.Name() == storageConstants.S3StorageDriverName {
+		// The S3 Walk already returns every object key in sorted order, so the
+		// layout files are visible without a per-candidate List. This matters for
+		// full-store scans (startup, dedupe, scrub), where ValidateRepo's List for
+		// every directory spans extra S3 pages while the read lock is held.
+		stores, err = is.getS3Repositories(dir)
+	} else {
+		err = is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
+			if !fileInfo.IsDir() {
+				return nil
 			}
 
-			return nil //nolint:nilerr
-		}
+			rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
+			if err != nil {
+				return nil //nolint:nilerr // ignore paths that are not under root dir
+			}
 
-		if !ok {
-			// Not an OCI layout yet, but the name is valid — keep walking children
-			// so nested repos (path "org" → "org/team") are still discovered.
+			rel = filepath.ToSlash(rel)
+
+			// skip the uploads, sync staging and blobs of a repository, no need to validate them
+			if isRepoContentDir(rel, repos) {
+				return driver.ErrSkipDir
+			}
+
+			ok, err := is.ValidateRepo(rel)
+			if errors.Is(err, zerr.ErrInvalidRepositoryName) {
+				// Names that can never be repos (e.g. lost+found): do not descend —
+				// listing unreadable FS dirs would fail the whole walk.
+				return driver.ErrSkipDir
+			}
+
+			if err != nil {
+				// Inventory callers (GC, dedupe, scrub) must fail closed on outages.
+				// HTTP catalog soft-skips via GetNextRepositories instead.
+				if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
+					is.log.Error().Err(err).Str("repository", rel).
+						Msg("storage failure validating repository candidate")
+
+					return err
+				}
+
+				return nil //nolint:nilerr
+			}
+
+			if !ok {
+				// Not an OCI layout yet, but the name is valid — keep walking children
+				// so nested repos (path "org" → "org/team") are still discovered.
+				return nil
+			}
+
+			stores = append(stores, rel)
+			repos[rel] = struct{}{}
+
 			return nil
-		}
-
-		stores = append(stores, rel)
-		repos[rel] = struct{}{}
-
-		return nil
-	})
+		})
+	}
 
 	if errclass.IsStorageObjectMissing(err) {
 		if walkErr := is.confirmEmptyStore(err); walkErr != nil {
@@ -661,6 +673,251 @@ func (is *ImageStore) GetRepositories() ([]string, error) {
 	}
 
 	return stores, nil
+}
+
+// flatRepoDir is an open directory in the sorted S3 Walk stream. pending holds the
+// repositories found below it that must be emitted after it if it is itself a
+// repository, so parent-before-child order matches ValidateRepo on canonical layouts.
+type flatRepoDir struct {
+	rel       string
+	parent    *flatRepoDir
+	pending   []string
+	hasIndex  bool
+	hasLayout bool
+	settled   bool
+	skip      bool
+}
+
+// flatRepoWalk builds the repository list from the S3 flat Walk. S3 lists object keys
+// depth-first and in sorted order, so a directory's direct index.json and oci-layout
+// keys are visible without the logical List that ValidateRepo would issue.
+type flatRepoWalk struct {
+	rootDir string
+	stack   []*flatRepoDir
+	stores  []string
+}
+
+// getS3Repositories is the S3-specific GetRepositories walk.
+func (is *ImageStore) getS3Repositories(dir string) ([]string, error) {
+	walk := &flatRepoWalk{rootDir: is.rootDir, stores: make([]string, 0)}
+
+	err := is.storeDriver.Walk(dir, walk.walkFn)
+	if err != nil {
+		return []string{}, err
+	}
+
+	for len(walk.stack) > 0 {
+		walk.pop()
+	}
+
+	return walk.stores, nil
+}
+
+func (w *flatRepoWalk) walkFn(fileInfo driver.FileInfo) error {
+	if fileInfo == nil || fileInfo.Path() == "" {
+		return nil
+	}
+
+	rel, err := filepath.Rel(w.rootDir, fileInfo.Path())
+	if err != nil {
+		return nil //nolint:nilerr // ignore paths that are not under root dir
+	}
+
+	rel = filepath.ToSlash(rel)
+
+	if rel == "." || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") {
+		return nil
+	}
+
+	if fileInfo.IsDir() {
+		node := w.syncDirs(relativeDirChain(rel))
+		if node != nil && node.skip {
+			return driver.ErrSkipDir
+		}
+
+		return nil
+	}
+
+	parentRel := path.Dir(rel)
+	if parentRel == "." {
+		// The store root itself is never a repository.
+		return nil
+	}
+
+	parent := w.syncDirs(relativeDirChain(parentRel))
+	if parent == nil || parent.skip {
+		return nil
+	}
+
+	switch name := path.Base(rel); {
+	case name == ispec.ImageIndexFile:
+		parent.hasIndex = true
+
+		if parent.hasLayout {
+			w.settleRepo(parent)
+		}
+	case name == ispec.ImageLayoutFile:
+		parent.hasLayout = true
+
+		if parent.hasIndex {
+			w.settleRepo(parent)
+		} else {
+			// index.json sorts before oci-layout, so a missing index cannot appear later.
+			w.settleNonRepo(parent)
+		}
+	case name > ispec.ImageLayoutFile:
+		// Every direct layout file would have sorted before this child; the
+		// directory can no longer become a repository.
+		w.settleNonRepo(parent)
+	}
+
+	return nil
+}
+
+// syncDirs opens the directory chain and pops any directories the stream has left.
+func (w *flatRepoWalk) syncDirs(dirs []string) *flatRepoDir {
+	common := 0
+	for common < len(w.stack) && common < len(dirs) && w.stack[common].rel == dirs[common] {
+		common++
+	}
+
+	for len(w.stack) > common {
+		w.pop()
+	}
+
+	for i := common; i < len(dirs); i++ {
+		w.openDir(dirs[i])
+	}
+
+	if len(w.stack) == 0 {
+		return nil
+	}
+
+	return w.stack[len(w.stack)-1]
+}
+
+func (w *flatRepoWalk) openDir(rel string) {
+	var parent *flatRepoDir
+
+	if len(w.stack) > 0 {
+		parent = w.stack[len(w.stack)-1]
+	}
+
+	node := &flatRepoDir{rel: rel, parent: parent}
+	w.stack = append(w.stack, node)
+
+	if parent != nil && parent.skip {
+		node.skip = true
+		node.settled = true
+
+		return
+	}
+
+	if !zreg.FullNameRegexp.MatchString(rel) {
+		// Names that can never be repos (e.g. lost+found): skip the whole subtree.
+		node.skip = true
+		node.settled = true
+
+		return
+	}
+
+	if parent != nil && !parent.settled && path.Base(rel) >= ispec.ImageLayoutFile {
+		// A direct child at or past oci-layout means the parent's layout files,
+		// which would have sorted before it, are absent.
+		w.settleNonRepo(parent)
+	}
+}
+
+func (w *flatRepoWalk) pop() {
+	last := len(w.stack) - 1
+	node := w.stack[last]
+	w.stack = w.stack[:last]
+
+	if !node.settled {
+		w.settleNonRepo(node)
+	}
+}
+
+// settleRepo emits a repository followed by the child repositories buffered for it.
+// Anything under its blobs directory is dropped: those are blob keys, not repos.
+func (w *flatRepoWalk) settleRepo(node *flatRepoDir) {
+	if node.settled {
+		return
+	}
+
+	blobs := node.rel + "/" + ispec.ImageBlobsDir
+	children := make([]string, 0, len(node.pending))
+
+	for _, repo := range node.pending {
+		if repo == blobs || strings.HasPrefix(repo, blobs+"/") {
+			continue
+		}
+
+		children = append(children, repo)
+	}
+
+	node.pending = nil
+	node.settled = true
+
+	repos := make([]string, 0, len(children)+1)
+	repos = append(repos, node.rel)
+	repos = append(repos, children...)
+
+	w.deliver(node.parent, repos)
+}
+
+func (w *flatRepoWalk) settleNonRepo(node *flatRepoDir) {
+	if node.settled {
+		return
+	}
+
+	pending := node.pending
+	node.pending = nil
+	node.settled = true
+
+	w.deliver(node.parent, pending)
+}
+
+// deliver passes finished repositories to the nearest unresolved parent, or to the
+// result once every enclosing directory is settled. A settled directory contributes
+// nothing of its own any more, so its children continue at its parent's level.
+func (w *flatRepoWalk) deliver(parent *flatRepoDir, repos []string) {
+	if len(repos) == 0 {
+		return
+	}
+
+	if parent == nil {
+		w.stores = append(w.stores, repos...)
+
+		return
+	}
+
+	if parent.settled {
+		w.deliver(parent.parent, repos)
+
+		return
+	}
+
+	parent.pending = append(parent.pending, repos...)
+}
+
+// relativeDirChain returns every directory from the root down to rel, all slash-separated.
+func relativeDirChain(rel string) []string {
+	parts := strings.Split(rel, "/")
+	dirs := make([]string, 0, len(parts))
+	current := ""
+
+	for _, part := range parts {
+		if current == "" {
+			current = part
+		} else {
+			current += "/" + part
+		}
+
+		dirs = append(dirs, current)
+	}
+
+	return dirs
 }
 
 // confirmEmptyStore returns nil if a Missing root Walk means an empty store, else
