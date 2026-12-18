@@ -475,80 +475,97 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 	entries := 0
 	found := false
 
-	lastExists := is.catalogLastExists(lastRepo)
+	var err error
 
-	err := is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
-		if !fileInfo.IsDir() {
-			return nil
+	if is.useS3RepoWalk() && maxEntries < 0 {
+		// An unbounded catalog already reads every object key under the store root.
+		// Use those keys to recognize repositories instead of issuing a separate
+		// logical List for every directory candidate.
+		all := make([]string, 0)
+
+		err = is.walkS3Repos(func(repo string) {
+			all = append(all, repo)
+		})
+
+		if err == nil {
+			stores, err = repositoriesAfterLast(all, lastRepo, filterFn)
 		}
+	} else {
+		lastExists := is.catalogLastExists(lastRepo)
 
-		rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
-		if err != nil {
-			return nil //nolint:nilerr // ignore paths that are not under root dir
-		}
-
-		rel = filepath.ToSlash(rel)
-
-		// skip the uploads, sync staging and blobs of a repository, no need to validate them
-		if isRepoContentDir(rel, repos) {
-			return driver.ErrSkipDir
-		}
-
-		ok, err := is.ValidateRepo(rel)
-		if errors.Is(err, zerr.ErrInvalidRepositoryName) {
-			// Names that can never be repos (e.g. lost+found): do not descend —
-			// listing unreadable FS dirs would fail the whole walk.
-			return driver.ErrSkipDir
-		}
-
-		if err != nil {
-			// Per-path List/Validate outages: keep a partial catalog rather than
-			// failing the whole Walk. Transient/Permanent are logged; Missing and
-			// other cases stay quiet (same as !ok below).
-			if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
-				is.log.Warn().Err(err).Str("repository", rel).
-					Msg("skipping repository candidate after storage failure during validate")
+		err = is.storeDriver.Walk(dir, func(fileInfo driver.FileInfo) error {
+			if !fileInfo.IsDir() {
+				return nil
 			}
 
-			return nil //nolint:nilerr
-		}
-
-		if !ok {
-			// Not an OCI layout yet, but the name is valid — keep walking children
-			// so nested repos (path "org" → "org/team") are still discovered.
-			return nil
-		}
-
-		repos[rel] = struct{}{}
-
-		if lastRepo == rel {
-			found = true
-
-			return nil
-		}
-
-		// A missing last is placed by name, since the walk is not in lexical order.
-		afterLast := found || lastRepo == "" || (!lastExists && rel > lastRepo)
-
-		ok, err = filterFn(rel)
-		if err != nil {
-			return err
-		}
-
-		if afterLast && ok {
-			if entries == maxEntries {
-				moreEntries = true
-
-				return io.EOF
+			rel, err := filepath.Rel(is.rootDir, fileInfo.Path())
+			if err != nil {
+				return nil //nolint:nilerr // ignore paths that are not under root dir
 			}
 
-			entries++
+			rel = filepath.ToSlash(rel)
 
-			stores = append(stores, rel)
-		}
+			// skip the uploads, sync staging and blobs of a repository, no need to validate them
+			if isRepoContentDir(rel, repos) {
+				return driver.ErrSkipDir
+			}
 
-		return nil
-	})
+			ok, err := is.ValidateRepo(rel)
+			if errors.Is(err, zerr.ErrInvalidRepositoryName) {
+				// Names that can never be repos (e.g. lost+found): do not descend —
+				// listing unreadable FS dirs would fail the whole walk.
+				return driver.ErrSkipDir
+			}
+
+			if err != nil {
+				// Per-path List/Validate outages: keep a partial catalog rather than
+				// failing the whole Walk. Transient/Permanent are logged; Missing and
+				// other cases stay quiet (same as !ok below).
+				if errors.Is(err, zerr.ErrStorageTransient) || errors.Is(err, zerr.ErrStoragePermanent) {
+					is.log.Warn().Err(err).Str("repository", rel).
+						Msg("skipping repository candidate after storage failure during validate")
+				}
+
+				return nil //nolint:nilerr
+			}
+
+			if !ok {
+				// Not an OCI layout yet, but the name is valid — keep walking children
+				// so nested repos (path "org" → "org/team") are still discovered.
+				return nil
+			}
+
+			repos[rel] = struct{}{}
+
+			if lastRepo == rel {
+				found = true
+
+				return nil
+			}
+
+			// A missing last is placed by name, since the walk is not in lexical order.
+			afterLast := found || lastRepo == "" || (!lastExists && rel > lastRepo)
+
+			ok, err = filterFn(rel)
+			if err != nil {
+				return err
+			}
+
+			if afterLast && ok {
+				if entries == maxEntries {
+					moreEntries = true
+
+					return io.EOF
+				}
+
+				entries++
+
+				stores = append(stores, rel)
+			}
+
+			return nil
+		})
+	}
 
 	driverErr := &driver.Error{}
 
@@ -577,6 +594,51 @@ func (is *ImageStore) GetNextRepositories(lastRepo string, maxEntries int, filte
 	}
 
 	return stores, moreEntries, nil
+}
+
+// repositoriesAfterLast applies the catalog cursor to repositories emitted in walk
+// order. A last that names an emitted repository resumes after it. A last that never
+// appears is placed lexically, matching the ValidateRepo path without separate Stat
+// and ValidateRepo probes.
+func repositoriesAfterLast(repos []string, lastRepo string,
+	filterFn storageTypes.FilterRepoFunc,
+) ([]string, error) {
+	lastIdx := -1
+	for i, repo := range repos {
+		if repo == lastRepo {
+			lastIdx = i
+
+			break
+		}
+	}
+
+	stores := make([]string, 0, len(repos))
+
+	for i, repo := range repos {
+		if i == lastIdx {
+			continue
+		}
+
+		afterLast := lastRepo == "" || repo > lastRepo
+		if lastIdx >= 0 {
+			afterLast = i > lastIdx
+		}
+
+		if !afterLast {
+			continue
+		}
+
+		ok, err := filterFn(repo)
+		if err != nil {
+			return nil, err
+		}
+
+		if ok {
+			stores = append(stores, repo)
+		}
+	}
+
+	return stores, nil
 }
 
 // GetRepositories returns a list of all the repositories under this store.
