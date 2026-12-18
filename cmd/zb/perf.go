@@ -1120,7 +1120,7 @@ func getRandomClientIPs(auth string, url string, ips []string) (*resty.Client, e
 		ip := ips[nBig.Int64()]
 
 		// set ip in transport
-		localAddr, err := net.ResolveTCPAddr("tcp", ip+":0")
+		localAddr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(ip, "0"))
 		if err != nil {
 			return nil, err
 		}
@@ -1151,7 +1151,9 @@ func getRandomClientIPs(auth string, url string, ips []string) (*resty.Client, e
 	return client, nil
 }
 
-// getIPsFromCIDR returns a list of ips given a cidr.
+// getIPsFromCIDR returns up to maxIPs usable host addresses of the given cidr.
+// The network and broadcast addresses are left out, except in ranges with fewer
+// than 4 addresses (/31, /32, /127 and /128), where every address is usable.
 func getIPsFromCIDR(cidr string, maxIPs int) ([]string, error) {
 	//nolint:varnamelen
 	ip, ipnet, err := net.ParseCIDR(cidr)
@@ -1159,12 +1161,33 @@ func getIPsFromCIDR(cidr string, maxIPs int) ([]string, error) {
 		return nil, err
 	}
 
+	ones, bits := ipnet.Mask.Size()
+	skipEnds := bits-ones >= 2 //nolint:mnd
+
+	start := ip.Mask(ipnet.Mask)
+	if skipEnds {
+		inc(start)
+	}
+
 	var ips []string
-	for ip := ip.Mask(ipnet.Mask); ipnet.Contains(ip) && len(ips) < maxIPs; inc(ip) {
+
+	for ip := start; ipnet.Contains(ip) && len(ips) < maxIPs; inc(ip) {
+		if skipEnds && isLastInRange(ipnet, ip) {
+			break
+		}
+
 		ips = append(ips, ip.String())
 	}
-	// remove network address and broadcast address
-	return ips[1 : len(ips)-1], nil
+
+	return ips, nil
+}
+
+// isLastInRange reports whether ip is the highest address of ipnet.
+func isLastInRange(ipnet *net.IPNet, ip net.IP) bool {
+	next := slices.Clone(ip)
+	inc(next)
+
+	return !ipnet.Contains(next)
 }
 
 // https://go.dev/play/p/sdzcMvZYWnc
