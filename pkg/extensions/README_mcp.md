@@ -96,3 +96,8 @@ an expiry. For example, for a client that accepts a JSON server list:
   }
 }
 ```
+
+## Testing
+
+See [test/mcpclient/README.md](../../test/mcpclient/README.md) for how the extension is tested, including the
+blackbox suite and the client used for load tests.
