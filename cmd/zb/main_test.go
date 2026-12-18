@@ -306,3 +306,47 @@ func TestGetRandomClientIPsAuthCreds(t *testing.T) {
 		So(client.UserInfo.Password, ShouldEqual, "")
 	})
 }
+
+func TestGetIPsFromCIDR(t *testing.T) {
+	Convey("The network and broadcast addresses are left out", t, func() {
+		ips, err := getIPsFromCIDR("10.0.0.0/30", 1000)
+		So(err, ShouldBeNil)
+		So(ips, ShouldResemble, []string{"10.0.0.1", "10.0.0.2"})
+	})
+
+	Convey("A /31 range uses both of its addresses", t, func() {
+		ips, err := getIPsFromCIDR("10.0.0.0/31", 1000)
+		So(err, ShouldBeNil)
+		So(ips, ShouldResemble, []string{"10.0.0.0", "10.0.0.1"})
+	})
+
+	Convey("A /32 range does not panic and uses its only address", t, func() {
+		ips, err := getIPsFromCIDR("10.0.0.5/32", 1000)
+		So(err, ShouldBeNil)
+		So(ips, ShouldResemble, []string{"10.0.0.5"})
+	})
+
+	Convey("A /128 range does not panic and uses its only address", t, func() {
+		ips, err := getIPsFromCIDR("::1/128", 1000)
+		So(err, ShouldBeNil)
+		So(ips, ShouldResemble, []string{"::1"})
+	})
+
+	Convey("The limit only counts usable addresses", t, func() {
+		ips, err := getIPsFromCIDR("10.0.0.0/24", 5)
+		So(err, ShouldBeNil)
+		So(ips, ShouldResemble, []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"})
+	})
+
+	Convey("The broadcast address is not returned when the limit is large", t, func() {
+		ips, err := getIPsFromCIDR("10.0.0.0/24", 1000)
+		So(err, ShouldBeNil)
+		So(ips, ShouldHaveLength, 254)
+		So(ips[len(ips)-1], ShouldEqual, "10.0.0.254")
+	})
+
+	Convey("An invalid cidr returns an error", t, func() {
+		_, err := getIPsFromCIDR("not-a-cidr", 1000)
+		So(err, ShouldNotBeNil)
+	})
+}
