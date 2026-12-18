@@ -38,7 +38,7 @@ func SetupMCPRoutes(conf *config.Config, router *mux.Router, metaDB mTypes.MetaD
 	mcpRouter := router.PathPrefix(constants.ExtMCP).Subrouter()
 	mcpRouter.Use(zcommon.AddExtensionSecurityHeaders())
 	mcpRouter.Use(zcommon.MaxBodySizeMiddleware(constants.MaxSearchBodySize))
-	mcpRouter.Methods(http.MethodPost, http.MethodGet, http.MethodDelete).
+	mcpRouter.Methods(http.MethodPost, http.MethodGet, http.MethodDelete, http.MethodOptions).
 		Handler(mcp.NewHandler(conf, metaDB, log))
 
 	log.Info().Msg("finished setting up mcp routes")

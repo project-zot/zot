@@ -36,18 +36,60 @@ func NewHandler(conf *config.Config, metaDB mTypes.MetaDB, logger log.Logger) ht
 	// Browsers send an Origin header; reject cross-origin requests unless the origin is explicitly allowed,
 	// to defend against DNS rebinding and CSRF from malicious pages.
 	crossOrigin := http.NewCrossOriginProtection()
+	trusted := &corsHandler{origins: map[string]bool{}, next: &gate{conf: conf, next: streamable, log: logger}}
 
 	allowOrigin := strings.TrimSpace(conf.GetAllowOrigin())
 	if allowOrigin != "" && allowOrigin != "*" {
 		for origin := range strings.SplitSeq(allowOrigin, ",") {
-			if err := crossOrigin.AddTrustedOrigin(strings.TrimSpace(origin)); err != nil {
+			origin = strings.TrimSpace(origin)
+
+			if err := crossOrigin.AddTrustedOrigin(origin); err != nil {
 				logger.Warn().Err(err).Str("component", "mcp").Str("origin", origin).
 					Msg("ignoring invalid allowed origin")
+
+				continue
 			}
+
+			trusted.origins[origin] = true
 		}
 	}
 
-	return crossOrigin.Handler(&gate{conf: conf, next: streamable, log: logger})
+	return crossOrigin.Handler(trusted)
+}
+
+// corsHandler lets browsers on the origins listed in http.allowOrigin use the endpoint. It answers
+// their preflight requests, which carry no credentials, before the access policy is enforced, and
+// never grants access to other origins: a wildcard in http.allowOrigin trusts no origin.
+type corsHandler struct {
+	origins map[string]bool
+	next    http.Handler
+}
+
+func (c *corsHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	header := response.Header()
+	header.Add("Vary", "Origin")
+
+	origin := request.Header.Get("Origin")
+	isTrusted := c.origins[origin]
+
+	if isTrusted {
+		header.Set("Access-Control-Allow-Origin", origin)
+		header.Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+	}
+
+	if request.Method != http.MethodOptions {
+		c.next.ServeHTTP(response, request)
+
+		return
+	}
+
+	if isTrusted {
+		header.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		header.Set("Access-Control-Allow-Headers",
+			"Authorization, Content-Type, Last-Event-ID, Mcp-Protocol-Version, Mcp-Session-Id")
+	}
+
+	response.WriteHeader(http.StatusNoContent)
 }
 
 // gate enforces the operator's opt-in and the MCP access policy before a request reaches the protocol handler.

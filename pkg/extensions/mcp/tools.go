@@ -1,19 +1,21 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/99designs/gqlgen/graphql"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	godigest "github.com/opencontainers/go-digest"
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/extensions/search/convert"
-	"zotregistry.dev/zot/v2/pkg/extensions/search/pagination"
 	"zotregistry.dev/zot/v2/pkg/log"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	zreg "zotregistry.dev/zot/v2/pkg/regexp"
@@ -66,10 +68,20 @@ func addTool[In, Out any](server *gomcp.Server, env *toolEnv, tool *gomcp.Tool,
 
 			ctx = env.uac.DeriveContext(ctx)
 
+			// The search converters report non-fatal problems, such as an inconsistent image
+			// history, as GraphQL errors, and need a GraphQL response context to collect them.
+			ctx = graphql.WithResponseContext(ctx, graphql.DefaultErrorPresenter, graphql.DefaultRecover)
+
 			ctx, cancel := context.WithTimeout(ctx, env.limits.callTimeout)
 			defer cancel()
 
 			output, err := handler(ctx, env, input)
+
+			// Not every metadata lookup observes the deadline, so check it once more: a call that ran
+			// past limits.callTimeout fails rather than returning late.
+			if ctxErr := ctx.Err(); err == nil && ctxErr != nil {
+				err = fmt.Errorf("%w: the call exceeded limits.callTimeout", ctxErr)
+			}
 
 			event := env.log.Info()
 			if err != nil {
@@ -78,6 +90,12 @@ func addTool[In, Out any](server *gomcp.Server, env *toolEnv, tool *gomcp.Tool,
 
 			event.Str("component", "mcp").Str("tool", tool.Name).Str("identity", callerName(env.uac)).
 				Bool("success", err == nil).Dur("latency", time.Since(start)).Msg("mcp tool call")
+
+			// These problems concern fields that MCP does not return, so they are logged only.
+			for _, gqlErr := range graphql.GetErrors(ctx) {
+				env.log.Warn().Str("component", "mcp").Str("tool", tool.Name).Str("error", gqlErr.Message).
+					Msg("incomplete image metadata")
+			}
 
 			return nil, output, err
 		})
@@ -134,31 +152,33 @@ func searchImages(ctx context.Context, env *toolEnv, input SearchImagesInput) (S
 		return output, err
 	}
 
-	// SearchRepos only returns the repositories the caller can read.
+	// SearchRepos only returns the repositories the caller can read, with their relevance rank.
 	repoMetaList, err := env.metaDB.SearchRepos(ctx, input.Query)
 	if err != nil {
 		return output, err
 	}
 
-	imageMetaMap, err := env.metaDB.FilterImageMeta(ctx, mTypes.GetLatestImageDigests(repoMetaList))
+	output.Total = len(repoMetaList)
+	output.Truncated = len(repoMetaList) > limit
+
+	// Select the page by relevance, then by name, before loading any image metadata, so that the cost
+	// of a call grows with the limit and not with the number of matching repositories.
+	slices.SortFunc(repoMetaList, func(left, right mTypes.RepoMeta) int {
+		return cmp.Or(cmp.Compare(left.Rank, right.Rank), strings.Compare(left.Name, right.Name))
+	})
+
+	page := repoMetaList[:min(len(repoMetaList), limit)]
+
+	imageMetaMap, err := env.metaDB.FilterImageMeta(ctx, mTypes.GetLatestImageDigests(page))
 	if err != nil {
 		return output, err
 	}
 
-	// The page is cut before enrichment, and vulnerability data is skipped.
-	summaries, pageInfo, err := convert.PaginatedRepoMeta2RepoSummaries(ctx, repoMetaList, imageMetaMap,
-		mTypes.Filter{}, pagination.PageInput{Limit: limit, SortBy: pagination.Relevance}, nil,
-		convert.SkipQGLField{Vulnerabilities: true})
-	if err != nil {
-		return output, err
+	// Vulnerability data is not computed.
+	for _, repoMeta := range page {
+		output.Repositories = append(output.Repositories,
+			toRepositoryResult(convert.RepoMeta2RepoSummary(ctx, repoMeta, imageMetaMap)))
 	}
-
-	for _, summary := range summaries {
-		output.Repositories = append(output.Repositories, toRepositoryResult(summary))
-	}
-
-	output.Total = pageInfo.TotalCount
-	output.Truncated = pageInfo.TotalCount > len(output.Repositories)
 
 	return output, nil
 }
@@ -196,7 +216,7 @@ func getImage(ctx context.Context, env *toolEnv, input GetImageInput) (GetImageO
 		return GetImageOutput{}, imageNotFound(input.Image)
 	}
 
-	return toGetImageOutput(summaries[0]), nil
+	return toGetImageOutput(summaries[0], env.limits.maxResults), nil
 }
 
 func listReferrers(ctx context.Context, env *toolEnv, input ListReferrersInput) (ListReferrersOutput, error) {

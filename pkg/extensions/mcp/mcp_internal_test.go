@@ -10,6 +10,7 @@ import (
 	"time"
 
 	godigest "github.com/opencontainers/go-digest"
+	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	. "github.com/smartystreets/goconvey/convey"
 
@@ -144,7 +145,9 @@ func TestSanitize(t *testing.T) {
 	Convey("Helpers tolerate missing values", t, func() {
 		So(parseSize(nil), ShouldEqual, 0)
 		So(platformString(nil), ShouldEqual, "")
-		So(toSignatureResults(nil), ShouldBeEmpty)
+		signatures, truncated := toSignatureResults(nil, 1)
+		So(signatures, ShouldBeEmpty)
+		So(truncated, ShouldBeFalse)
 	})
 }
 
@@ -346,6 +349,128 @@ func TestTools(t *testing.T) {
 		_, err = listReferrers(ctx, &failing, ListReferrersInput{Image: "team/api:1.5"})
 		So(err, ShouldEqual, errTestMetaDB)
 	})
+
+	Convey("An image with an inconsistent history is still described", t, func() {
+		// Two history entries that create layers, but only one layer: the search converter
+		// reports this as a GraphQL error, which needs a GraphQL response context.
+		badHistory := CreateImageWith().RandomLayers(1, 10).ImageConfig(ispec.Image{
+			Platform: ispec.Platform{OS: "linux", Architecture: "amd64"},
+			History:  []ispec.History{{CreatedBy: "first"}, {CreatedBy: "second"}},
+		}).Build()
+
+		badEnv := *env
+		badEnv.metaDB = mocks.MetaDBMock{
+			GetRepoMetaFn: metaDB.GetRepoMetaFn,
+			FilterImageMetaFn: func(ctx context.Context, digests []string) (map[string]mTypes.ImageMeta, error) {
+				return map[string]mTypes.ImageMeta{digest: badHistory.AsImageMeta()}, nil
+			},
+		}
+
+		result, err := callTool(&badEnv, GetImageTool, map[string]any{"image": "team/api:1.5"})
+		So(err, ShouldBeNil)
+		So(result.IsError, ShouldBeFalse)
+	})
+
+	Convey("A call that exceeds the timeout fails", t, func() {
+		slowEnv := *env
+		slowEnv.limits.callTimeout = time.Millisecond
+		slowEnv.metaDB = mocks.MetaDBMock{
+			SearchReposFn: func(ctx context.Context, searchText string) ([]mTypes.RepoMeta, error) {
+				time.Sleep(20 * time.Millisecond)
+
+				return []mTypes.RepoMeta{}, nil
+			},
+		}
+
+		result, err := callTool(&slowEnv, SearchImagesTool, map[string]any{"query": "api"})
+		So(err, ShouldBeNil)
+		So(result.IsError, ShouldBeTrue)
+		So(result.Content[0].(*gomcp.TextContent).Text, ShouldContainSubstring, "limits.callTimeout")
+	})
+}
+
+// callTool calls one tool through an MCP client connected in memory to a server with every tool.
+func callTool(env *toolEnv, name string, arguments map[string]any) (*gomcp.CallToolResult, error) {
+	ctx := context.Background()
+
+	server := gomcp.NewServer(&gomcp.Implementation{Name: "test-server"}, nil)
+	registerTools(server, env, ToolNames())
+
+	serverTransport, clientTransport := gomcp.NewInMemoryTransports()
+
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	defer serverSession.Close()
+
+	client := gomcp.NewClient(&gomcp.Implementation{Name: "test-client"}, nil)
+
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	defer session.Close()
+
+	return session.CallTool(ctx, &gomcp.CallToolParams{Name: name, Arguments: arguments})
+}
+
+func TestSearchPaging(t *testing.T) {
+	Convey("The page is selected by relevance and name before image metadata is loaded", t, func() {
+		repoMetaList := []mTypes.RepoMeta{}
+		images := map[string]mTypes.ImageMeta{}
+
+		for _, repo := range []struct {
+			name string
+			rank int
+		}{{"team/b", 2}, {"team/c", 0}, {"team/a", 0}} {
+			image := CreateRandomImage()
+			images[image.DigestStr()] = image.AsImageMeta()
+
+			repoMetaList = append(repoMetaList, mTypes.RepoMeta{
+				Name: repo.name,
+				Rank: repo.rank,
+				Tags: map[mTypes.Tag]mTypes.Descriptor{
+					"latest": {Digest: image.DigestStr(), MediaType: ispec.MediaTypeImageManifest},
+				},
+				LastUpdatedImage: &mTypes.LastUpdatedImage{
+					Descriptor: mTypes.Descriptor{Digest: image.DigestStr(), MediaType: ispec.MediaTypeImageManifest},
+					Tag:        "latest",
+				},
+			})
+		}
+
+		var requested []string
+
+		env := &toolEnv{
+			metaDB: mocks.MetaDBMock{
+				SearchReposFn: func(ctx context.Context, searchText string) ([]mTypes.RepoMeta, error) {
+					return repoMetaList, nil
+				},
+				FilterImageMetaFn: func(ctx context.Context, digests []string) (map[string]mTypes.ImageMeta, error) {
+					requested = digests
+
+					return images, nil
+				},
+			},
+			uac:    newUser("alice"),
+			limits: limits{maxResults: 2, callTimeout: time.Second},
+			log:    log.NewTestLogger(),
+		}
+
+		output, err := searchImages(env.uac.DeriveContext(context.Background()), env,
+			SearchImagesInput{Query: "team", Limit: 2})
+		So(err, ShouldBeNil)
+		So(output.Total, ShouldEqual, 3)
+		So(output.Truncated, ShouldBeTrue)
+		So(output.Repositories, ShouldHaveLength, 2)
+		So(output.Repositories[0].Name, ShouldEqual, "team/a")
+		So(output.Repositories[1].Name, ShouldEqual, "team/c")
+		So(output.Repositories[0].NewestImage, ShouldNotBeNil)
+		So(requested, ShouldHaveLength, 2)
+	})
 }
 
 // failingWriter is a ResponseWriter whose body writes always fail.
@@ -399,12 +524,54 @@ func TestResults(t *testing.T) {
 				nil,
 			},
 			Manifests: []*gql_generated.ManifestSummary{{Digest: &digest}, nil},
-		})
+		}, DefaultMaxResults)
 		So(result.Digest, ShouldEqual, digest)
 		So(result.About.Description, ShouldEqual, "line")
 		So(result.Signatures, ShouldResemble, []SignatureResult{{Tool: tool, Trusted: true, Signer: signer}})
 		So(result.Manifests, ShouldHaveLength, 1)
 		So(result.Manifests[0].Signatures, ShouldBeEmpty)
+		So(result.TotalManifests, ShouldEqual, 1)
+		So(result.Truncated, ShouldBeFalse)
+		So(result.Signed, ShouldBeFalse)
+	})
+
+	Convey("An index is signed when any of its manifests is signed", t, func() {
+		signed, unsigned := true, false
+
+		result := toGetImageOutput(&gql_generated.ImageSummary{
+			IsSigned:  &unsigned,
+			Manifests: []*gql_generated.ManifestSummary{{IsSigned: &unsigned}, {IsSigned: &signed}},
+		}, DefaultMaxResults)
+		So(result.Signed, ShouldBeTrue)
+		So(result.Manifests[0].Signed, ShouldBeFalse)
+		So(result.Manifests[1].Signed, ShouldBeTrue)
+	})
+
+	Convey("Manifests and signatures are cut to maxResults", t, func() {
+		tool, signed := "cosign", true
+		signatures := []*gql_generated.SignatureSummary{{Tool: &tool}, {Tool: &tool}}
+
+		result := toGetImageOutput(&gql_generated.ImageSummary{
+			SignatureInfo: signatures,
+			Manifests: []*gql_generated.ManifestSummary{
+				{SignatureInfo: signatures},
+				{},
+				{IsSigned: &signed},
+			},
+		}, 1)
+		So(result.TotalManifests, ShouldEqual, 3)
+		So(result.Manifests, ShouldHaveLength, 1)
+		So(result.Signatures, ShouldHaveLength, 1)
+		So(result.Manifests[0].Signatures, ShouldHaveLength, 1)
+		So(result.Truncated, ShouldBeTrue)
+		// Manifests that are left out still count for the image-level flag.
+		So(result.Signed, ShouldBeTrue)
+
+		result = toGetImageOutput(&gql_generated.ImageSummary{
+			Manifests: []*gql_generated.ManifestSummary{{SignatureInfo: signatures}},
+		}, 1)
+		So(result.Manifests, ShouldHaveLength, 1)
+		So(result.Truncated, ShouldBeTrue)
 	})
 
 	Convey("Caller names", t, func() {
