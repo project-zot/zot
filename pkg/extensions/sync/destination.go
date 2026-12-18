@@ -65,9 +65,11 @@ func (registry *DestinationRegistry) CanSkipImage(repo, tag string, digest godig
 	// check image already synced
 	imageStore := registry.storeController.GetImageStore(repo)
 
-	_, localImageManifestDigest, _, err := imageStore.GetImageManifest(repo, tag)
+	manifestContent, localImageManifestDigest, mediaType, err := imageStore.GetImageManifest(repo, tag)
 	if err != nil {
-		if errors.Is(err, zerr.ErrRepoNotFound) || errors.Is(err, zerr.ErrManifestNotFound) {
+		// A damaged local layout is a cache miss: the upstream can supply the content again.
+		if errors.Is(err, zerr.ErrRepoNotFound) || errors.Is(err, zerr.ErrManifestNotFound) ||
+			errors.Is(err, zerr.ErrRepoBadVersion) {
 			return false, nil
 		}
 
@@ -86,11 +88,92 @@ func (registry *DestinationRegistry) CanSkipImage(repo, tag string, digest godig
 		return false, nil
 	}
 
+	// The manifest digest can still match upstream while its config or layers are damaged.
+	present, err := localImageContentPresent(imageStore, repo, manifestContent, mediaType)
+	if err != nil {
+		registry.log.Error().Str("errorType", common.TypeOf(err)).Str("repo", repo).Str("reference", tag).
+			Err(err).Msg("couldn't check local image content")
+
+		return false, err
+	}
+
+	if !present {
+		registry.log.Info().Str("repo", repo).Str("reference", tag).
+			Msg("local image content is damaged, syncing again")
+
+		return false, nil
+	}
+
+	return true, nil
+}
+
+// localImageContentPresent reports whether the config and layers referenced by a locally stored
+// image manifest are complete. Sparse indexes legitimately omit children, so only direct image
+// manifests are checked. A missing or wrong-size blob is a cache miss, not a storage failure.
+func localImageContentPresent(imageStore storageTypes.ImageStore, repo string, manifestContent []byte,
+	mediaType string,
+) (bool, error) {
+	switch mediaType {
+	case ispec.MediaTypeImageManifest, mediatype.Docker2Manifest:
+	default:
+		return true, nil
+	}
+
+	var manifest ispec.Manifest
+	if err := json.Unmarshal(manifestContent, &manifest); err != nil {
+		// The manifest blob itself is unreadable, so the local content cannot be served.
+		return false, nil
+	}
+
+	blobs := make([]ispec.Descriptor, 0, len(manifest.Layers)+1)
+	blobs = append(blobs, manifest.Config)
+	blobs = append(blobs, manifest.Layers...)
+
+	for _, blob := range blobs {
+		if storageCommon.IsNonDistributable(blob.MediaType) {
+			continue
+		}
+
+		found, _, err := imageStore.CheckBlobWithSize(context.Background(), repo, blob.Digest, blob.Size)
+		if err != nil {
+			if errors.Is(err, zerr.ErrBlobNotFound) {
+				return false, nil
+			}
+
+			return false, err
+		}
+
+		if !found {
+			return false, nil
+		}
+	}
+
 	return true, nil
 }
 
 func (registry *DestinationRegistry) GetImageReference(repo, reference string) (ref.Ref, error) {
 	return registry.tempStorage.GetImageReference(repo, reference)
+}
+
+// repairLocalRepoIndex replaces an unreadable repo index with an empty one. The local content is
+// unusable either way, and the sync about to commit can rebuild it from upstream.
+func (registry *DestinationRegistry) repairLocalRepoIndex(repo string) error {
+	imageStore := registry.storeController.GetImageStore(repo)
+
+	return imageStore.WithRepoLock(repo, func() error {
+		_, err := storageCommon.GetIndex(imageStore, repo, registry.log)
+		if err == nil || errors.Is(err, zerr.ErrRepoNotFound) {
+			return nil
+		}
+
+		if !errors.Is(err, zerr.ErrRepoBadVersion) {
+			return err
+		}
+
+		registry.log.Warn().Str("repo", repo).Msg("repairing unreadable local repository index")
+
+		return imageStore.PutIndexContent(repo, ispec.Index{SchemaVersion: 2})
+	})
 }
 
 // CommitAll finalizes a syncing image.
@@ -143,6 +226,15 @@ func (registry *DestinationRegistry) CommitAll(repo string, imageReference ref.R
 		if errors.Is(err, zerr.ErrRepoNotFound) {
 			return fmt.Errorf("%w: %w", zerr.ErrRepoBadLayout, err)
 		}
+
+		return err
+	}
+
+	// A damaged local index must not block the commit; rebuild it as an empty cache and let the
+	// incoming manifests repopulate it.
+	if err := registry.repairLocalRepoIndex(repo); err != nil {
+		registry.log.Error().Str("errorType", common.TypeOf(err)).Err(err).Str("repo", repo).
+			Msg("failed to repair the local repository index")
 
 		return err
 	}
