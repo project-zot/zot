@@ -322,7 +322,10 @@ func (sm *ChunkingStreamManager) streamedBlobs(repo, reference string) []streame
 // downloadStream fetches streamed's blob from upstream and fills its stream. The caller has
 // claimed it.
 func (sm *ChunkingStreamManager) downloadStream(ctx context.Context, streamed streamedBlob, fetch BlobFetcher) error {
-	upstream, err := fetch(ctx, streamed.desc)
+	downloadCtx, cancelDownload := context.WithCancel(ctx)
+	defer cancelDownload()
+
+	upstream, err := fetch(downloadCtx, streamed.desc)
 	if err != nil {
 		if streamed.stream.FailStart(err) {
 			return err
@@ -334,12 +337,16 @@ func (sm *ChunkingStreamManager) downloadStream(ctx context.Context, streamed st
 
 	// Teardown, or the priority download, may have started the stream first.
 	if !streamed.stream.InitReader(upstream, streamed.desc) {
-		_ = upstream.Close()
+		cancelDownload()
+		closeUpstream(upstream)
 
 		return streamed.stream.Wait(ctx)
 	}
 
-	defer upstream.Close()
+	defer func() {
+		cancelDownload()
+		closeUpstream(upstream)
+	}()
 
 	// A priority download still opening this blob has lost; don't let it wait out the throttle.
 	streamed.stream.CancelPriority()
@@ -412,7 +419,7 @@ func (sm *ChunkingStreamManager) startPriorityDownload(priority *priorityFetch, 
 		sm.logger.Debug().Str("blob", streamed.desc.Digest.String()).
 			Msg("a client is waiting on the blob, downloading it with priority")
 
-		if err := sm.downloadPriorityStream(ctx, priority.fetch, streamed); err != nil {
+		if err := sm.downloadPriorityStream(ctx, cancel, priority.fetch, streamed); err != nil {
 			sm.logger.Warn().Err(err).Str("blob", streamed.desc.Digest.String()).
 				Msg("priority download of streamed blob failed")
 		}
@@ -421,8 +428,8 @@ func (sm *ChunkingStreamManager) startPriorityDownload(priority *priorityFetch, 
 
 // downloadPriorityStream fills streamed's stream from fetch, unless the sync's download started it
 // first. The caller has claimed it with ClaimPriority.
-func (sm *ChunkingStreamManager) downloadPriorityStream(ctx context.Context, fetch BlobFetcher,
-	streamed streamedBlob,
+func (sm *ChunkingStreamManager) downloadPriorityStream(ctx context.Context,
+	cancel context.CancelFunc, fetch BlobFetcher, streamed streamedBlob,
 ) error {
 	upstream, err := fetch(ctx, streamed.desc)
 	if err != nil {
@@ -431,7 +438,10 @@ func (sm *ChunkingStreamManager) downloadPriorityStream(ctx context.Context, fet
 		return err
 	}
 
-	defer upstream.Close()
+	defer func() {
+		cancel()
+		closeUpstream(upstream)
+	}()
 
 	if !streamed.stream.InitReader(upstream, streamed.desc) {
 		return nil
