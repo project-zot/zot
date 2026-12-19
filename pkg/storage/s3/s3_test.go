@@ -72,6 +72,29 @@ func emptyIndexContent() []byte {
 	return content
 }
 
+// upgradedStoreDriver reports the global blobstore upgrade as done, so that a store over a mock
+// driver opens without running it, as the tests built on these helpers expect.
+type upgradedStoreDriver struct {
+	driver.StorageDriver
+}
+
+func (d upgradedStoreDriver) Stat(ctx context.Context, statPath string) (driver.FileInfo, error) {
+	if path.Base(statPath) == storageConstants.BlobstoreMigratedMarker {
+		return driver.FileInfoInternal{FileInfoFields: driver.FileInfoFields{Path: statPath}}, nil
+	}
+
+	return d.StorageDriver.Stat(ctx, statPath)
+}
+
+// Delete drops the marker, which only this wrapper holds, as a store opened with dedupe off does.
+func (d upgradedStoreDriver) Delete(ctx context.Context, deletePath string) error {
+	if path.Base(deletePath) == storageConstants.BlobstoreMigratedMarker {
+		return nil
+	}
+
+	return d.StorageDriver.Delete(ctx, deletePath)
+}
+
 func createMockStorage(rootDir string, cacheDir string, dedupe bool, store driver.StorageDriver,
 ) storageTypes.ImageStore {
 	log := log.NewTestLogger()
@@ -89,7 +112,8 @@ func createMockStorage(rootDir string, cacheDir string, dedupe bool, store drive
 		}, log)
 	}
 
-	il := s3.NewImageStore(rootDir, cacheDir, dedupe, false, log, metrics, nil, store, cacheDriver, nil, nil)
+	il := s3.NewImageStore(rootDir, cacheDir, dedupe, false, log, metrics, nil, upgradedStoreDriver{store},
+		cacheDriver, nil, nil)
 
 	return il
 }
@@ -106,7 +130,8 @@ func createMockStorageWithMockCacheDedupe(rootDir string, dedupe bool, store dri
 	log := log.NewTestLogger()
 	metrics := monitoring.NewNopMetricServer()
 
-	il := s3.NewImageStore(rootDir, "", dedupe, false, log, metrics, nil, store, cacheDriver, nil, nil)
+	il := s3.NewImageStore(rootDir, "", dedupe, false, log, metrics, nil, upgradedStoreDriver{store}, cacheDriver,
+		nil, nil)
 
 	return il
 }
@@ -520,7 +545,9 @@ func TestNegativeCasesObjectsStorage(t *testing.T) {
 						Dedupe:        true,
 						RootDirectory: t.TempDir(),
 						StorageDriver: map[string]any{
-							"rootDir":        "/a",
+							// keep the store under testDir: rooted at the shared bucket's root, its
+							// startup blobstore upgrade would walk every other test's repos
+							"rootdirectory":  path.Join(testDir, "a"),
 							"name":           "s3",
 							"region":         s3Region,
 							"bucket":         bucket,
@@ -1166,11 +1193,14 @@ func TestS3Dedupe(t *testing.T) {
 			blobDigest2.Encoded()))
 		So(err, ShouldBeNil)
 
-		// original blob should have the real content of blob
-		So(fi1.Size(), ShouldNotEqual, fi2.Size())
-		So(fi1.Size(), ShouldBeGreaterThan, 0)
-		// deduped blob should be of size 0
+		// the content is in the global blobstore, and both repo copies are placeholders
+		So(fi1.Size(), ShouldEqual, 0)
 		So(fi2.Size(), ShouldEqual, 0)
+
+		fi1, err = storeDriver.Stat(context.Background(), path.Join(testDir, storageConstants.GlobalBlobsRepo,
+			"blobs", "sha256", blobDigest1.Encoded()))
+		So(err, ShouldBeNil)
+		So(fi1.Size(), ShouldBeGreaterThan, 0)
 
 		Convey("delete blobs from storage/cache should work when dedupe is true", func() {
 			So(blobDigest1, ShouldEqual, blobDigest2)
@@ -1198,7 +1228,7 @@ func TestS3Dedupe(t *testing.T) {
 			So(err, ShouldBeNil)
 		})
 
-		Convey("Check that delete blobs moves the real content to the next contenders", func() {
+		Convey("Deleting one repo copy leaves the payload for the other", func() {
 			// to not trigger BlobInUse err, delete manifest first
 			err = imgStore.DeleteImageManifest(context.Background(), "dedupe1", manifestDigest.String(), false)
 			So(err, ShouldBeNil)
@@ -1206,7 +1236,6 @@ func TestS3Dedupe(t *testing.T) {
 			err = imgStore.DeleteImageManifest(context.Background(), "dedupe2", manifestDigest2.String(), false)
 			So(err, ShouldBeNil)
 
-			// if we delete blob1, the content should be moved to blob2
 			err = imgStore.DeleteBlob("dedupe1", blobDigest1)
 			So(err, ShouldBeNil)
 
@@ -1214,13 +1243,10 @@ func TestS3Dedupe(t *testing.T) {
 				blobDigest1.Encoded()))
 			So(err, ShouldNotBeNil)
 
-			fi2, err = storeDriver.Stat(context.Background(), path.Join(testDir, "dedupe2", "blobs", "sha256",
-				blobDigest2.Encoded()))
+			// the payload stays in the global blobstore, where dedupe2's placeholder reads it
+			content, err := imgStore.GetBlobContent("dedupe2", blobDigest2)
 			So(err, ShouldBeNil)
-
-			So(fi2.Size(), ShouldBeGreaterThan, 0)
-			// the second blob should now be equal to the deleted blob.
-			So(fi2.Size(), ShouldEqual, fi1.Size())
+			So(int64(len(content)), ShouldEqual, fi1.Size())
 
 			err = imgStore.DeleteBlob("dedupe2", blobDigest2)
 			So(err, ShouldBeNil)
@@ -1353,8 +1379,13 @@ func TestS3Dedupe(t *testing.T) {
 				blobDigest2.Encoded()))
 			So(err, ShouldBeNil)
 
-			// the new blob with dedupe false should be equal with the origin blob from dedupe1
-			So(fi1.Size(), ShouldEqual, fi3.Size())
+			// the new blob with dedupe false holds the content, as the global blobstore payload does
+			So(fi1.Size(), ShouldEqual, 0)
+
+			payload, err := storeDriver.Stat(context.Background(), path.Join(testDir, storageConstants.GlobalBlobsRepo,
+				"blobs", "sha256", blobDigest1.Encoded()))
+			So(err, ShouldBeNil)
+			So(payload.Size(), ShouldEqual, fi3.Size())
 
 			Convey("delete blobs from storage/cache should work when dedupe is false", func() {
 				So(blobDigest1, ShouldEqual, blobDigest2)
@@ -1596,11 +1627,14 @@ func TestS3Dedupe(t *testing.T) {
 			blobDigest2.Encoded()))
 		So(err, ShouldBeNil)
 
-		// original blob should have the real content of blob
-		So(fi1.Size(), ShouldNotEqual, fi2.Size())
-		So(fi1.Size(), ShouldBeGreaterThan, 0)
-		// deduped blob should be of size 0
+		// the content is in the global blobstore, and both repo copies are placeholders
+		So(fi1.Size(), ShouldEqual, 0)
 		So(fi2.Size(), ShouldEqual, 0)
+
+		fi1, err = storeDriver.Stat(context.Background(), path.Join(testDir, storageConstants.GlobalBlobsRepo,
+			"blobs", "sha256", blobDigest1.Encoded()))
+		So(err, ShouldBeNil)
+		So(fi1.Size(), ShouldBeGreaterThan, 0)
 
 		Convey("delete blobs from storage/cache should work when dedupe is true", func() {
 			So(blobDigest1, ShouldEqual, blobDigest2)
@@ -1709,8 +1743,7 @@ func TestS3Dedupe(t *testing.T) {
 			})
 		})
 
-		Convey("Check that delete blobs moves the real content to the next contenders", func() {
-			// if we delete blob1, the content should be moved to blob2
+		Convey("Deleting one repo copy leaves the payload for the other", func() {
 			// to not trigger BlobInUse err, delete manifest first
 			err = imgStore.DeleteImageManifest(context.Background(), "dedupe1", manifestDigest.String(), false)
 			So(err, ShouldBeNil)
@@ -1725,13 +1758,10 @@ func TestS3Dedupe(t *testing.T) {
 				blobDigest1.Encoded()))
 			So(err, ShouldNotBeNil)
 
-			fi2, err = storeDriver.Stat(context.Background(), path.Join(testDir, "dedupe2", "blobs", "sha256",
-				blobDigest2.Encoded()))
+			// the payload stays in the global blobstore, where dedupe2's placeholder reads it
+			content, err := imgStore.GetBlobContent("dedupe2", blobDigest2)
 			So(err, ShouldBeNil)
-
-			So(fi2.Size(), ShouldBeGreaterThan, 0)
-			// the second blob should now be equal to the deleted blob.
-			So(fi2.Size(), ShouldEqual, fi1.Size())
+			So(int64(len(content)), ShouldEqual, fi1.Size())
 
 			err = imgStore.DeleteBlob("dedupe2", blobDigest2)
 			So(err, ShouldBeNil)
@@ -1864,16 +1894,22 @@ func TestRebuildDedupeIndex(t *testing.T) {
 			blobDigest2.Encoded()))
 		So(err, ShouldBeNil)
 
-		// original blob should have the real content of blob
-		So(fi1.Size(), ShouldNotEqual, fi2.Size())
-		So(fi1.Size(), ShouldBeGreaterThan, 0)
-		// deduped blob should be of size 0
+		// the content is in the global blobstore, and both repo copies are placeholders
+		So(fi1.Size(), ShouldEqual, 0)
 		So(fi2.Size(), ShouldEqual, 0)
 
-		So(configFi1.Size(), ShouldNotEqual, configFi2.Size())
-		So(configFi1.Size(), ShouldBeGreaterThan, 0)
-		// deduped blob should be of size 0
+		fi1, err = storeDriver.Stat(context.Background(), path.Join(testDir, storageConstants.GlobalBlobsRepo,
+			"blobs", "sha256", blobDigest1.Encoded()))
+		So(err, ShouldBeNil)
+		So(fi1.Size(), ShouldBeGreaterThan, 0)
+
+		So(configFi1.Size(), ShouldEqual, 0)
 		So(configFi2.Size(), ShouldEqual, 0)
+
+		configFi1, err = storeDriver.Stat(context.Background(), path.Join(testDir, storageConstants.GlobalBlobsRepo,
+			"blobs", "sha256", cdigest.Encoded()))
+		So(err, ShouldBeNil)
+		So(configFi1.Size(), ShouldBeGreaterThan, 0)
 
 		Convey("Intrerrupt rebuilding and restart, checking idempotency", func() {
 			for i := range 10 {
@@ -2699,6 +2735,43 @@ func mockDedupeSizesDriver(sizes map[string]int64, emptied *[]string) *mocks.Sto
 
 			return nil
 		},
+		// the walk copies a repo origin into the global blobstore: a copy of a path's size
+		ReaderFn: func(ctx context.Context, objectPath string, offset int64) (io.ReadCloser, error) {
+			size, ok := sizes[objectPath]
+			if !ok {
+				return nil, driver.PathNotFoundError{Path: objectPath}
+			}
+
+			return io.NopCloser(bytes.NewReader(make([]byte, size-offset))), nil
+		},
+		WriterFn: func(ctx context.Context, objectPath string, isAppend bool) (driver.FileWriter, error) {
+			var written int64
+
+			return &mocks.FileWriterMock{
+				WriteFn: func(buf []byte) (int, error) {
+					written += int64(len(buf))
+
+					return len(buf), nil
+				},
+				CommitFn: func() error {
+					sizes[objectPath] = written
+
+					return nil
+				},
+			}, nil
+		},
+		// the copy is staged, then moved over the global blobstore path
+		MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
+			size, ok := sizes[sourcePath]
+			if !ok {
+				return driver.PathNotFoundError{Path: sourcePath}
+			}
+
+			sizes[destPath] = size
+			delete(sizes, sourcePath)
+
+			return nil
+		},
 	}
 }
 
@@ -2744,6 +2817,11 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 
 	const originSize int64 = 42
 
+	// with no global blobstore payload, the walk copies the content into one and links every
+	// repo copy to it, the old origin included: the content must reach the payload whole
+	globalPath := path.Join(testDir, storageConstants.GlobalBlobsRepo, "blobs",
+		validDigest.Algorithm().String(), validDigest.Encoded())
+
 	Convey("startup dedupe walk must not empty the content-bearing original", t, func() {
 		Convey("stub listed before origin, cache points at origin", func() {
 			sizes := map[string]int64{
@@ -2762,8 +2840,8 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("still replaces a second full copy with a stub", func() {
@@ -2785,10 +2863,34 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath, dupPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			So(sizes[dupPath], ShouldEqual, 0)
 			So(emptied, ShouldContain, dupPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
+		})
+
+		Convey("a failed copy into the global blobstore fails the walk and empties no copy", func() {
+			sizes := map[string]int64{
+				stubPath:   0,
+				originPath: originSize,
+			}
+			emptied := []string{}
+			driverMock := mockDedupeSizesDriver(sizes, &emptied)
+			driverMock.WriterFn = func(ctx context.Context, objectPath string, isAppend bool) (driver.FileWriter, error) {
+				return &mocks.FileWriterMock{CommitFn: func() error { return errS3 }}, nil
+			}
+
+			imgStore := createMockStorageWithMockCache(testDir, driverMock, &mocks.CacheMock{
+				GetBlobFn: func(digest godigest.Digest) (string, error) {
+					return originPath, nil
+				},
+			})
+
+			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
+				[]string{stubPath, originPath})
+			So(err, ShouldNotBeNil)
+			So(sizes[originPath], ShouldEqual, originSize)
+			So(emptied, ShouldBeEmpty)
 		})
 
 		Convey("full copy between stub and cached origin does not empty the origin", func() {
@@ -2810,10 +2912,10 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, midPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			So(sizes[midPath], ShouldEqual, 0)
 			So(emptied, ShouldContain, midPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("non-PathNotFound stat error on cached origin fails the rebuild", func() {
@@ -2969,10 +3071,11 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(deleteCalls, ShouldEqual, 1)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			// one to drop the missing origin, one to move the origin record to the payload
+			So(deleteCalls, ShouldEqual, 2)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("PathNotFound on cached origin validation falls through to disk search", func() {
@@ -3005,8 +3108,8 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("remote rebuild does not rewrite existing stubs", func() {
@@ -3026,10 +3129,10 @@ func TestDedupeBlobsPreservesOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
+			So(sizes[globalPath], ShouldEqual, originSize)
 			// Size-0 remote stubs are already placeholders; rebuild only repairs cache.
 			So(emptied, ShouldNotContain, stubPath)
-			So(emptied, ShouldNotContain, originPath)
+			So(emptied, ShouldNotContain, globalPath)
 		})
 
 		Convey("genuine empty-content digest origin is kept", func() {
@@ -3133,6 +3236,11 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 
 	const originSize int64 = 42
 
+	// with no global blobstore payload, the walk copies the content into one and links every
+	// repo copy to it, the old origin included: the content must reach the payload whole
+	globalPath := path.Join(testDir, storageConstants.GlobalBlobsRepo, "blobs",
+		validDigest.Algorithm().String(), validDigest.Encoded())
+
 	Convey("dedupe rebuild repairs stale cache origin metadata", t, func() {
 		Convey("stub listed before origin, stale cache points at stub", func() {
 			sizes := map[string]int64{
@@ -3148,9 +3256,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("origin listed before stub still repairs stale cache origin", func() {
@@ -3167,9 +3275,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{originPath, stubPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
-			So(cachedOrigin, ShouldEqual, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
+			So(cachedOrigin, ShouldEqual, globalPath)
 		})
 
 		Convey("cache backend errors during origin repair are not treated as misses", func() {
@@ -3212,7 +3320,7 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 				originPath: originSize,
 			}
 			emptied := []string{}
-			deleteCalls := 0
+			deleted := []string{}
 
 			imgStore := createMockStorageWithMockCache(testDir, mockDedupeSizesDriver(sizes, &emptied),
 				&mocks.CacheMock{
@@ -3220,7 +3328,7 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 						return originPath, nil
 					},
 					DeleteBlobFn: func(digest godigest.Digest, objectPath string) error {
-						deleteCalls++
+						deleted = append(deleted, objectPath)
 
 						return nil
 					},
@@ -3229,8 +3337,9 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(deleteCalls, ShouldEqual, 0)
-			So(sizes[originPath], ShouldEqual, originSize)
+			// only the origin record moves, to the payload: the stub's entry stays
+			So(deleted, ShouldResemble, []string{originPath})
+			So(sizes[globalPath], ShouldEqual, originSize)
 		})
 
 		Convey("repairs cache origin when many stale entries are present", func() {
@@ -3285,10 +3394,10 @@ func TestDedupeBlobsRepairsCacheOrigin(t *testing.T) {
 			err := imgStore.RunDedupeForDigest(context.TODO(), validDigest, true,
 				[]string{stubPath, originPath})
 			So(err, ShouldBeNil)
-			So(sizes[originPath], ShouldEqual, originSize)
-			So(emptied, ShouldNotContain, originPath)
+			So(sizes[globalPath], ShouldEqual, originSize)
+			So(emptied, ShouldNotContain, globalPath)
 			So(len(cachedPaths), ShouldBeGreaterThan, 0)
-			So(cachedPaths[0], ShouldEqual, originPath)
+			So(cachedPaths[0], ShouldEqual, globalPath)
 		})
 	})
 }
@@ -4131,7 +4240,7 @@ func TestDedupeBlobOriginStatClasses(t *testing.T) {
 			UsesRelativePathsFn: func() bool { return false },
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("/uploads/src", digest, "repo-b", "/repo-b/blobs/sha256/digest")
 		So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
 		So(deleted, ShouldBeFalse)
@@ -4174,7 +4283,7 @@ func TestDedupeBlobOriginStatClasses(t *testing.T) {
 			UsesRelativePathsFn: func() bool { return false },
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("/uploads/src", digest, "repo-b", "/repo-b/blobs/sha256/digest")
 		So(err, ShouldBeNil)
 		So(deleted, ShouldBeTrue)
@@ -4182,7 +4291,51 @@ func TestDedupeBlobOriginStatClasses(t *testing.T) {
 	})
 }
 
+// withoutGlobalPayloads makes driverMock report a global blobstore copy missing until a Move puts
+// it there, as storage does before the first copy of a digest; other paths answer as before. A
+// mock that reports every path present would otherwise make each push find a payload to record.
+func withoutGlobalPayloads(driverMock *mocks.StorageDriverMock) *mocks.StorageDriverMock {
+	moved := map[string]bool{}
+	stat, move := driverMock.StatFn, driverMock.MoveFn
+
+	driverMock.StatFn = func(ctx context.Context, objectPath string) (driver.FileInfo, error) {
+		if strings.Contains(objectPath, "/"+storageConstants.GlobalBlobsRepo+"/") && !moved[objectPath] {
+			return nil, driver.PathNotFoundError{Path: objectPath}
+		}
+
+		if stat != nil {
+			return stat(ctx, objectPath)
+		}
+
+		return mocks.FileInfoFile(10), nil
+	}
+
+	driverMock.MoveFn = func(ctx context.Context, sourcePath, destPath string) error {
+		if move != nil {
+			if err := move(ctx, sourcePath, destPath); err != nil {
+				return err
+			}
+		}
+
+		moved[destPath] = true
+
+		return nil
+	}
+
+	return driverMock
+}
+
 func TestDedupeBlobRemoteCacheRace(t *testing.T) {
+	// statNoGlobalPayload reports every path present except the global blobstore's, as storage
+	// does for the first copy of a digest
+	statNoGlobalPayload := func(ctx context.Context, objectPath string) (driver.FileInfo, error) {
+		if strings.Contains(objectPath, "/"+storageConstants.GlobalBlobsRepo+"/") {
+			return nil, driver.PathNotFoundError{Path: objectPath}
+		}
+
+		return &mocks.FileInfoMock{}, nil
+	}
+
 	Convey("concurrent DeleteBlob cache miss is retried as a miss", t, func() {
 		// Scale-out Redis: two nodes Stat a phantom/stale origin, both DeleteBlob;
 		// the second DeleteBlob sees ErrCacheMiss. That must retry as a cache miss,
@@ -4198,7 +4351,7 @@ func TestDedupeBlobRemoteCacheRace(t *testing.T) {
 					return nil, driver.PathNotFoundError{Path: path}
 				}
 
-				return &mocks.FileInfoMock{}, nil
+				return statNoGlobalPayload(ctx, path)
 			},
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
 				moved = true
@@ -4227,11 +4380,13 @@ func TestDedupeBlobRemoteCacheRace(t *testing.T) {
 			UsesRelativePathsFn: func() bool { return false },
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("/uploads/src", digest, "repo-b", "/repo-b/blobs/sha256/digest")
 		So(err, ShouldBeNil)
 		So(moved, ShouldBeTrue)
-		So(putPaths, ShouldResemble, []string{"/repo-b/blobs/sha256/digest"})
+		So(putPaths, ShouldResemble, []string{
+			imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest), "/repo-b/blobs/sha256/digest",
+		})
 		So(getCalls, ShouldBeGreaterThanOrEqualTo, 2)
 	})
 
@@ -4239,6 +4394,7 @@ func TestDedupeBlobRemoteCacheRace(t *testing.T) {
 		var sequence []string
 
 		imgStore := createMockStorageWithMockCache("root", &mocks.StorageDriverMock{
+			StatFn: statNoGlobalPayload,
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
 				sequence = append(sequence, "move:"+destPath)
 
@@ -4256,19 +4412,89 @@ func TestDedupeBlobRemoteCacheRace(t *testing.T) {
 			UsesRelativePathsFn: func() bool { return false },
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 		err := imgStore.DedupeBlob("/uploads/src", digest, "repo", "/repo/blobs/sha256/digest")
 		So(err, ShouldBeNil)
+		// the payload goes to the global blobstore and is recorded before the repo copy is
 		So(sequence, ShouldResemble, []string{
-			"move:/repo/blobs/sha256/digest",
+			"move:" + globalBlobPath,
+			"put:" + globalBlobPath,
 			"put:/repo/blobs/sha256/digest",
 		})
 	})
 
-	Convey("PutBlob failure after Move still commits the upload", t, func() {
+	Convey("a payload already in the global blobstore is recorded and linked to, not moved over", t, func() {
+		var sequence []string
+
+		origin := ""
+
+		imgStore := createMockStorageWithMockCache("root", &mocks.StorageDriverMock{
+			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
+				sequence = append(sequence, "move:"+destPath)
+
+				return nil
+			},
+		}, mocks.CacheMock{
+			GetBlobFn: func(digest godigest.Digest) (string, error) {
+				if origin == "" {
+					return "", zerr.ErrCacheMiss
+				}
+
+				return origin, nil
+			},
+			PutBlobFn: func(digest godigest.Digest, path string) error {
+				sequence = append(sequence, "put:"+path)
+
+				if origin == "" {
+					origin = path
+				}
+
+				return nil
+			},
+			UsesRelativePathsFn: func() bool { return false },
+		})
+
+		digest := godigest.FromString("digest")
+		globalBlobPath := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
+		err := imgStore.DedupeBlob("/uploads/src", digest, "repo", "/repo/blobs/sha256/digest")
+		So(err, ShouldBeNil)
+		So(sequence, ShouldResemble, []string{"put:" + globalBlobPath, "put:/repo/blobs/sha256/digest"})
+	})
+
+	Convey("a push fails, moving nothing, when storage cannot say whether the payload exists", t, func() {
 		moved := false
 
 		imgStore := createMockStorageWithMockCache("root", &mocks.StorageDriverMock{
+			StatFn: func(ctx context.Context, objectPath string) (driver.FileInfo, error) {
+				if strings.Contains(objectPath, "/"+storageConstants.GlobalBlobsRepo+"/") {
+					return nil, errS3
+				}
+
+				return &mocks.FileInfoMock{}, nil
+			},
+			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
+				moved = true
+
+				return nil
+			},
+		}, mocks.CacheMock{
+			GetBlobFn: func(digest godigest.Digest) (string, error) {
+				return "", zerr.ErrCacheMiss
+			},
+			UsesRelativePathsFn: func() bool { return false },
+		})
+
+		err := imgStore.DedupeBlob("/uploads/src", godigest.FromString("digest"), "repo", "/repo/blobs/sha256/digest")
+		So(err, ShouldNotBeNil)
+		So(moved, ShouldBeFalse)
+	})
+
+	Convey("A first push whose payload cannot be recorded fails, for the client to retry", t, func() {
+		moved := false
+
+		imgStore := createMockStorageWithMockCache("root", &mocks.StorageDriverMock{
+			StatFn: statNoGlobalPayload,
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
 				moved = true
 
@@ -4284,10 +4510,32 @@ func TestDedupeBlobRemoteCacheRace(t *testing.T) {
 			UsesRelativePathsFn: func() bool { return false },
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
+		err := imgStore.DedupeBlob("/uploads/src", digest, "repo", "/repo/blobs/sha256/digest")
+		So(errors.Is(err, errCache), ShouldBeTrue)
+		So(moved, ShouldBeTrue)
+	})
+
+	Convey("Failing to record the repo copy after the commit still succeeds", t, func() {
+		imgStore := createMockStorageWithMockCache("root", &mocks.StorageDriverMock{
+			StatFn: statNoGlobalPayload,
+		}, mocks.CacheMock{
+			GetBlobFn: func(digest godigest.Digest) (string, error) {
+				return "", zerr.ErrCacheMiss
+			},
+			PutBlobFn: func(digest godigest.Digest, path string) error {
+				if path == "/repo/blobs/sha256/digest" {
+					return errCache
+				}
+
+				return nil
+			},
+			UsesRelativePathsFn: func() bool { return false },
+		})
+
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("/uploads/src", digest, "repo", "/repo/blobs/sha256/digest")
 		So(err, ShouldBeNil)
-		So(moved, ShouldBeTrue)
 	})
 }
 
@@ -4312,11 +4560,11 @@ func TestS3DedupeErr(t *testing.T) {
 		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{})
 
 		err = os.Remove(path.Join(tdir, storageConstants.BoltdbName+storageConstants.DBExtensionName))
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 
-		// Empty dst makes PutBlob fail after Move; the blob is treated as committed.
+		// an empty dst cannot own the payload, so nothing is moved
 		err := imgStore.DedupeBlob("", digest, "", "")
-		So(err, ShouldBeNil)
+		So(errors.Is(err, zerr.ErrEmptyValue), ShouldBeTrue)
 
 		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
 			MoveFn: func(ctx context.Context, sourcePath string, destPath string) error {
@@ -4348,7 +4596,7 @@ func TestS3DedupeErr(t *testing.T) {
 			},
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("", digest, "", "dst")
 		So(err, ShouldBeNil)
 
@@ -4369,9 +4617,10 @@ func TestS3DedupeErr(t *testing.T) {
 			},
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
+		// the first push gives its repo a placeholder too, so it fails like any later one
 		err := imgStore.DedupeBlob("", digest, "", "dst")
-		So(err, ShouldBeNil)
+		So(err, ShouldNotBeNil)
 
 		err = imgStore.DedupeBlob("", digest, "", "dst2")
 		So(err, ShouldNotBeNil)
@@ -4386,7 +4635,7 @@ func TestS3DedupeErr(t *testing.T) {
 			},
 		})
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("", digest, "", "dst")
 		So(err, ShouldBeNil)
 
@@ -4396,7 +4645,7 @@ func TestS3DedupeErr(t *testing.T) {
 
 	Convey("Test DedupeBlob - error on store.Delete()", t, func(c C) {
 		tdir := t.TempDir()
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorage(testDir, tdir, true, withoutGlobalPayloads(&mocks.StorageDriverMock{
 			DeleteFn: func(ctx context.Context, path string) error {
 				return errS3
 			},
@@ -4404,9 +4653,9 @@ func TestS3DedupeErr(t *testing.T) {
 			StatFn: func(ctx context.Context, path string) (driver.FileInfo, error) {
 				return driver.FileInfoInternal{FileInfoFields: driver.FileInfoFields{Path: path, Size: 10}}, nil
 			},
-		})
+		}))
 
-		digest := godigest.NewDigestFromEncoded(godigest.SHA256, "digest")
+		digest := godigest.FromString("digest")
 		err := imgStore.DedupeBlob("", digest, "", "dst")
 		So(err, ShouldBeNil)
 
@@ -4431,8 +4680,9 @@ func TestS3DedupeErr(t *testing.T) {
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256,
 			"7173b809ca12ec5dee4506cd86be934c4596dd234ee82c0662eac04a8c2c71dc")
 
+		// the placeholder write fails, so the push does too
 		err := imgStore.DedupeBlob("repo", digest, "", "dst")
-		So(err, ShouldBeNil)
+		So(err, ShouldNotBeNil)
 
 		_, _, err = imgStore.CheckBlob(context.Background(), "repo", digest)
 		So(err, ShouldNotBeNil)
@@ -4452,8 +4702,9 @@ func TestS3DedupeErr(t *testing.T) {
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256,
 			"7173b809ca12ec5dee4506cd86be934c4596dd234ee82c0662eac04a8c2c71dc")
 
+		// the placeholder write fails, so the push does too
 		err := imgStore.DedupeBlob("repo", digest, "", "dst")
-		So(err, ShouldBeNil)
+		So(err, ShouldNotBeNil)
 
 		_, _, err = imgStore.CheckBlob(context.Background(), "repo", digest)
 		So(err, ShouldNotBeNil)
@@ -4461,11 +4712,11 @@ func TestS3DedupeErr(t *testing.T) {
 
 	Convey("Test copyBlob() - error on store.Stat()", t, func(c C) {
 		tdir := t.TempDir()
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorage(testDir, tdir, true, withoutGlobalPayloads(&mocks.StorageDriverMock{
 			StatFn: func(ctx context.Context, path string) (driver.FileInfo, error) {
 				return driver.FileInfoInternal{}, errS3
 			},
-		})
+		}))
 
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256,
 			"7173b809ca12ec5dee4506cd86be934c4596dd234ee82c0662eac04a8c2c71dc")
@@ -4478,37 +4729,18 @@ func TestS3DedupeErr(t *testing.T) {
 	})
 
 	Convey("Test GetBlob() - origin gone, another copy holds the content", t, func(c C) {
-		tdir := t.TempDir()
-
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{})
-
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256,
 			"7173b809ca12ec5dee4506cd86be934c4596dd234ee82c0662eac04a8c2c71dc")
 
-		err := imgStore.DedupeBlob("/src/dst", digest, "", "/repo1/dst1")
-		So(err, ShouldBeNil)
-
-		err = imgStore.DedupeBlob("/src/dst", digest, "", "/repo2/dst2")
-		So(err, ShouldBeNil)
-
-		// copy cache db to the new imagestore
-		input, err := os.ReadFile(path.Join(tdir, storageConstants.BoltdbName+storageConstants.DBExtensionName))
-		So(err, ShouldBeNil)
-
-		tdir = t.TempDir()
-
-		//nolint:gosec // test path is tempdir-scoped
-		err = os.WriteFile(path.Join(
-			tdir,
-			storageConstants.BoltdbName+storageConstants.DBExtensionName,
-		), input, 0o600)
-		So(err, ShouldBeNil)
+		// What an earlier release left: the origin is repo1's copy and repo2's is a duplicate.
+		// Only repo2's copy holds the content once repo1's is gone.
+		origin := "/repo1/dst1"
 
 		var statsOfGoneOrigin atomic.Int32
 
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorageWithMockCache(testDir, &mocks.StorageDriverMock{
 			StatFn: func(ctx context.Context, path string) (driver.FileInfo, error) {
-				// the cache origin is gone from storage
+				// the recorded origin is gone
 				if strings.Contains(path, "repo1/dst1") {
 					statsOfGoneOrigin.Add(1)
 
@@ -4546,6 +4778,31 @@ func TestS3DedupeErr(t *testing.T) {
 
 				return io.NopCloser(strings.NewReader("")), nil
 			},
+		}, mocks.CacheMock{
+			GetBlobFn: func(digest godigest.Digest) (string, error) {
+				return origin, nil
+			},
+			GetAllBlobsFn: func(digest godigest.Digest) ([]string, error) {
+				return []string{origin, "/repo2/dst2"}, nil
+			},
+			// the missing-origin repair makes the copy with content the origin
+			ReplaceBlobFn: func(digest godigest.Digest, oldPath, newPath string) error {
+				if oldPath != origin {
+					return zerr.ErrCacheConflict
+				}
+
+				origin = newPath
+
+				return nil
+			},
+			DeleteBlobFn: func(digest godigest.Digest, path string) error {
+				if path == origin {
+					origin = "/repo2/dst2"
+				}
+
+				return nil
+			},
+			UsesRelativePathsFn: func() bool { return false },
 		})
 
 		// the read finds the origin gone, makes the copy holding the content the
@@ -4672,17 +4929,18 @@ func TestS3DedupeErr(t *testing.T) {
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256, hash)
 
 		blobPath := path.Join(testDir, "repo/blobs/sha256", hash)
+		globalBlobPath := path.Join(testDir, storageConstants.GlobalBlobsRepo, "blobs/sha256", hash)
 
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorage(testDir, tdir, true, withoutGlobalPayloads(&mocks.StorageDriverMock{
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
-				if destPath == blobPath {
+				if destPath == blobPath || destPath == globalBlobPath {
 					return nil
 				}
 
 				return errS3
 			},
 			StatFn: func(ctx context.Context, path string) (driver.FileInfo, error) {
-				if path != blobPath {
+				if path != blobPath && path != globalBlobPath {
 					// Mock driver skips formatErr; classify Missing so CheckBlob can
 					// heal from the cache. A bare/unclassified error is Transient and
 					// must not Link.
@@ -4694,7 +4952,7 @@ func TestS3DedupeErr(t *testing.T) {
 				// empty origin (lacksContent). FileInfoFile keeps IsDir false.
 				return mocks.FileInfoFile(10), nil
 			},
-		})
+		}))
 
 		err := imgStore.DedupeBlob("repo", digest, "", blobPath)
 		So(err, ShouldBeNil)
@@ -4708,11 +4966,11 @@ func TestS3DedupeErr(t *testing.T) {
 
 	Convey("Test FullBlobUpload", t, func(c C) {
 		tdir := t.TempDir()
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorage(testDir, tdir, true, withoutGlobalPayloads(&mocks.StorageDriverMock{
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
 				return errS3
 			},
-		})
+		}))
 		d := godigest.FromBytes([]byte(""))
 		_, _, err := imgStore.FullBlobUpload(context.Background(), testImage, io.NopCloser(strings.NewReader("")), d)
 		So(err, ShouldNotBeNil)
@@ -4720,11 +4978,11 @@ func TestS3DedupeErr(t *testing.T) {
 
 	Convey("Test FinishBlobUpload", t, func(c C) {
 		tdir := t.TempDir()
-		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
+		imgStore = createMockStorage(testDir, tdir, true, withoutGlobalPayloads(&mocks.StorageDriverMock{
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
 				return errS3
 			},
-		})
+		}))
 		d := godigest.FromBytes([]byte(""))
 		err := imgStore.FinishBlobUpload(testImage, "uuid", io.NopCloser(strings.NewReader("")), d)
 		So(err, ShouldNotBeNil)
@@ -4956,11 +5214,11 @@ func TestInjectDedupe(t *testing.T) {
 				return &mocks.FileInfoMock{}, driver.PathNotFoundError{Path: path}
 			},
 		})
-		err := imgStore.DedupeBlob("blob", "digest", "", "newblob")
+		err := imgStore.DedupeBlob("blob", godigest.FromString("digest"), "", "newblob")
 		So(err, ShouldBeNil)
 
 		injected := inject.InjectFailure(0)
-		err = imgStore.DedupeBlob("blob", "digest", "", "newblob")
+		err = imgStore.DedupeBlob("blob", godigest.FromString("digest"), "", "newblob")
 
 		if injected {
 			So(err, ShouldNotBeNil)
@@ -4969,7 +5227,7 @@ func TestInjectDedupe(t *testing.T) {
 		}
 
 		injected = inject.InjectFailure(1)
-		err = imgStore.DedupeBlob("blob", "digest", "", "newblob")
+		err = imgStore.DedupeBlob("blob", godigest.FromString("digest"), "", "newblob")
 
 		if injected {
 			So(err, ShouldNotBeNil)
