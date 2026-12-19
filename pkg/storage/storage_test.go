@@ -2178,7 +2178,8 @@ func TestSFTPStoreRootWiring(t *testing.T) {
 	Convey("sftp image store root is the remote path, not the local cache dir", t, func() {
 		Convey("default store", func() {
 			localCacheDir := t.TempDir()
-			server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir()})
+			remoteRoot := t.TempDir()
+			server := sftpd.Start(t, sftpd.Options{RootDir: remoteRoot})
 			host, port, err := net.SplitHostPort(server.Addr)
 			So(err, ShouldBeNil)
 
@@ -2193,7 +2194,7 @@ func TestSFTPStoreRootWiring(t *testing.T) {
 							"username":        server.Username,
 							"password":        server.Password,
 							"insecurehostkey": true,
-							"rootdirectory":   "/remote/zot",
+							"rootdirectory":   remoteRoot,
 						},
 					},
 				},
@@ -2207,7 +2208,8 @@ func TestSFTPStoreRootWiring(t *testing.T) {
 
 		Convey("subpath store", func() {
 			localCacheDir := t.TempDir()
-			server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir()})
+			remoteRoot := t.TempDir()
+			server := sftpd.Start(t, sftpd.Options{RootDir: remoteRoot})
 			host, port, err := net.SplitHostPort(server.Addr)
 			So(err, ShouldBeNil)
 
@@ -2224,7 +2226,7 @@ func TestSFTPStoreRootWiring(t *testing.T) {
 								"username":        server.Username,
 								"password":        server.Password,
 								"insecurehostkey": true,
-								"rootdirectory":   "/remote/zot-a",
+								"rootdirectory":   remoteRoot,
 							},
 						},
 					},
