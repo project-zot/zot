@@ -2245,6 +2245,50 @@ func TestStartupPrunesEmptyNamespacesRelativeRoot(t *testing.T) {
 	})
 }
 
+func TestTLSPostQuantumKeyExchange(t *testing.T) {
+	_, serverCertPath, serverKeyPath, _, _, caCertPEM := setupTestCerts(t)
+
+	caCertPool := x509.NewCertPool()
+	if !caCertPool.AppendCertsFromPEM(caCertPEM) {
+		t.Fatal("failed to load test CA certificate")
+	}
+
+	conf := config.New()
+	conf.HTTP.Port = "0"
+	conf.HTTP.TLS = &config.TLSConfig{
+		Cert: serverCertPath,
+		Key:  serverKeyPath,
+	}
+
+	ctlr := makeController(conf, t.TempDir())
+	cm := test.NewControllerManager(ctlr)
+	secureBaseURL := cm.StartAndWait()
+	defer cm.StopServer()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:          caCertPool,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+			},
+		},
+	}
+
+	resp, err := client.Get(secureBaseURL + "/v2/")
+	if err != nil {
+		t.Fatalf("failed to connect using hybrid post-quantum key exchange: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status code: got %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if resp.TLS == nil || resp.TLS.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("unexpected TLS key exchange: got %v, want %v", resp.TLS, tls.X25519MLKEM768)
+	}
+}
+
 func TestTLSWithBasicAuth(t *testing.T) {
 	Convey("Make a new controller", t, func() {
 		_, serverCertPath, serverKeyPath, _, _, caCertPEM := setupTestCerts(t)
