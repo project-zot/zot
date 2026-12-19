@@ -48,7 +48,7 @@ func (driver *Driver) RemoveEmptyDir(string) error {
 }
 
 func (driver *Driver) DirExists(path string) bool {
-	if fi, err := driver.store.Stat(context.Background(), path); err == nil && fi.IsDir() {
+	if fi, err := driver.Stat(path); err == nil && fi.IsDir() {
 		return true
 	}
 
@@ -56,7 +56,11 @@ func (driver *Driver) DirExists(path string) bool {
 }
 
 func (driver *Driver) Reader(path string, offset int64) (io.ReadCloser, error) {
-	reader, err := driver.store.Reader(context.Background(), path, offset)
+	return driver.ReaderWithContext(context.Background(), path, offset)
+}
+
+func (driver *Driver) ReaderWithContext(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	reader, err := driver.store.Reader(ctx, path, offset)
 	if err != nil {
 		return nil, driver.formatErr(err, path)
 	}
@@ -67,7 +71,10 @@ func (driver *Driver) Reader(path string, offset int64) (io.ReadCloser, error) {
 }
 
 func (driver *Driver) ReadFile(path string) ([]byte, error) {
-	content, err := driver.store.GetContent(context.Background(), path)
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
+	content, err := driver.store.GetContent(ctx, path)
 	if err != nil {
 		return nil, driver.formatErr(err, path)
 	}
@@ -76,6 +83,9 @@ func (driver *Driver) ReadFile(path string) ([]byte, error) {
 }
 
 func (driver *Driver) Delete(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
 	// Not idempotent today: PathNotFound / Missing is returned to the caller
 	// (unlike GCS/Azure). Making S3 Delete idempotent like those wrappers is a
 	// planned follow-up; local stays non-idempotent.
@@ -84,13 +94,13 @@ func (driver *Driver) Delete(path string) error {
 	if isBlobUploadPath(path) {
 		var err error
 
-		aborted, err = driver.abortExactMultipart(path)
+		aborted, err = driver.abortExactMultipart(ctx, path)
 		if err != nil {
 			return err
 		}
 	}
 
-	err := driver.formatErr(driver.store.Delete(context.Background(), path), path)
+	err := driver.formatErr(driver.store.Delete(ctx, path), path)
 	if aborted && errclass.IsStorageObjectMissing(err) {
 		return nil
 	}
@@ -107,8 +117,8 @@ func isBlobUploadPath(path string) bool {
 // abortExactMultipart cancels an in-progress multipart upload stored at path itself.
 // A directory is left alone: Delete removes the objects under that prefix.
 // A failed multipart list is returned so the object is not deleted over it.
-func (driver *Driver) abortExactMultipart(path string) (bool, error) {
-	info, err := driver.store.Stat(context.Background(), path)
+func (driver *Driver) abortExactMultipart(ctx context.Context, path string) (bool, error) {
+	info, err := driver.store.Stat(ctx, path)
 	if err != nil && !isPathNotFound(err) {
 		return false, driver.formatErr(err, path)
 	}
@@ -117,7 +127,7 @@ func (driver *Driver) abortExactMultipart(path string) (bool, error) {
 		return false, nil
 	}
 
-	writer, err := driver.store.Writer(context.Background(), path, true)
+	writer, err := driver.store.Writer(ctx, path, true)
 	if err != nil {
 		if isPathNotFound(err) || isAppendUnsupported(err) {
 			return false, nil
@@ -126,7 +136,7 @@ func (driver *Driver) abortExactMultipart(path string) (bool, error) {
 		return false, driver.formatErr(err, path)
 	}
 
-	cancelErr := writer.Cancel(context.Background())
+	cancelErr := writer.Cancel(ctx)
 	closeErr := writer.Close()
 
 	if cancelErr != nil {
@@ -158,7 +168,10 @@ func isAppendUnsupported(err error) bool {
 }
 
 func (driver *Driver) Stat(path string) (storagedriver.FileInfo, error) {
-	fileInfo, err := driver.store.Stat(context.Background(), path)
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
+	fileInfo, err := driver.store.Stat(ctx, path)
 	if err != nil {
 		return nil, driver.formatErr(err, path)
 	}
@@ -167,7 +180,12 @@ func (driver *Driver) Stat(path string) (storagedriver.FileInfo, error) {
 }
 
 func (driver *Driver) Writer(filepath string, isAppend bool) (storagedriver.FileWriter, error) {
-	writer, err := driver.store.Writer(context.Background(), filepath, isAppend)
+	return driver.WriterWithContext(context.Background(), filepath, isAppend)
+}
+
+func (driver *Driver) WriterWithContext(ctx context.Context, filepath string, isAppend bool,
+) (storagedriver.FileWriter, error) {
+	writer, err := driver.store.Writer(ctx, filepath, isAppend)
 	if err != nil {
 		return nil, driver.formatErr(err, filepath)
 	}
@@ -178,15 +196,18 @@ func (driver *Driver) Writer(filepath string, isAppend bool) (storagedriver.File
 }
 
 func (driver *Driver) WriteFile(filepath string, content []byte) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
 	if len(content) < singlePutThreshold {
-		if err := driver.store.PutContent(context.Background(), filepath, content); err != nil {
+		if err := driver.store.PutContent(ctx, filepath, content); err != nil {
 			return -1, driver.formatErr(err, filepath)
 		}
 
 		return len(content), nil
 	}
 
-	stwr, err := driver.Writer(filepath, false)
+	stwr, err := driver.WriterWithContext(ctx, filepath, false)
 	if err != nil {
 		return -1, err
 	}
@@ -198,7 +219,7 @@ func (driver *Driver) WriteFile(filepath string, content []byte) (int, error) {
 		return -1, err
 	}
 
-	if err := stwr.Commit(context.Background()); err != nil {
+	if err := stwr.Commit(ctx); err != nil {
 		_ = stwr.Close()
 
 		return -1, err
@@ -259,7 +280,10 @@ func isEOF(err error) bool {
 }
 
 func (driver *Driver) List(fullpath string) ([]string, error) {
-	list, err := driver.store.List(context.Background(), fullpath)
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
+	list, err := driver.store.List(ctx, fullpath)
 	if err != nil {
 		return nil, driver.formatErr(err, fullpath)
 	}
@@ -268,13 +292,16 @@ func (driver *Driver) List(fullpath string) ([]string, error) {
 }
 
 func (driver *Driver) Move(sourcePath string, destPath string) error {
-	return driver.formatErr(driver.store.Move(context.Background(), sourcePath, destPath), sourcePath)
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
+	return driver.formatErr(driver.store.Move(ctx, sourcePath, destPath), sourcePath)
 }
 
 func (driver *Driver) SameFile(path1, path2 string) bool {
-	fi1, _ := driver.store.Stat(context.Background(), path1)
+	fi1, _ := driver.Stat(path1)
 
-	fi2, _ := driver.store.Stat(context.Background(), path2)
+	fi2, _ := driver.Stat(path2)
 
 	if fi1 != nil && fi2 != nil {
 		if fi1.IsDir() == fi2.IsDir() &&
@@ -297,7 +324,10 @@ func (driver *Driver) Link(src, dest string) error {
 		return nil
 	}
 
-	return driver.formatErr(driver.store.PutContent(context.Background(), dest, []byte{}), dest)
+	ctx, cancel := context.WithTimeout(context.Background(), storageConstants.StorageOperationTimeout)
+	defer cancel()
+
+	return driver.formatErr(driver.store.PutContent(ctx, dest, []byte{}), dest)
 }
 
 func (driver *Driver) RedirectURL(r *http.Request, path string) (string, error) {
