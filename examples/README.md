@@ -1355,6 +1355,33 @@ Example (Workload Identity, secret-less):
     }
 ```
 
+### SFTP
+
+zot supports storing images on a remote host over SFTP. For a full example see [sftp config](config-sftp.json).
+
+The driver authenticates with `privatekey` (optionally `privatekeypassphrase`) or `password`, and verifies the host
+against `knownhosts`. `insecurehostkey` skips that check and should not be used in production. `maxthreads` caps
+concurrent SFTP sessions to the host; `iotimeout` bounds how long a caller waits for a connection.
+`redirectBlobURL` is not supported with this driver.
+
+```
+    "storage": {
+        "rootDirectory": "/var/lib/zot",  # local path used to store dedupe cache and metadata databases
+        "dedupe": true,
+        "storageDriver": {
+            "name": "sftp",
+            "host": "files.example.com",
+            "port": 22,
+            "username": "zot",
+            "privatekey": "/etc/zot/id_ed25519",
+            "knownhosts": "/etc/zot/known_hosts",
+            "rootdirectory": "/home/zot/zot-blobs",  # remote path where the OCI layout is stored
+            "maxthreads": 8,
+            "iotimeout": "60s"
+        }
+    }
+```
+
 ### S3 permissions scopes
 
 The following AWS policy is required by zot for push and pull. Make sure to replace S3_BUCKET_NAME with the name of your bucket.
