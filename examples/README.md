@@ -1361,8 +1361,9 @@ zot supports storing images on a remote host over SFTP. For a full example see [
 
 The driver authenticates with `privatekey` (optionally `privatekeypassphrase`) or `password`, and verifies the host
 against `knownhosts`. `insecurehostkey` skips that check and should not be used in production. `maxthreads` caps
-concurrent SFTP sessions to the host; `iotimeout` bounds how long a caller waits for a connection.
-`redirectBlobURL` is not supported with this driver.
+concurrent SFTP sessions to the host (minimum 2); `iotimeout` bounds how long a caller waits for a connection.
+`redirectBlobURL` is not supported with this driver. On startup the driver sets `rootdirectory` to mode 0700,
+since SFTP creates files with the server's default mode.
 
 ```
     "storage": {

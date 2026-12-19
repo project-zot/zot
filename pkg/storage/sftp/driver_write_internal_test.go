@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"testing"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
@@ -155,18 +156,25 @@ func TestDriverWrite(t *testing.T) {
 		// advertised, producing a genuine failure through the exact path
 		// PutContent drives — no reaching into PutContent's internal writer
 		// required.
-		Convey("PutContent Commit failure releases the slot and removes the destination", func() {
+		Convey("PutContent Commit failure releases the slot and keeps the existing destination", func() {
+			So(driver.PutContent(ctx, "/putcontent-commit-fails", []byte("old")), ShouldBeNil)
+
 			driver.pool.mutex.Lock()
 			driver.pool.extensions["fsync@openssh.com"] = true
 			driver.pool.mutex.Unlock()
 
-			err := driver.PutContent(ctx, "/putcontent-commit-fails", []byte("data"))
+			err := driver.PutContent(ctx, "/putcontent-commit-fails", []byte("new"))
 			So(err, ShouldNotBeNil)
 
 			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
 
-			_, statErr := os.Stat(path.Join(rootDir, "putcontent-commit-fails"))
-			So(os.IsNotExist(statErr), ShouldBeTrue)
+			content, err := os.ReadFile(path.Join(rootDir, "putcontent-commit-fails"))
+			So(err, ShouldBeNil)
+			So(string(content), ShouldEqual, "old")
+
+			matches, err := filepath.Glob(path.Join(rootDir, "putcontent-commit-fails.tmp-*"))
+			So(err, ShouldBeNil)
+			So(matches, ShouldBeEmpty)
 		})
 
 		// The opposite case: an append Commit failure must NOT remove

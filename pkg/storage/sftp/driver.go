@@ -33,7 +33,34 @@ func newDriver(cfg Config, rootDirectory string) (*Driver, error) {
 		return nil, err
 	}
 
-	return &Driver{pool: connPool, rootDirectory: path.Clean(rootDirectory)}, nil
+	driver := &Driver{pool: connPool, rootDirectory: path.Clean(rootDirectory)}
+
+	if err := driver.protectRoot(); err != nil {
+		_ = connPool.Close()
+
+		return nil, err
+	}
+
+	return driver, nil
+}
+
+// protectRoot makes the root directory owner-only before anything is written.
+// pkg/sftp opens files without a mode, so the server creates them with its
+// default (0644 under a 022 umask), and a later Chmod would leave a window
+// where another host user could open them. A 0700 root closes the path to them.
+func (d *Driver) protectRoot() error {
+	err := d.pool.withClient(context.Background(), func(client *gosftp.Client) error {
+		if mkdirErr := client.MkdirAll(d.rootDirectory); mkdirErr != nil {
+			return mkdirErr
+		}
+
+		return client.Chmod(d.rootDirectory, storageConstants.DefaultDirPerms)
+	})
+	if err != nil {
+		return fmt.Errorf("sftp: make root directory %s owner-only: %w", d.rootDirectory, err)
+	}
+
+	return nil
 }
 
 func (d *Driver) Name() string {
@@ -62,10 +89,11 @@ func (d *Driver) GetContent(ctx context.Context, subPath string) ([]byte, error)
 	return content, nil
 }
 
-// readCloser holds a pooled connection for the life of a stream. It embeds the
-// concrete *gosftp.File, not io.ReadCloser, so File's pipelined WriteTo stays
-// reachable by io.Copy's fast path. Close reports the underlying close error,
-// never an end-of-stream io.EOF, which release reads as a dead transport.
+// readCloser holds a pooled connection for the life of a stream. Read and
+// WriteTo both classify source errors through mapError; WriteTo delegates to
+// File's pipelined WriteTo so io.Copy keeps its fast path. Close reports the
+// underlying close error, never an end-of-stream io.EOF, which release reads
+// as a dead transport.
 type readCloser struct {
 	*gosftp.File
 
@@ -75,8 +103,7 @@ type readCloser struct {
 	closed  bool
 }
 
-// asserts the embed still promotes WriteTo, so io.Copy's fast path keeps
-// reaching it if a future edit reintroduces an interface field.
+// asserts io.Copy takes readCloser's own WriteTo, not File's raw one.
 var _ io.WriterTo = (*readCloser)(nil)
 
 func (rc *readCloser) Read(buf []byte) (int, error) {
@@ -86,6 +113,36 @@ func (rc *readCloser) Read(buf []byte) (int, error) {
 	}
 
 	return read, mapError(rc.subPath, err)
+}
+
+// WriteTo maps errors from the remote file like Read does, but passes errors
+// from dst through untouched: those are the caller's, not the storage's.
+func (rc *readCloser) WriteTo(dst io.Writer) (int64, error) {
+	tracked := &errTrackingWriter{Writer: dst}
+
+	written, err := rc.File.WriteTo(tracked)
+	if err == nil || tracked.err != nil {
+		return written, err
+	}
+
+	return written, mapError(rc.subPath, err)
+}
+
+// errTrackingWriter remembers the last error its Writer returned, so WriteTo
+// can tell a destination failure from a source one.
+type errTrackingWriter struct {
+	io.Writer
+
+	err error
+}
+
+func (tw *errTrackingWriter) Write(buf []byte) (int, error) {
+	written, err := tw.Writer.Write(buf)
+	if err != nil {
+		tw.err = err
+	}
+
+	return written, err
 }
 
 func (rc *readCloser) Close() error {
@@ -204,7 +261,26 @@ func (d *Driver) List(ctx context.Context, subPath string) ([]string, error) {
 	return children, nil
 }
 
+// PutContent writes to a staging file beside subPath and moves it into place,
+// so a failed write or commit never truncates or removes the existing content,
+// such as a repository's live index.json.
 func (d *Driver) PutContent(ctx context.Context, subPath string, content []byte) error {
+	stagingPath := subPath + ".tmp-" + rand.Text()
+
+	if err := d.writeContent(ctx, stagingPath, content); err != nil {
+		return err
+	}
+
+	if err := d.Move(ctx, stagingPath, subPath); err != nil {
+		_ = d.Delete(ctx, stagingPath)
+
+		return err
+	}
+
+	return nil
+}
+
+func (d *Driver) writeContent(ctx context.Context, subPath string, content []byte) error {
 	writer, err := d.Writer(ctx, subPath, false)
 	if err != nil {
 		return err

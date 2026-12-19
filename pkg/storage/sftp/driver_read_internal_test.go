@@ -47,6 +47,12 @@ func TestDriverRead(t *testing.T) {
 		err := os.WriteFile(path.Join(rootDir, "blob"), []byte("hello world"), 0o600)
 		So(err, ShouldBeNil)
 
+		Convey("newDriver makes the root directory owner-only", func() {
+			info, err := os.Stat(rootDir)
+			So(err, ShouldBeNil)
+			So(info.Mode().Perm(), ShouldEqual, os.FileMode(0o700))
+		})
+
 		Convey("Name is sftp", func() {
 			So(driver.Name(), ShouldEqual, "sftp")
 		})
@@ -80,6 +86,33 @@ func TestDriverRead(t *testing.T) {
 
 			var invalidOffset storagedriver.InvalidOffsetError
 			So(errors.As(err, &invalidOffset), ShouldBeTrue)
+		})
+
+		// io.Copy reaches readCloser.WriteTo, not Read, so its source errors
+		// must be classified there too, while destination errors pass through.
+		Convey("io.Copy classifies source errors and passes destination errors through", func() {
+			reader, err := driver.Reader(ctx, "/blob", 0)
+			So(err, ShouldBeNil)
+
+			wrapped, ok := reader.(*readCloser)
+			So(ok, ShouldBeTrue)
+			So(wrapped.File.Close(), ShouldBeNil)
+
+			_, err = io.Copy(io.Discard, reader)
+
+			var driverErr storagedriver.Error
+			So(errors.As(err, &driverErr), ShouldBeTrue)
+
+			_ = reader.Close()
+
+			reader, err = driver.Reader(ctx, "/blob", 0)
+			So(err, ShouldBeNil)
+
+			defer reader.Close()
+
+			_, err = io.Copy(failingWriter{}, reader)
+			So(errors.Is(err, errDestinationFailed), ShouldBeTrue)
+			So(errors.As(err, &driverErr), ShouldBeFalse)
 		})
 
 		Convey("Reader releases its pool slot on success and on failure", func() {
@@ -126,3 +159,9 @@ func TestDriverRead(t *testing.T) {
 		})
 	})
 }
+
+var errDestinationFailed = errors.New("destination failed")
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errDestinationFailed }

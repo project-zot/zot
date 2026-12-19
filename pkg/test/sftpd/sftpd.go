@@ -45,7 +45,7 @@ type Server struct {
 	closeOnce sync.Once
 
 	connsMu sync.Mutex
-	conns   map[*ssh.ServerConn]struct{}
+	conns   map[net.Conn]struct{}
 	stopped bool
 }
 
@@ -85,7 +85,7 @@ func Start(tb testing.TB, opts Options) *Server {
 		Username: testUsername,
 		Password: testPassword,
 		listener: listener,
-		conns:    make(map[*ssh.ServerConn]struct{}),
+		conns:    make(map[net.Conn]struct{}),
 	}
 
 	server.waitGrp.Add(1)
@@ -115,18 +115,20 @@ func (server *Server) acceptLoop(config *ssh.ServerConfig, opts Options) {
 func (server *Server) handleConn(conn net.Conn, config *ssh.ServerConfig, opts Options) {
 	defer conn.Close()
 
+	// Tracked before the handshake, so Stop can also close a client that
+	// connected but never sent its SSH banner.
+	if !server.trackConn(conn) {
+		return
+	}
+
+	defer server.untrackConn(conn)
+
 	sshConn, channels, requests, err := ssh.NewServerConn(conn, config)
 	if err != nil {
 		return
 	}
 
 	defer sshConn.Close()
-
-	if !server.trackConn(sshConn) {
-		return
-	}
-
-	defer server.untrackConn(sshConn)
 
 	server.waitGrp.Go(func() {
 		ssh.DiscardRequests(requests)
@@ -150,10 +152,10 @@ func (server *Server) handleConn(conn net.Conn, config *ssh.ServerConfig, opts O
 	}
 }
 
-// trackConn registers sshConn so Stop can close it. It returns false if the
+// trackConn registers conn so Stop can close it. It returns false if the
 // server has already been stopped, in which case the caller should abandon
 // the connection instead of serving it.
-func (server *Server) trackConn(sshConn *ssh.ServerConn) bool {
+func (server *Server) trackConn(conn net.Conn) bool {
 	server.connsMu.Lock()
 	defer server.connsMu.Unlock()
 
@@ -161,16 +163,16 @@ func (server *Server) trackConn(sshConn *ssh.ServerConn) bool {
 		return false
 	}
 
-	server.conns[sshConn] = struct{}{}
+	server.conns[conn] = struct{}{}
 
 	return true
 }
 
-func (server *Server) untrackConn(sshConn *ssh.ServerConn) {
+func (server *Server) untrackConn(conn net.Conn) {
 	server.connsMu.Lock()
 	defer server.connsMu.Unlock()
 
-	delete(server.conns, sshConn)
+	delete(server.conns, conn)
 }
 
 func serveSubsystem(channel ssh.Channel, requests <-chan *ssh.Request, opts Options) {
@@ -216,8 +218,8 @@ func (server *Server) Stop() {
 		server.connsMu.Lock()
 		server.stopped = true
 
-		for sshConn := range server.conns {
-			_ = sshConn.Close()
+		for conn := range server.conns {
+			_ = conn.Close()
 		}
 
 		server.connsMu.Unlock()
