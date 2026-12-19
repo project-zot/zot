@@ -1462,6 +1462,9 @@ func (c *Config) UpdateReloadableConfig(newConfig *Config) {
 
 		// Update events extension
 		c.Extensions.Events = newConfig.Extensions.Events
+
+		// Update mcp extension, its handler reads the config on every request
+		c.Extensions.MCP = newConfig.Extensions.MCP
 	}
 }
 

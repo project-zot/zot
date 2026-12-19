@@ -266,4 +266,8 @@ var (
 	ErrSyncNoStreamingRegistry          = errors.New("no sync registry streams the repo")
 	ErrSyncJoinedStreamFailed           = errors.New("the streaming sync this request joined failed")
 	ErrSyncImageAlreadyLocal            = errors.New("image is already synced locally at the upstream digest")
+	ErrMCPUnknownTool                   = errors.New("unknown mcp tool")
+	ErrMCPInvalidArgument               = errors.New("invalid argument")
+	ErrMCPImageNotFound                 = errors.New("image not found or not accessible")
+	ErrMCPRepoNotFound                  = errors.New("repository not found or not accessible")
 )

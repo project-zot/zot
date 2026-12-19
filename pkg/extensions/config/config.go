@@ -24,6 +24,7 @@ type ExtensionConfig struct {
 	APIKey  *APIKeyConfig
 	Trust   *ImageTrustConfig
 	Events  *events.Config
+	MCP     *MCPConfig
 }
 
 type ImageTrustConfig struct {
@@ -101,6 +102,41 @@ type ScrubConfig struct {
 
 type UIConfig struct {
 	BaseConfig `mapstructure:",squash"`
+}
+
+// MCPConfig configures the read-only Model Context Protocol endpoint for AI agents.
+type MCPConfig struct {
+	BaseConfig `mapstructure:",squash"`
+
+	Access *MCPAccessConfig
+	Tools  *MCPToolsConfig
+	Limits *MCPLimitsConfig
+}
+
+// MCPAccessConfig restricts which identities may use the MCP endpoint. It only narrows access:
+// results are always filtered by the repository permissions of the caller.
+type MCPAccessConfig struct {
+	// AllowAnonymous admits unauthenticated callers, independent of the anonymous pull policy.
+	AllowAnonymous bool
+	// AllowedUsers and AllowedGroups, when either is set, restrict MCP to the listed identities.
+	AllowedUsers  []string
+	AllowedGroups []string
+}
+
+// MCPToolsConfig selects the tools offered to agents.
+type MCPToolsConfig struct {
+	// Allow enables tools that are disabled by default.
+	Allow []string
+	// Deny disables tools, it takes precedence over Allow.
+	Deny []string
+}
+
+// MCPLimitsConfig bounds the work a single tool call can cause.
+type MCPLimitsConfig struct {
+	// MaxResults caps the number of items one call returns.
+	MaxResults int
+	// CallTimeout caps how long one call may run.
+	CallTimeout time.Duration
 }
 
 // isSearchEnabledInternal checks if search is enabled (internal use only).
@@ -208,6 +244,24 @@ func (e *ExtensionConfig) AreUserPrefsEnabled() bool {
 	}
 
 	return e.isSearchEnabledInternal() && e.isUIEnabledInternal()
+}
+
+// IsMCPEnabled checks if the MCP endpoint is enabled in this extensions config.
+func (e *ExtensionConfig) IsMCPEnabled() bool {
+	if e == nil {
+		return false
+	}
+
+	return e.MCP != nil && e.MCP.Enable != nil && *e.MCP.Enable
+}
+
+// GetMCPConfig returns the MCP config.
+func (e *ExtensionConfig) GetMCPConfig() *MCPConfig {
+	if e == nil {
+		return nil
+	}
+
+	return e.MCP
 }
 
 // GetSearchCVEConfig returns the search CVE config.
