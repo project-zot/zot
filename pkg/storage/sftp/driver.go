@@ -48,16 +48,28 @@ func newDriver(cfg Config, rootDirectory string) (*Driver, error) {
 // pkg/sftp opens files without a mode, so the server creates them with its
 // default (0644 under a 022 umask), and a later Chmod would leave a window
 // where another host user could open them. A 0700 root closes the path to them.
+// A refused Chmod is fine when the root is already closed to group and others,
+// as when an administrator prepared it for an account that does not own it.
 func (d *Driver) protectRoot() error {
 	err := d.pool.withClient(context.Background(), func(client *gosftp.Client) error {
 		if mkdirErr := client.MkdirAll(d.rootDirectory); mkdirErr != nil {
 			return mkdirErr
 		}
 
-		return client.Chmod(d.rootDirectory, storageConstants.DefaultDirPerms)
+		chmodErr := client.Chmod(d.rootDirectory, storageConstants.DefaultDirPerms)
+		if chmodErr == nil {
+			return nil
+		}
+
+		if info, statErr := client.Stat(d.rootDirectory); statErr == nil && info.Mode().Perm()&0o077 == 0 {
+			return nil
+		}
+
+		return chmodErr
 	})
 	if err != nil {
-		return fmt.Errorf("sftp: make root directory %s owner-only: %w", d.rootDirectory, err)
+		return fmt.Errorf("sftp: make root directory %s owner-only (or point rootdirectory at a "+
+			"directory the SFTP account owns, or one with no group or other access): %w", d.rootDirectory, err)
 	}
 
 	return nil

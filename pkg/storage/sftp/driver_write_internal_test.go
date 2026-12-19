@@ -362,7 +362,9 @@ func TestResumeAfterFailedConcurrentWrite(t *testing.T) {
 
 		driver, _ := newTestDriverWithOptions(t, sftpd.Options{
 			WrapChannel: func(channel ssh.Channel) io.ReadWriteCloser {
-				return &failingWriteChannel{Channel: channel, failAt: failAt}
+				failer := &writeFailer{failAt: failAt}
+
+				return &packetRewriteChannel{Channel: channel, rewrite: failer.corruptTargetWrite}
 			},
 		})
 		ctx := context.Background()
@@ -400,18 +402,16 @@ func TestResumeAfterFailedConcurrentWrite(t *testing.T) {
 
 const sshFxpWrite = 6
 
-// failingWriteChannel frames the client's SFTP packets and corrupts the handle
-// of the first WRITE at failAt, so the server answers that packet with a
-// bad-handle error and processes every other packet normally.
-type failingWriteChannel struct {
+// packetRewriteChannel frames the client's SFTP packets and passes each body
+// through rewrite before the server reads it.
+type packetRewriteChannel struct {
 	ssh.Channel
 
-	failAt  uint64
-	failed  bool
+	rewrite func(body []byte)
 	pending []byte
 }
 
-func (c *failingWriteChannel) Read(buf []byte) (int, error) {
+func (c *packetRewriteChannel) Read(buf []byte) (int, error) {
 	if len(c.pending) == 0 {
 		var length [4]byte
 		if _, err := io.ReadFull(c.Channel, length[:]); err != nil {
@@ -423,7 +423,7 @@ func (c *failingWriteChannel) Read(buf []byte) (int, error) {
 			return 0, err
 		}
 
-		c.corruptTargetWrite(body)
+		c.rewrite(body)
 		c.pending = append(length[:], body...)
 	}
 
@@ -433,9 +433,17 @@ func (c *failingWriteChannel) Read(buf []byte) (int, error) {
 	return n, nil
 }
 
+// writeFailer corrupts the handle of the first WRITE at failAt, so the server
+// answers that packet with a bad-handle error and processes every other
+// packet normally.
+type writeFailer struct {
+	failAt uint64
+	failed bool
+}
+
 // corruptTargetWrite reads a WRITE body as type(1) id(4) handle-length(4)
 // handle offset(8) data.
-func (c *failingWriteChannel) corruptTargetWrite(body []byte) {
+func (c *writeFailer) corruptTargetWrite(body []byte) {
 	const handleStart = 9
 
 	if c.failed || len(body) < handleStart || body[0] != sshFxpWrite {
@@ -452,4 +460,44 @@ func (c *failingWriteChannel) corruptTargetWrite(body []byte) {
 	for i := handleStart; i < offsetStart; i++ {
 		body[i] = 'x'
 	}
+}
+
+const sshFxpSetstat = 9
+
+// failSetstat reads a SETSTAT body as type(1) id(4) path-length(4) path attrs
+// and turns the path relative, so it names nothing and the server rejects the
+// Chmod the way a server refusing SETSTAT on a foreign root would.
+func failSetstat(body []byte) {
+	const pathStart = 9
+
+	if len(body) > pathStart && body[0] == sshFxpSetstat {
+		body[pathStart] = 'x'
+	}
+}
+
+func TestProtectRootRefusedChmod(t *testing.T) {
+	Convey("newDriver when the server refuses to chmod the root", t, func() {
+		rootDir := t.TempDir()
+		server := sftpd.Start(t, sftpd.Options{
+			RootDir: rootDir,
+			WrapChannel: func(channel ssh.Channel) io.ReadWriteCloser {
+				return &packetRewriteChannel{Channel: channel, rewrite: failSetstat}
+			},
+		})
+
+		Convey("starts when the root is already closed to group and others", func() {
+			So(os.Chmod(rootDir, 0o700), ShouldBeNil)
+
+			driver, err := newDriver(testConfig(server), rootDir)
+			So(err, ShouldBeNil)
+			So(driver.pool.Close(), ShouldBeNil)
+		})
+
+		Convey("fails when the root is readable by others", func() {
+			So(os.Chmod(rootDir, 0o755), ShouldBeNil)
+
+			_, err := newDriver(testConfig(server), rootDir)
+			So(err, ShouldNotBeNil)
+		})
+	})
 }
