@@ -285,6 +285,21 @@ func TestDriverMutate(t *testing.T) {
 			So(visited, ShouldNotContain, "/vanish/gone/child")
 		})
 
+		Convey("Walk aborts on a walkFn PathNotFoundError inside a nested directory", func() {
+			So(driver.PutContent(ctx, "/nested/dir/file", []byte("f")), ShouldBeNil)
+
+			err := driver.Walk(ctx, "/nested", func(info storagedriver.FileInfo) error {
+				if info.Path() == "/nested/dir/file" {
+					return storagedriver.PathNotFoundError{Path: info.Path()}
+				}
+
+				return nil
+			})
+
+			var notFound storagedriver.PathNotFoundError
+			So(errors.As(err, &notFound), ShouldBeTrue)
+		})
+
 		Convey("RedirectURL returns empty so blobs are proxied", func() {
 			url, err := driver.RedirectURL(nil, "/blob")
 			So(err, ShouldBeNil)

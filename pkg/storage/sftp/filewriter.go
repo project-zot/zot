@@ -181,15 +181,15 @@ func (fw *fileWriter) flushAndSync() error {
 	return nil
 }
 
-// Commit finalises the upload, releasing the connection on failure because
-// callers like ImageStore.FinishBlobUpload abandon the writer without calling
-// Close or Cancel. release is idempotent, so a caller that does call them
-// anyway cannot double-release.
+// Commit finalises the upload. On failure it closes the writer and releases
+// the connection itself, so a caller that skips Close cannot leak the
+// connection; the Close imagestore callers still make afterwards returns
+// ErrFileAlreadyClosed.
 //
 // A non-append failure also removes the destination, which this Writer created
 // or truncated, so a partial write cannot sit at its final path looking
 // complete. An append failure must not: it holds earlier chunks of a resumable
-// upload, and DeleteBlobUpload's Cancel is what cleans those up.
+// upload, which DeleteBlobUpload removes.
 func (fw *fileWriter) Commit(_ context.Context) error {
 	if err := fw.checkWritable(); err != nil {
 		return err

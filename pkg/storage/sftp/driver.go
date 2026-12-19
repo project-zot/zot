@@ -161,11 +161,11 @@ func (rc *readCloser) Close() error {
 
 func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.ReadCloser, error) {
 	if offset < 0 {
-		return nil, storagedriver.InvalidOffsetError{
+		return nil, mapError(subPath, storagedriver.InvalidOffsetError{
 			Path:       subPath,
 			Offset:     offset,
 			DriverName: storageConstants.SFTPStorageDriverName,
-		}
+		})
 	}
 
 	pooled, err := d.pool.acquire(ctx)
@@ -518,7 +518,7 @@ func (d *Driver) Delete(ctx context.Context, subPath string) error {
 func (d *Driver) Walk(
 	ctx context.Context, subPath string, walkFn storagedriver.WalkFn, _ ...func(*storagedriver.WalkOptions),
 ) error {
-	err := d.walk(ctx, subPath, walkFn)
+	err := d.walk(ctx, subPath, walkFn, false)
 	if errors.Is(err, storagedriver.ErrFilledBuffer) {
 		return nil
 	}
@@ -529,9 +529,17 @@ func (d *Driver) Walk(
 // walk is Walk's recursive step. ErrFilledBuffer propagates like any other
 // error so no sibling anywhere in the tree is visited after it; only Walk
 // translates it back to nil, once recursion has unwound.
-func (d *Driver) walk(ctx context.Context, subPath string, walkFn storagedriver.WalkFn) error {
+//
+// mayVanish is set for a directory the parent just listed, which GC can remove
+// before its own ReadDir runs. Only that ReadDir's PathNotFound is tolerated;
+// any walkFn error other than ErrSkipDir, at any depth, aborts the walk.
+func (d *Driver) walk(ctx context.Context, subPath string, walkFn storagedriver.WalkFn, mayVanish bool) error {
 	entries, err := d.readDirSorted(ctx, subPath)
 	if err != nil {
+		if _, notFound := errors.AsType[storagedriver.PathNotFoundError](err); notFound && mayVanish {
+			return nil
+		}
+
 		return err
 	}
 
@@ -551,11 +559,7 @@ func (d *Driver) walk(ctx context.Context, subPath string, walkFn storagedriver.
 		}
 
 		if info.IsDir() {
-			// A directory just listed can vanish before its own ReadDir runs,
-			// GC racing this walk. Any other error aborts the walk.
-			var notFound storagedriver.PathNotFoundError
-
-			if err := d.walk(ctx, childPath, walkFn); err != nil && !errors.As(err, &notFound) {
+			if err := d.walk(ctx, childPath, walkFn, true); err != nil {
 				return err
 			}
 		}

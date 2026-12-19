@@ -74,8 +74,8 @@ func (a *Adapter) Stat(path string) (storagedriver.FileInfo, error) {
 	return a.store.Stat(context.Background(), path)
 }
 
-func (a *Adapter) Writer(filepath string, append bool) (storagedriver.FileWriter, error) { //nolint:predeclared
-	return a.store.Writer(context.Background(), filepath, append)
+func (a *Adapter) Writer(filepath string, isAppend bool) (storagedriver.FileWriter, error) {
+	return a.store.Writer(context.Background(), filepath, isAppend)
 }
 
 func (a *Adapter) WriteFile(filepath string, content []byte) (int, error) {

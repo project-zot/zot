@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -70,8 +71,9 @@ type conn struct {
 	sftpClient *gosftp.Client
 	stopKeep   chan struct{}
 
-	// dead is set by keepalive once the transport is gone; a connection can
-	// die between operations with nothing else around to notice.
+	// dead is set once the connection is gone, by watchSession when the SFTP
+	// session ends and by keepalive when the transport fails or hangs; a
+	// connection can die between operations with nothing else around to notice.
 	dead atomic.Bool
 
 	// released makes a second release for the same checkout a no-op.
@@ -222,13 +224,15 @@ func (p *pool) hostKeyCallback() (ssh.HostKeyCallback, error) {
 // hintKeyTypeMismatch points a key mismatch at its usual cause, known_hosts
 // holding a different key type than the server offered, rather than the MITM
 // attack the bare error reads like. KeyError.Want is non-empty only when the
-// host is recorded but no key matched, which is the case worth hinting.
+// host is recorded but no key matched. If one of those keys has the offered
+// type, the key itself changed, which is what a MITM attack looks like, so
+// that case gets no hint inviting the operator to add the new key.
 func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		err := callback(hostname, remote, key)
 
 		var keyErr *knownhosts.KeyError
-		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 {
+		if errors.As(err, &keyErr) && len(keyErr.Want) > 0 && !recordsKeyType(keyErr.Want, key) {
 			return fmt.Errorf("%w (the host may have offered a key type not recorded "+
 				"in known_hosts for it; add that key type rather than setting insecurehostkey)", err)
 		}
@@ -237,9 +241,16 @@ func hintKeyTypeMismatch(callback ssh.HostKeyCallback) ssh.HostKeyCallback {
 	}
 }
 
-// dial establishes one SSH+SFTP connection. Only the TCP connect step is
-// treated as transient; handshake failures cannot succeed on a retry with the
-// same Config, so they are wrapped in permanentDialError.
+func recordsKeyType(known []knownhosts.KnownKey, offered ssh.PublicKey) bool {
+	return offered != nil && slices.ContainsFunc(known, func(knownKey knownhosts.KnownKey) bool {
+		return knownKey.Key.Type() == offered.Type()
+	})
+}
+
+// dial establishes one SSH+SFTP connection. Transport failures are transient,
+// including a reset or EOF mid-handshake from a host shedding load (sshd's
+// MaxStartups); a rejected handshake (auth, host key) cannot succeed on a
+// retry with the same Config, so it is wrapped in permanentDialError.
 func (p *pool) dial(ctx context.Context) (*conn, error) {
 	addr := net.JoinHostPort(p.cfg.Host, strconv.Itoa(p.cfg.Port))
 
@@ -258,7 +269,12 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, addr, p.clientConfig)
 	if err != nil {
 		// ssh.NewClientConn already closes netConn on failure.
-		return nil, &permanentDialError{fmt.Errorf("sftp: handshake %s: %w", addr, err)}
+		err = fmt.Errorf("sftp: handshake %s: %w", addr, err)
+		if isConnectionError(err) {
+			return nil, err
+		}
+
+		return nil, &permanentDialError{err}
 	}
 
 	sshClient := ssh.NewClient(sshConn, chans, reqs)
@@ -288,8 +304,19 @@ func (p *pool) dial(ctx context.Context) (*conn, error) {
 	}
 
 	go newConn.keepalive()
+	go newConn.watchSession()
 
 	return newConn, nil
+}
+
+// watchSession marks the connection dead as soon as its SFTP session ends,
+// such as a server closing it while idle. keepalive would notice only at its
+// next tick, or never if the server closed just the session channel and left
+// the SSH transport up, and until then checkoutConn would hand the connection
+// out to fail the next operation.
+func (c *conn) watchSession() {
+	_ = c.sftpClient.Wait()
+	c.dead.Store(true)
 }
 
 // keepalive defeats idle-connection timeouts on shared hosts. A failed or
@@ -419,7 +446,7 @@ func (p *pool) releaseSlot() {
 }
 
 // checkoutConn reuses a live idle connection or dials a new one, discarding
-// any keepalive has marked dead. The caller must already hold a slot.
+// any marked dead. The caller must already hold a slot.
 func (p *pool) checkoutConn(ctx context.Context) (*conn, error) {
 	for {
 		select {

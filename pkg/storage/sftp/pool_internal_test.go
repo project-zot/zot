@@ -2,11 +2,13 @@ package sftp
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"net"
 	"os"
 	"path"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,6 +272,32 @@ func TestFailedAcquireReleasesSlot(t *testing.T) {
 	})
 }
 
+// TestServerClosedConnIsMarkedDead proves a connection the server closes while
+// idle is marked dead right away, so checkoutConn discards it instead of
+// handing it out until keepalive's next tick.
+func TestServerClosedConnIsMarkedDead(t *testing.T) {
+	Convey("an idle connection the server closes is marked dead without waiting for keepalive", t, func() {
+		server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir()})
+
+		pool, err := newPool(testConfig(server))
+		So(err, ShouldBeNil)
+
+		defer pool.Close()
+
+		idleConn := <-pool.idle
+		pool.idle <- idleConn
+
+		server.Stop()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for !idleConn.dead.Load() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		So(idleConn.dead.Load(), ShouldBeTrue)
+	})
+}
+
 // TestCheckoutConnEvictsDeadIdleConn proves checkoutConn never hands out an
 // idle connection keepalive has marked dead: it must discard it and dial a
 // replacement instead.
@@ -336,10 +364,44 @@ func TestNewPoolBoundsProbeDialByIOTimeout(t *testing.T) {
 	})
 }
 
-// TestHintKeyTypeMismatch covers the three outcomes hintKeyTypeMismatch must
+// TestDialRetriesHandshakeEOF proves a host that drops connections before the
+// SSH banner, as sshd does past MaxStartups, is retried like a failed TCP
+// connect rather than given up on as a rejected handshake.
+func TestDialRetriesHandshakeEOF(t *testing.T) {
+	Convey("an EOF during the handshake is retried", t, func() {
+		listener, err := new(net.ListenConfig).Listen(context.Background(), "tcp", "127.0.0.1:0")
+		So(err, ShouldBeNil)
+
+		defer listener.Close()
+
+		var accepted atomic.Int32
+
+		go func() {
+			for {
+				conn, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+
+				accepted.Add(1)
+				_ = conn.Close()
+			}
+		}()
+
+		cfg := Config{InsecureHostKey: true, Username: "user", Password: "pass", IOTimeout: time.Second}
+		cfg.Host, cfg.Port = splitHostPort(listener.Addr().String())
+
+		_, err = newPool(cfg)
+		So(err, ShouldNotBeNil)
+		So(accepted.Load() > 1, ShouldBeTrue)
+	})
+}
+
+// TestHintKeyTypeMismatch covers the outcomes hintKeyTypeMismatch must
 // distinguish: a real key-type mismatch (Want non-empty) gets the config
-// hint, an entirely unrecorded host (Want empty) is left as-is since the
-// hint would not explain it, and success passes through untouched.
+// hint, a changed key of a recorded type (a possible MITM attack) and an
+// entirely unrecorded host (Want empty) are left as-is since the hint would
+// not explain them, and success passes through untouched.
 func TestHintKeyTypeMismatch(t *testing.T) {
 	Convey("hintKeyTypeMismatch", t, func() {
 		Convey("adds a hint when known_hosts recorded a different key type", func() {
@@ -351,6 +413,15 @@ func TestHintKeyTypeMismatch(t *testing.T) {
 			err := wrapped("host", nil, nil)
 			So(errors.Is(err, mismatch), ShouldBeTrue)
 			So(err.Error(), ShouldContainSubstring, "known_hosts")
+		})
+
+		Convey("leaves a changed key of a recorded type alone", func() {
+			changed := &knownhosts.KeyError{Want: []knownhosts.KnownKey{{Key: ed25519HostKey()}}}
+			wrapped := hintKeyTypeMismatch(func(string, net.Addr, ssh.PublicKey) error {
+				return changed
+			})
+
+			So(wrapped("host", nil, ed25519HostKey()), ShouldEqual, changed)
 		})
 
 		Convey("leaves an unrecorded-host error alone", func() {
@@ -370,4 +441,14 @@ func TestHintKeyTypeMismatch(t *testing.T) {
 			So(wrapped("host", nil, nil), ShouldBeNil)
 		})
 	})
+}
+
+func ed25519HostKey() ssh.PublicKey {
+	public, _, err := ed25519.GenerateKey(nil)
+	So(err, ShouldBeNil)
+
+	key, err := ssh.NewPublicKey(public)
+	So(err, ShouldBeNil)
+
+	return key
 }

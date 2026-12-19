@@ -125,11 +125,11 @@ func TestDriverWrite(t *testing.T) {
 			So(writer.Cancel(ctx), ShouldBeNil)
 		})
 
-		// Regression for a review finding: a failed Commit must still release
-		// the pooled connection, because ImageStore.FinishBlobUpload abandons
-		// the writer on exactly that path (no Close, no Cancel). Closing the
-		// underlying file out from under Commit forces flushAndSync to fail
-		// without needing the server to reject an actual fsync.
+		// Regression for a review finding: a failed Commit must release the
+		// pooled connection itself, so a caller that never calls Close after
+		// the failure cannot leak the slot. Closing the underlying file out
+		// from under Commit forces flushAndSync to fail without needing the
+		// server to reject an actual fsync.
 		Convey("Commit failure still releases the pool slot", func() {
 			writer, err := driver.Writer(ctx, "/commit-fails", false)
 			So(err, ShouldBeNil)
