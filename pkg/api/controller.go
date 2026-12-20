@@ -248,8 +248,12 @@ func (c *Controller) Run() error {
 			tls.CurveP521,
 		}
 		if !fips140.Enabled() {
-			// X25519 is not FIPS-compliant
+			// X25519MLKEM768 is a hybrid post-quantum key exchange; X25519 is not FIPS-compliant
+			curvePreferences = append([]tls.CurveID{tls.X25519MLKEM768}, curvePreferences...)
 			curvePreferences = append(curvePreferences, tls.X25519)
+		} else {
+			// SecP256r1MLKEM768 is a hybrid post-quantum key exchange with a FIPS-compliant NIST curve
+			curvePreferences = append([]tls.CurveID{tls.SecP256r1MLKEM768}, curvePreferences...)
 		}
 
 		server.TLSConfig = &tls.Config{
