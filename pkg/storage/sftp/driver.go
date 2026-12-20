@@ -86,7 +86,7 @@ func (d *Driver) fullPath(subPath string) string {
 }
 
 func (d *Driver) GetContent(ctx context.Context, subPath string) ([]byte, error) {
-	reader, err := d.Reader(ctx, subPath, 0)
+	reader, err := d.reader(ctx, subPath, 0, false)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ func (d *Driver) GetContent(ctx context.Context, subPath string) ([]byte, error)
 	return content, nil
 }
 
-// readCloser holds a pooled connection for the life of a stream. Read and
+// readCloser holds a lease on a shared connection for the life of a stream. Read and
 // WriteTo both classify source errors through mapError; WriteTo delegates to
 // File's pipelined WriteTo so io.Copy keeps its fast path. Close reports the
 // underlying close error, never an end-of-stream io.EOF, which release reads
@@ -110,7 +110,7 @@ type readCloser struct {
 	*gosftp.File
 
 	pool    *pool
-	pooled  *conn
+	held    *lease
 	subPath string
 	closed  bool
 }
@@ -166,12 +166,20 @@ func (rc *readCloser) Close() error {
 
 	err := rc.File.Close()
 
-	rc.pool.release(rc.pooled, err)
+	rc.pool.release(rc.held, err)
 
 	return mapError(rc.subPath, err)
 }
 
+// Reader takes a stream lease: imagestore may hold it for a whole HTTP
+// request, so it counts against the per-connection stream cap.
 func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.ReadCloser, error) {
+	return d.reader(ctx, subPath, offset, true)
+}
+
+// reader with stream false takes a short lease, for reads the driver opens and
+// closes within one call, so they never wait behind stalled streams.
+func (d *Driver) reader(ctx context.Context, subPath string, offset int64, stream bool) (io.ReadCloser, error) {
 	if offset < 0 {
 		return nil, mapError(subPath, storagedriver.InvalidOffsetError{
 			Path:       subPath,
@@ -180,14 +188,14 @@ func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.R
 		})
 	}
 
-	pooled, err := d.pool.acquire(ctx)
+	held, err := d.pool.acquire(ctx, stream)
 	if err != nil {
 		return nil, mapError(subPath, err)
 	}
 
-	file, err := pooled.sftpClient.Open(d.fullPath(subPath))
+	file, err := held.client().Open(d.fullPath(subPath))
 	if err != nil {
-		d.pool.release(pooled, err)
+		d.pool.release(held, err)
 
 		return nil, mapError(subPath, err)
 	}
@@ -195,13 +203,13 @@ func (d *Driver) Reader(ctx context.Context, subPath string, offset int64) (io.R
 	if offset > 0 {
 		if _, err := file.Seek(offset, io.SeekStart); err != nil {
 			_ = file.Close()
-			d.pool.release(pooled, err)
+			d.pool.release(held, err)
 
 			return nil, mapError(subPath, err)
 		}
 	}
 
-	return &readCloser{File: file, pool: d.pool, pooled: pooled, subPath: subPath}, nil
+	return &readCloser{File: file, pool: d.pool, held: held, subPath: subPath}, nil
 }
 
 // fileInfo adapts os.FileInfo to storagedriver.FileInfo, which additionally
@@ -293,7 +301,7 @@ func (d *Driver) PutContent(ctx context.Context, subPath string, content []byte)
 }
 
 func (d *Driver) writeContent(ctx context.Context, subPath string, content []byte) error {
-	writer, err := d.Writer(ctx, subPath, false)
+	writer, err := d.writer(ctx, subPath, false, false)
 	if err != nil {
 		return err
 	}
@@ -313,10 +321,18 @@ func (d *Driver) writeContent(ctx context.Context, subPath string, content []byt
 	return writer.Close()
 }
 
+// Writer takes a stream lease, like Reader.
 func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (storagedriver.FileWriter, error) {
+	return d.writer(ctx, subPath, isAppend, true)
+}
+
+// writer with stream false takes a short lease, for PutContent's write.
+func (d *Driver) writer(
+	ctx context.Context, subPath string, isAppend, stream bool,
+) (storagedriver.FileWriter, error) {
 	fullPath := d.fullPath(subPath)
 
-	pooled, err := d.pool.acquire(ctx)
+	held, err := d.pool.acquire(ctx, stream)
 	if err != nil {
 		return nil, mapError(subPath, err)
 	}
@@ -327,16 +343,16 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 		// resurrect an unknown upload as a zero-length file. Stat rather than
 		// dropping O_CREATE, the way the local driver does, so the outcome
 		// does not depend on how a server answers a create-less open.
-		if _, err := pooled.sftpClient.Stat(fullPath); err != nil {
-			d.pool.release(pooled, err)
+		if _, err := held.client().Stat(fullPath); err != nil {
+			d.pool.release(held, err)
 
 			return nil, mapError(subPath, err)
 		}
-	} else if err := pooled.sftpClient.MkdirAll(path.Dir(fullPath)); err != nil {
+	} else if err := held.client().MkdirAll(path.Dir(fullPath)); err != nil {
 		// SFTP creates no intermediate directories. Only the non-append case
 		// needs this: an appendable file's parent already exists, and creating
 		// it here littered the remote on every unknown-upload request.
-		d.pool.release(pooled, err)
+		d.pool.release(held, err)
 
 		return nil, mapError(subPath, err)
 	}
@@ -346,9 +362,9 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 		flags |= os.O_TRUNC
 	}
 
-	file, err := pooled.sftpClient.OpenFile(fullPath, flags)
+	file, err := held.client().OpenFile(fullPath, flags)
 	if err != nil {
-		d.pool.release(pooled, err)
+		d.pool.release(held, err)
 
 		return nil, mapError(subPath, err)
 	}
@@ -358,13 +374,13 @@ func (d *Driver) Writer(ctx context.Context, subPath string, isAppend bool) (sto
 	if isAppend {
 		if offset, err = file.Seek(0, io.SeekEnd); err != nil {
 			_ = file.Close()
-			d.pool.release(pooled, err)
+			d.pool.release(held, err)
 
 			return nil, mapError(subPath, err)
 		}
 	}
 
-	return newFileWriter(file, d.pool, pooled, fullPath, subPath, isAppend, offset), nil
+	return newFileWriter(file, d.pool, held, fullPath, subPath, isAppend, offset), nil
 }
 
 const posixRenameExtension = "posix-rename@openssh.com"
@@ -448,9 +464,9 @@ func isOpUnsupported(err error) bool {
 // posix-rename@openssh.com and falls back when the server lacks it or rejects
 // the packet despite advertising it.
 //
-// All three steps share one connection: a checkout per step would make the
-// driver's hottest write path wait on the pool three times, and could abandon
-// a just-created directory when a later checkout times out. mapError runs
+// All three steps share one lease: a lease per step would make the driver's
+// hottest write path go through acquire three times, and could abandon a
+// just-created directory when a later acquire fails. mapError runs
 // outside withClient because a mapped error hides the transport failure
 // release needs to evict a dead connection.
 func (d *Driver) Move(ctx context.Context, sourcePath, destPath string) error {

@@ -111,7 +111,7 @@ func TestFactory(t *testing.T) {
 			So(err, ShouldNotBeNil)
 		})
 
-		Convey("rejects a maxthreads value large enough to be an allocation bomb", func() {
+		Convey("rejects a maxthreads value above maxThreadsLimit", func() {
 			oversized := map[string]any{
 				"host": host, "port": port,
 				"username": server.Username, "password": server.Password,

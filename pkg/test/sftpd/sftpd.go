@@ -44,9 +44,11 @@ type Server struct {
 	waitGrp   sync.WaitGroup
 	closeOnce sync.Once
 
-	connsMu sync.Mutex
-	conns   map[net.Conn]struct{}
-	stopped bool
+	connsMu  sync.Mutex
+	conns    map[net.Conn]struct{}
+	stopped  bool
+	accepted int
+	peak     int
 }
 
 // Start launches an SFTP server on a random loopback port and registers
@@ -164,8 +166,35 @@ func (server *Server) trackConn(conn net.Conn) bool {
 	}
 
 	server.conns[conn] = struct{}{}
+	server.accepted++
+	server.peak = max(server.peak, len(server.conns))
 
 	return true
+}
+
+// Accepted reports how many connections the server has accepted in total,
+// counted before the SSH handshake, so a dial the client abandons still counts.
+func (server *Server) Accepted() int {
+	server.connsMu.Lock()
+	defer server.connsMu.Unlock()
+
+	return server.accepted
+}
+
+// Conns reports how many connections are open now.
+func (server *Server) Conns() int {
+	server.connsMu.Lock()
+	defer server.connsMu.Unlock()
+
+	return len(server.conns)
+}
+
+// PeakConns reports the most connections that were ever open at once.
+func (server *Server) PeakConns() int {
+	server.connsMu.Lock()
+	defer server.connsMu.Unlock()
+
+	return server.peak
 }
 
 func (server *Server) untrackConn(conn net.Conn) {

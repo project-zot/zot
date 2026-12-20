@@ -12,12 +12,13 @@ import (
 	zerr "zotregistry.dev/zot/v2/errors"
 )
 
-// fileWriter implements storagedriver.FileWriter over an open SFTP file. The
-// connection is held for the writer's lifetime and released on Close or Cancel.
+// fileWriter implements storagedriver.FileWriter over an open SFTP file. Its
+// lease on a shared connection is held for the writer's lifetime and released
+// on Close, Cancel or a failed Commit.
 type fileWriter struct {
 	file      *gosftp.File
 	pool      *pool
-	pooled    *conn
+	held      *lease
 	buffered  *bufio.Writer
 	path      string
 	subPath   string
@@ -33,12 +34,12 @@ type fileWriter struct {
 const writeBufferSize = 1 << 20
 
 func newFileWriter(
-	file *gosftp.File, connPool *pool, pooled *conn, remotePath, subPath string, isAppend bool, size int64,
+	file *gosftp.File, connPool *pool, held *lease, remotePath, subPath string, isAppend bool, size int64,
 ) *fileWriter {
 	return &fileWriter{
 		file:     file,
 		pool:     connPool,
-		pooled:   pooled,
+		held:     held,
 		path:     remotePath,
 		subPath:  subPath,
 		isAppend: isAppend,
@@ -112,7 +113,7 @@ func (fw *fileWriter) trimAfterFailedWrite() {
 
 	fw.size = end
 	_ = fw.file.Close()
-	_ = fw.pooled.sftpClient.Truncate(fw.path, end)
+	_ = fw.held.client().Truncate(fw.path, end)
 }
 
 func (fw *fileWriter) Size() int64 {
@@ -135,7 +136,7 @@ func (fw *fileWriter) Close() error {
 
 	fw.closed = true
 
-	fw.pool.release(fw.pooled, err)
+	fw.pool.release(fw.held, err)
 
 	return mapError(fw.subPath, err)
 }
@@ -154,9 +155,9 @@ func (fw *fileWriter) Cancel(_ context.Context) error {
 
 	_ = fw.file.Close()
 
-	err := fw.pooled.sftpClient.Remove(fw.path)
+	err := fw.held.client().Remove(fw.path)
 
-	fw.pool.release(fw.pooled, err)
+	fw.pool.release(fw.held, err)
 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return mapError(fw.subPath, err)
@@ -182,8 +183,8 @@ func (fw *fileWriter) flushAndSync() error {
 }
 
 // Commit finalises the upload. On failure it closes the writer and releases
-// the connection itself, so a caller that skips Close cannot leak the
-// connection; the Close imagestore callers still make afterwards returns
+// its lease itself, so a caller that skips Close cannot leak the lease; the
+// Close imagestore callers still make afterwards returns
 // ErrFileAlreadyClosed.
 //
 // A non-append failure also removes the destination, which this Writer created
@@ -199,12 +200,12 @@ func (fw *fileWriter) Commit(_ context.Context) error {
 		_ = fw.file.Close()
 
 		if !fw.isAppend {
-			_ = fw.pooled.sftpClient.Remove(fw.path)
+			_ = fw.held.client().Remove(fw.path)
 		}
 
 		fw.closed = true
 
-		fw.pool.release(fw.pooled, err)
+		fw.pool.release(fw.held, err)
 
 		return mapError(fw.subPath, err)
 	}

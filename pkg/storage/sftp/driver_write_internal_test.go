@@ -125,12 +125,12 @@ func TestDriverWrite(t *testing.T) {
 			So(writer.Cancel(ctx), ShouldBeNil)
 		})
 
-		// Regression for a review finding: a failed Commit must release the
-		// pooled connection itself, so a caller that never calls Close after
-		// the failure cannot leak the slot. Closing the underlying file out
+		// Regression for a review finding: a failed Commit must release its
+		// lease itself, so a caller that never calls Close after the failure
+		// cannot leak it. Closing the underlying file out
 		// from under Commit forces flushAndSync to fail without needing the
 		// server to reject an actual fsync.
-		Convey("Commit failure still releases the pool slot", func() {
+		Convey("Commit failure still releases the lease", func() {
 			writer, err := driver.Writer(ctx, "/commit-fails", false)
 			So(err, ShouldBeNil)
 
@@ -142,7 +142,8 @@ func TestDriverWrite(t *testing.T) {
 			So(fw.file.Close(), ShouldBeNil)
 
 			So(writer.Commit(ctx), ShouldNotBeNil)
-			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 		})
 
 		// Regression for a review finding: the previous round's fix set
@@ -156,7 +157,7 @@ func TestDriverWrite(t *testing.T) {
 		// advertised, producing a genuine failure through the exact path
 		// PutContent drives — no reaching into PutContent's internal writer
 		// required.
-		Convey("PutContent Commit failure releases the slot and keeps the existing destination", func() {
+		Convey("PutContent Commit failure releases the lease and keeps the existing destination", func() {
 			So(driver.PutContent(ctx, "/putcontent-commit-fails", []byte("old")), ShouldBeNil)
 
 			driver.pool.mutex.Lock()
@@ -166,7 +167,8 @@ func TestDriverWrite(t *testing.T) {
 			err := driver.PutContent(ctx, "/putcontent-commit-fails", []byte("new"))
 			So(err, ShouldNotBeNil)
 
-			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 
 			content, err := os.ReadFile(path.Join(rootDir, "putcontent-commit-fails"))
 			So(err, ShouldBeNil)
@@ -203,7 +205,8 @@ func TestDriverWrite(t *testing.T) {
 			driver.pool.mutex.Unlock()
 
 			So(appender.Commit(ctx), ShouldNotBeNil)
-			So(uint64(len(driver.pool.slots)), ShouldEqual, driver.pool.cfg.MaxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 
 			content, err := driver.GetContent(ctx, "/append-commit-fails")
 			So(err, ShouldBeNil)
@@ -242,16 +245,12 @@ func TestDriverWrite(t *testing.T) {
 			So(closedFirst.Commit(ctx), ShouldEqual, zerr.ErrFileAlreadyClosed)
 		})
 
-		// MaxThreads is 2 in testConfig (see pool_test.go). Asserting
-		// len(driver.pool.slots) immediately after each loop, the way
-		// pool_test.go's TestPoolCapsConcurrentConnections does, catches a
-		// leaked slot on the spot instead of relying on a later acquire to
-		// eventually time out.
-		Convey("Writer releases its pool slot on success, cancel, and error", func() {
-			maxThreads := driver.pool.cfg.MaxThreads
-
+		// Asserting no lease is held immediately after each loop catches a
+		// leaked one on the spot; with shared connections a leak would
+		// otherwise surface only once a connection's stream cap filled up.
+		Convey("Writer releases its lease on success, cancel, and error", func() {
 			for range 3 {
-				writer, err := driver.Writer(ctx, "/slot-success", false)
+				writer, err := driver.Writer(ctx, "/lease-success", false)
 				So(err, ShouldBeNil)
 
 				_, err = writer.Write([]byte("data"))
@@ -260,10 +259,11 @@ func TestDriverWrite(t *testing.T) {
 				So(writer.Close(), ShouldBeNil)
 			}
 
-			So(uint64(len(driver.pool.slots)), ShouldEqual, maxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 
 			for range 3 {
-				writer, err := driver.Writer(ctx, "/slot-cancel", false)
+				writer, err := driver.Writer(ctx, "/lease-cancel", false)
 				So(err, ShouldBeNil)
 
 				_, err = writer.Write([]byte("data"))
@@ -271,7 +271,8 @@ func TestDriverWrite(t *testing.T) {
 				So(writer.Cancel(ctx), ShouldBeNil)
 			}
 
-			So(uint64(len(driver.pool.slots)), ShouldEqual, maxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 
 			err := driver.PutContent(ctx, "/blocker", []byte("x"))
 			So(err, ShouldBeNil)
@@ -281,7 +282,8 @@ func TestDriverWrite(t *testing.T) {
 				So(err, ShouldNotBeNil)
 			}
 
-			So(uint64(len(driver.pool.slots)), ShouldEqual, maxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 
 			err = os.Mkdir(path.Join(rootDir, "existing-dir"), 0o755)
 			So(err, ShouldBeNil)
@@ -291,7 +293,8 @@ func TestDriverWrite(t *testing.T) {
 				So(err, ShouldNotBeNil)
 			}
 
-			So(uint64(len(driver.pool.slots)), ShouldEqual, maxThreads)
+			So(driver.pool.activeLeases(), ShouldEqual, 0)
+			So(driver.pool.activeStreams(), ShouldEqual, 0)
 		})
 	})
 }

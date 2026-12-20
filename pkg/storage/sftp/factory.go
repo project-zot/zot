@@ -14,13 +14,12 @@ import (
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
 )
 
-// minThreads is 2, not 1: ImageStore.verifiedSnapshot holds a Reader open while
-// it opens a Writer, and each handle holds a pool slot, so one slot deadlocks
-// until IOTimeout. Lower values are clamped up, as GetLimitFromParameter does.
-const minThreads = uint64(2)
+// minThreads is 1: connections are shared, so one serves
+// ImageStore.verifiedSnapshot's overlapping Reader and Writer.
+const minThreads = uint64(1)
 
-// maxThreadsLimit caps maxthreads, which sizes two channels newPool allocates
-// eagerly. Well above any sshd's MaxSessions, so it constrains nothing real.
+// maxThreadsLimit caps maxthreads, the number of SSH connections to the host.
+// Far beyond what any host serves one client, so it constrains nothing real.
 const maxThreadsLimit = uint64(256)
 
 var (

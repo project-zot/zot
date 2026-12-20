@@ -1361,11 +1361,13 @@ zot supports storing images on a remote host over SFTP. For a full example see [
 
 The driver authenticates with `privatekey` (optionally `privatekeypassphrase`) or `password`, and verifies the host
 against `knownhosts`. `insecurehostkey` skips that check and should not be used in production. `maxthreads` caps
-concurrent SFTP sessions to the host (minimum 2); `iotimeout` bounds how long a caller waits for a connection.
-Each in-progress pull or push holds one session until it finishes, so set `maxthreads` to at least the number of
-concurrent transfers you expect (each is its own SSH connection, so stay within the server's connection limits).
-A stalled client holds its session until `http.readTimeout` or `http.writeTimeout` (60s by default) ends the request,
-so keep them finite if you raise them for large blobs.
+SSH connections to the host (minimum 1). Pulls, pushes and metadata operations share them, each connection carrying up
+to 16 concurrent transfers, so at most `maxthreads` x 16 transfers run at once; past that, a new transfer waits up to
+5s and then fails with a retryable error. Manifest and metadata operations never wait behind transfers. Worst-case
+read-ahead memory is `maxthreads` x 16 x 2 MiB (256 MiB at the default of 8). `iotimeout` bounds how long an operation
+waits for a new connection. A stalled client holds its transfer until `http.readTimeout` or `http.writeTimeout` (60s by
+default) ends the request: raise them as needed for large blobs, but keep them finite. Servers that cap open files per
+SFTP session below about 32 may refuse opens under load.
 `redirectBlobURL` is not supported with this driver. On startup the driver sets `rootdirectory` to mode 0700,
 since SFTP creates files with the server's default mode; it refuses to start if it cannot and the directory is open to
 group or others. Under a chroot, point `rootdirectory` at a subdirectory the SFTP account owns.
