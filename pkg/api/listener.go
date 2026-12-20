@@ -19,6 +19,14 @@ func (c *Controller) createListener(addr, port string) (net.Listener, string, er
 	}
 
 	if activated {
+		if unixAddr, ok := listener.Addr().(*net.UnixAddr); ok {
+			// A Unix socket has no port, so http.port does not apply to it.
+			c.Log.Info().Str("path", unixAddr.Name).
+				Msg("using systemd socket activation listener on a unix socket, http.port is not used")
+
+			return listener, unixAddr.String(), nil
+		}
+
 		if err := validateActivatedPort(listener, port); err != nil {
 			_ = listener.Close()
 
@@ -105,7 +113,7 @@ func (c *Controller) systemdListener() (net.Listener, bool, error) {
 	}
 
 	addr := listener.Addr()
-	if _, ok := addr.(*net.TCPAddr); !ok {
+	if !isStreamListenerAddr(addr) {
 		addrStr := ""
 		network := ""
 		if addr != nil {
@@ -120,6 +128,21 @@ func (c *Controller) systemdListener() (net.Listener, bool, error) {
 	}
 
 	return listener, true, nil
+}
+
+// isStreamListenerAddr reports whether a systemd-activated listener can serve
+// HTTP: a TCP socket (ListenStream=port or address:port) or a Unix-domain
+// stream socket (ListenStream=/path). Other Unix socket types, such as
+// SOCK_SEQPACKET, are rejected.
+func isStreamListenerAddr(addr net.Addr) bool {
+	switch addr := addr.(type) {
+	case *net.TCPAddr:
+		return true
+	case *net.UnixAddr:
+		return addr.Net == "unix"
+	default:
+		return false
+	}
 }
 
 func (c *Controller) setChosenPort(listener net.Listener, port string, systemd bool) error {
