@@ -70,6 +70,10 @@ Use `errors.Is(err, ErrCacheMiss)` directly when only a cache-row miss matters.
 
 ### Caller policy decisions
 
+For `GetRepositories`, drivers implementing `storageTypes.RepoWalker` derive inventory from the flat walk and do not
+issue per-candidate validation `List` calls. Those validation faults and Error logs are therefore not observed; Walk
+failures still fail closed, subject to confirmed-empty-root handling. Other inventory paths retain `ValidateRepo`.
+
 | Area | Missing / unavailable | Transient / Permanent |
 |------|----------------------|------------------------|
 | **ValidateManifest** (`StatBlob` on config/layers) | → `ErrBadManifest` (reject push as bad content) | Propagate unchanged (fail closed; do not claim the blob is absent). HTTP `UpdateManifest` maps Transient → 503 / Permanent → 500 **without** `DeleteImageManifest` cleanup (an existing tag must survive a storage blip on overwrite). |
