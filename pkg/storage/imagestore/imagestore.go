@@ -1340,8 +1340,12 @@ func (is *ImageStore) deleteImageManifest(ctx context.Context, repo, reference s
 		return err
 	}
 
-	if _, err := is.storeDriver.WriteFile(file, buf); err != nil {
-		is.log.Debug().Str("reference", reference).Str("repository", repo).Msg("failed to update index.json")
+	// Staged, then moved into place, as PutIndexContent does: on drivers whose overwrite is not
+	// atomic, such as Azure's delete-then-append, a failed write would otherwise leave index.json
+	// truncated or gone, losing every tag of the repo rather than just this delete.
+	if err := is.writeFileViaStaging(repo, file, buf); err != nil {
+		is.log.Debug().Err(err).Str("reference", reference).Str("repository", repo).
+			Msg("failed to update index.json")
 
 		return err
 	}
