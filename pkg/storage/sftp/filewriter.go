@@ -120,7 +120,7 @@ func (fw *fileWriter) Size() int64 {
 	return fw.size
 }
 
-// Close flushes, closes the file, and releases the connection exactly once.
+// Close flushes, closes the file, and releases the lease exactly once.
 // Cancel also sets closed, so a Cancel then Close cannot release twice.
 func (fw *fileWriter) Close() error {
 	if fw.closed {
@@ -141,7 +141,7 @@ func (fw *fileWriter) Close() error {
 	return mapError(fw.subPath, err)
 }
 
-// Cancel discards the partial upload and releases the connection exactly once.
+// Cancel discards the partial upload and releases the lease exactly once.
 // A file that never reached the remote is not an error. Test against
 // fs.ErrNotExist, what pkg/sftp normalises a missing file to, and not
 // gosftp.ErrSSHFxNoSuchFile, which has no Is/Unwrap and never matches.

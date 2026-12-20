@@ -136,6 +136,13 @@ func (p *pool) dialingCount() int {
 	return p.dialing
 }
 
+func (p *pool) parkedCount() int {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	return p.parked
+}
+
 func (p *pool) liveConns() []*conn {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -302,10 +309,12 @@ func TestStreamCap(t *testing.T) {
 				done <- result{got, acquireErr}
 			}()
 
+			So(waitFor(func() bool { return pool.parkedCount() == 1 }), ShouldBeTrue)
+
 			select {
 			case <-done:
 				t.Fatal("second stream did not wait for the cap")
-			case <-time.After(50 * time.Millisecond):
+			default:
 			}
 
 			pool.release(first, nil)
@@ -575,6 +584,41 @@ func TestGrowthDialCooldown(t *testing.T) {
 	})
 }
 
+// TestGrowthDialSpendingCtxStillShares proves an acquire whose growth dial
+// uses up its ctx still shares a live connection instead of timing out.
+func TestGrowthDialSpendingCtxStillShares(t *testing.T) {
+	Convey("a growth dial that outlasts the caller's ctx falls back to sharing", t, func() {
+		gate := make(chan struct{})
+		server := sftpd.Start(t, sftpd.Options{RootDir: t.TempDir(), WrapChannel: gatedSessions(gate, nil)})
+
+		var gateOnce sync.Once
+
+		openGate := func() { gateOnce.Do(func() { close(gate) }) }
+		defer openGate()
+
+		cfg := testConfig(server)
+		cfg.MaxThreads = 2
+
+		pool, err := newPool(cfg)
+		So(err, ShouldBeNil)
+
+		defer pool.Close()
+
+		busy, err := pool.acquire(context.Background(), false)
+		So(err, ShouldBeNil)
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+
+		shared, err := pool.acquire(shortCtx, false)
+		So(err, ShouldBeNil)
+		So(shared.conn == busy.conn, ShouldBeTrue)
+
+		pool.release(shared, nil)
+		pool.release(busy, nil)
+	})
+}
+
 // TestRecoveryIsNotCooledDown proves a failed recovery dial never delays the
 // next one: the first acquire after the host returns reconnects.
 func TestRecoveryIsNotCooledDown(t *testing.T) {
@@ -651,9 +695,7 @@ func TestSingleRedialer(t *testing.T) {
 			}
 
 			So(waitFor(func() bool { return server.Accepted() == before+1 }), ShouldBeTrue)
-
-			// Give the other acquirers time to park behind the gated dial.
-			time.Sleep(200 * time.Millisecond)
+			So(waitFor(func() bool { return pool.parkedCount() == acquirers-1 }), ShouldBeTrue)
 			openGate()
 
 			for range acquirers {
@@ -696,7 +738,7 @@ func TestCloseWakesWaiters(t *testing.T) {
 				done <- acquireErr
 			}()
 
-			time.Sleep(50 * time.Millisecond)
+			So(waitFor(func() bool { return pool.parkedCount() == 1 }), ShouldBeTrue)
 			So(pool.Close(), ShouldBeNil)
 
 			select {

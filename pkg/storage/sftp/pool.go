@@ -147,8 +147,10 @@ type pool struct {
 	replaceErr error
 	replaceGen uint64
 
-	// changed is closed and replaced on every state change acquire waits on.
+	// changed is closed and replaced on every state change acquire waits on;
+	// parked counts the acquires waiting on it.
 	changed chan struct{}
+	parked  int
 	closed  bool
 
 	// Fields, not constants, so tests can shrink them.
@@ -480,6 +482,8 @@ func isConnectionError(err error) bool {
 // acquire leases a connection, sharing one when no dial is due. It waits
 // only for a stream at the stream cap (at most streamWait), or while another
 // acquire redials after every connection died, and is bounded by IOTimeout.
+// It also blocks for up to growDialTimeout while it dials an extra connection,
+// which it does whenever the least-loaded one is busy and there is room.
 // Each acquire dials at most once. On success the caller must pass the lease
 // to release exactly once; on error nothing is held.
 func (p *pool) acquire(ctx context.Context, stream bool) (*lease, error) {
@@ -500,7 +504,9 @@ func (p *pool) acquire(ctx context.Context, stream bool) (*lease, error) {
 	}()
 
 	for {
-		if ctx.Err() != nil {
+		// After a failed growth dial, one more pass may still share a live
+		// connection even if that dial spent the rest of ctx.
+		if ctx.Err() != nil && dialErr == nil {
 			return nil, errAcquireTimeout
 		}
 
@@ -533,10 +539,7 @@ func (p *pool) acquire(ctx context.Context, stream bool) (*lease, error) {
 					parkedOnRedial, parkedGen = true, p.replaceGen
 				}
 
-				changed := p.changed
-				p.mutex.Unlock()
-
-				if err := waitChange(ctx, changed, nil); err != nil {
+				if err := p.park(ctx, nil); err != nil {
 					return nil, err
 				}
 
@@ -571,9 +574,6 @@ func (p *pool) acquire(ctx context.Context, stream bool) (*lease, error) {
 		}
 
 		// Every live connection is at the stream cap, or dying.
-		changed := p.changed
-		p.mutex.Unlock()
-
 		if stream && streamTimer == nil {
 			streamTimer = time.NewTimer(p.streamWait)
 		}
@@ -583,7 +583,7 @@ func (p *pool) acquire(ctx context.Context, stream bool) (*lease, error) {
 			streamDeadline = streamTimer.C
 		}
 
-		if err := waitChange(ctx, changed, streamDeadline); err != nil {
+		if err := p.park(ctx, streamDeadline); err != nil {
 			return nil, err
 		}
 	}
@@ -618,10 +618,15 @@ func (p *pool) dialAndLease(ctx context.Context, stream, replacement bool) (*lea
 		refused, err = dialed, errConnClosedEarly
 	}
 
-	if replacement {
+	// A caller's own cancellation says nothing about the host: parked acquires
+	// then redial themselves, and growth is not cooled down.
+	callerCancelled := errors.Is(ctx.Err(), context.Canceled)
+
+	switch {
+	case replacement && !callerCancelled:
 		p.replaceErr = err
 		p.replaceGen++
-	} else if ctx.Err() == nil {
+	case !replacement && !callerCancelled:
 		p.noGrowUntil = time.Now().Add(growCooldown)
 	}
 
@@ -674,16 +679,28 @@ func (p *pool) dialReserved(ctx context.Context, replacement bool) (*conn, error
 	return dialed, err
 }
 
-// waitChange blocks until changed is closed, or fails on ctx or deadline.
-func waitChange(ctx context.Context, changed <-chan struct{}, deadline <-chan time.Time) error {
+// park is entered with p.mutex held and returns with it released. It waits
+// for the next state change, or fails on ctx or deadline.
+func (p *pool) park(ctx context.Context, deadline <-chan time.Time) error {
+	changed := p.changed
+	p.parked++
+	p.mutex.Unlock()
+
+	var err error
+
 	select {
 	case <-changed:
-		return nil
 	case <-ctx.Done():
-		return errAcquireTimeout
+		err = errAcquireTimeout
 	case <-deadline:
-		return errAcquireTimeout
+		err = errAcquireTimeout
 	}
+
+	p.mutex.Lock()
+	p.parked--
+	p.mutex.Unlock()
+
+	return err
 }
 
 // leastLoaded returns the live conn with the fewest leases that can take

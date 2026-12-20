@@ -1363,7 +1363,8 @@ The driver authenticates with `privatekey` (optionally `privatekeypassphrase`) o
 against `knownhosts`. `insecurehostkey` skips that check and should not be used in production. `maxthreads` caps
 SSH connections to the host (minimum 1). Pulls, pushes and metadata operations share them, each connection carrying up
 to 16 concurrent transfers, so at most `maxthreads` x 16 transfers run at once; past that, a new transfer waits up to
-5s and then fails with a retryable error. Manifest and metadata operations never wait behind transfers. Worst-case
+5s and then fails with a retryable error. Manifest and metadata operations never wait for a transfer to finish, though
+one may take up to 5s to open an extra connection while the others are busy. Worst-case
 read-ahead memory is `maxthreads` x 16 x 2 MiB (256 MiB at the default of 8). `iotimeout` bounds how long an operation
 waits for a new connection. A stalled client holds its transfer until `http.readTimeout` or `http.writeTimeout` (60s by
 default) ends the request: raise them as needed for large blobs, but keep them finite. Servers that cap open files per
