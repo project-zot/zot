@@ -127,7 +127,9 @@ type blobLifecycle interface { //nolint:interfacebloat
 	// already at dstPath is kept: an interrupted upgrade, or a concurrent restore (another
 	// instance's, remotely), left it, and readers may be on it. Otherwise dstPath is replaced
 	// whole, never removed or left partial on the way. Local: a hardlink (cheap, same inode),
-	// made under a temp name and renamed over dstPath. Remote: a streamed copy of the bytes
+	// made under a temp name and renamed over dstPath; a copy there on another inode is kept only
+	// if it matches its digest, and replaced only by a srcPath that does, else ErrBadBlob
+	// (remotely, a payload is verified before it is published). Remote: a streamed copy of the bytes
 	// into a staging object, moved over dstPath once complete (Azure's Writer deletes and
 	// rewrites its object in place).
 	PromoteCandidate(srcPath, dstPath string, size int64) error
@@ -174,6 +176,11 @@ type blobLifecycle interface { //nolint:interfacebloat
 	// reference is removed, and once nothing owns digest, a reclaim marker tells the sweep to
 	// look at the payload.
 	DeleteBlobRef(digest godigest.Digest, repoPath string) error
+
+	// withRefs returns a lifecycle like this one whose reference index is refs, a batch of the
+	// cache it was made with (see ImageStore.withCacheBatch). Local: itself, it keeps no index.
+	// A wrapper embedding a lifecycle gets the embedded one's, so the batch bypasses the wrapper.
+	withRefs(refs storageTypes.Cache) blobLifecycle
 }
 
 const (
@@ -481,7 +488,7 @@ func (l *localHardlinkBlobLifecycle) PromoteCandidate(srcPath, dstPath string, s
 
 	// Keep a payload that is there already, a hardlink of the same content or not: Link would
 	// remove it before linking, so a concurrent mount that has just found it could fail.
-	if kept, err := holdsWholeCopy(l.storeDriver, dstPath, size); err != nil || kept {
+	if kept, err := l.keepsPayload(srcPath, dstPath, size); err != nil || kept {
 		if kept {
 			l.log.Info().Str("src", srcPath).Str("dst", dstPath).Str("component", "dedupe").
 				Msg("keeping the global blobstore copy already there")
@@ -490,10 +497,83 @@ func (l *localHardlinkBlobLifecycle) PromoteCandidate(srcPath, dstPath string, s
 		return err
 	}
 
-	// A wrong-size copy is replaced by a rename, so dstPath is never missing. The temp link
+	// A wrong copy is replaced by a rename, so dstPath is never missing. The temp link
 	// goes in the candidate repo's upload dir, where GC removes one left by a crash; in the
 	// blobstore's it would add a link to the payload that no repo copy accounts for.
 	return l.relinkVia(uploadDirOf(srcPath), srcPath, dstPath)
+}
+
+/*
+keepsPayload reports whether the payload at dstPath stays, rather than being replaced by a link to
+srcPath's copy of size bytes. A payload on srcPath's inode does, unread. One on another inode must
+match its digest: a payload is linked from a repo copy unread when no other copy could be lost by
+it, so one an earlier pass left may be corrupt, while srcPath's copy, pushed since with dedupe off,
+is right. The callers relink every repo copy to the payload, which would destroy that copy. When
+the payload is wrong, srcPath's copy must match in its place, or ErrBadBlob is returned and the
+payload is left, for the caller to try another copy.
+*/
+func (l *localHardlinkBlobLifecycle) keepsPayload(srcPath, dstPath string, size int64) (bool, error) {
+	digest := digestOfBlobPath(dstPath)
+
+	// no content to verify, or no digest to verify it against
+	if digest == "" || lacksContent(digest, size) {
+		return holdsWholeCopy(l.storeDriver, dstPath, size)
+	}
+
+	if l.storeDriver.SameFile(srcPath, dstPath) {
+		return true, nil
+	}
+
+	binfo, err := l.storeDriver.Stat(dstPath)
+	if err != nil {
+		if errclass.IsStorageObjectMissing(err) {
+			return false, nil
+		}
+
+		return false, err
+	}
+
+	if lacksContent(digest, binfo.Size()) {
+		return false, nil
+	}
+
+	// whatever its size: a truncated srcPath must not replace a payload that is right
+	if matches, err := l.matchesDigest(dstPath, digest); err != nil || matches {
+		return matches, err
+	}
+
+	matches, err := l.matchesDigest(srcPath, digest)
+	if err != nil {
+		return false, err
+	}
+
+	if !matches {
+		l.log.Error().Str("src", srcPath).Str("dst", dstPath).Str("component", "dedupe").
+			Msg("neither the global blobstore copy nor the blob to promote matches its digest")
+
+		return false, zerr.ErrBadBlob
+	}
+
+	l.log.Warn().Str("src", srcPath).Str("dst", dstPath).Str("component", "dedupe").
+		Msg("global blobstore copy does not match its digest, replacing it with a verified repo copy")
+
+	return false, nil
+}
+
+// matchesDigest reports whether the file at blobPath has digest's content.
+func (l *localHardlinkBlobLifecycle) matchesDigest(blobPath string, digest godigest.Digest) (bool, error) {
+	reader, err := l.storeDriver.Reader(blobPath, 0)
+	if err != nil {
+		return false, err
+	}
+	defer reader.Close()
+
+	actual, err := digest.Algorithm().FromReader(reader)
+	if err != nil {
+		return false, err
+	}
+
+	return actual == digest, nil
 }
 
 /*
@@ -559,6 +639,10 @@ func (l *localHardlinkBlobLifecycle) ShouldDeleteGlobalBlob(globalBlobPath strin
 
 func (l *localHardlinkBlobLifecycle) IncludeRepoInMountCandidates(repo string) bool {
 	return repo != storageConstants.GlobalBlobsRepo
+}
+
+func (l *localHardlinkBlobLifecycle) withRefs(_ storageTypes.Cache) blobLifecycle {
+	return l
 }
 
 func (l *localHardlinkBlobLifecycle) PutBlobRef(_ godigest.Digest, _ string) error {
@@ -873,6 +957,13 @@ func (r *remoteSharedBlobLifecycle) ShouldDeleteGlobalBlob(_ string, _ godigest.
 
 func (r *remoteSharedBlobLifecycle) IncludeRepoInMountCandidates(repo string) bool {
 	return repo != storageConstants.GlobalBlobsRepo
+}
+
+func (r *remoteSharedBlobLifecycle) withRefs(refs storageTypes.Cache) blobLifecycle {
+	batched := *r
+	batched.refs = refs
+
+	return &batched
 }
 
 func (r *remoteSharedBlobLifecycle) PutBlobRef(digest godigest.Digest, blobPath string) error {
