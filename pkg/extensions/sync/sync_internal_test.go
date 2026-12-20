@@ -1503,6 +1503,67 @@ func TestOnDemandSyncReferrersNonRecursive(t *testing.T) {
 	})
 }
 
+func TestOnDemandSyncRepairsDamagedLocalContent(t *testing.T) {
+	Convey("on-demand sync treats damaged local content as a cache miss", t, func() {
+		logger := log.NewTestLogger()
+		metrics := monitoring.NewNopMetricServer()
+
+		destStore := local.NewImageStore(t.TempDir(), false, true, logger, metrics, nil, nil, nil, nil)
+		tempStore := local.NewImageStore(t.TempDir(), false, true, logger, metrics, nil, nil, nil, nil)
+		destController := storage.StoreController{DefaultStore: destStore}
+		tempController := storage.StoreController{DefaultStore: tempStore}
+		registry := NewDestinationRegistry(destController, tempController, nil, logger)
+
+		repoName := "repo"
+		image := CreateImageWith().RandomLayers(1, 32).RandomConfig().Build()
+		So(WriteImageToFileSystem(image, repoName, "1.0", destController), ShouldBeNil)
+
+		Convey("an intact local image is skipped", func() {
+			ok, err := registry.CanSkipImage(repoName, "1.0", image.Digest())
+			So(err, ShouldBeNil)
+			So(ok, ShouldBeTrue)
+		})
+
+		Convey("an empty layer blob is a cache miss", func() {
+			layerDigest := image.Manifest.Layers[0].Digest
+			So(os.Truncate(destStore.BlobPath(repoName, layerDigest), 0), ShouldBeNil)
+
+			ok, err := registry.CanSkipImage(repoName, "1.0", image.Digest())
+			So(err, ShouldBeNil)
+			So(ok, ShouldBeFalse)
+		})
+
+		Convey("an unreadable local index is a cache miss", func() {
+			indexPath := path.Join(destStore.RootDir(), repoName, ispec.ImageIndexFile)
+			So(os.WriteFile(indexPath, nil, 0o600), ShouldBeNil)
+
+			ok, err := registry.CanSkipImage(repoName, "1.0", image.Digest())
+			So(err, ShouldBeNil)
+			So(ok, ShouldBeFalse)
+		})
+
+		Convey("an unreadable local index is repaired when committing the re-sync", func() {
+			indexPath := path.Join(destStore.RootDir(), repoName, ispec.ImageIndexFile)
+			So(os.WriteFile(indexPath, nil, 0o600), ShouldBeNil)
+
+			imageReference, err := registry.GetImageReference(repoName, "1.0")
+			So(err, ShouldBeNil)
+
+			sessionStore, err := getImageStoreFromImageReference(repoName, imageReference, logger)
+			So(err, ShouldBeNil)
+
+			sessionController := storage.StoreController{DefaultStore: sessionStore}
+			So(WriteImageToFileSystem(image, repoName, "1.0", sessionController), ShouldBeNil)
+
+			So(registry.CommitAll(repoName, imageReference), ShouldBeNil)
+
+			_, digest, _, err := destStore.GetImageManifest(repoName, "1.0")
+			So(err, ShouldBeNil)
+			So(digest, ShouldEqual, image.Digest())
+		})
+	})
+}
+
 func TestDestinationRegistry(t *testing.T) {
 	Convey("make StoreController", t, func() {
 		dir := t.TempDir()
