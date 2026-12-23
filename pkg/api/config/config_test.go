@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -526,6 +527,30 @@ func TestConfig(t *testing.T) {
 				ShouldEqual, "AccountName=a;AccountKey=******;EndpointSuffix=core.windows.net")
 			So(config.RedactSecretsInValue("BlobEndpoint=https://a.blob.core.windows.net/?sig=s;AccountName=a"),
 				ShouldEqual, "BlobEndpoint=https://a.blob.core.windows.net/?sig=******;AccountName=a")
+		})
+
+		Convey("Test Sanitize() with sftp private key passphrase", func() {
+			conf := config.New()
+			So(conf, ShouldNotBeNil)
+
+			const passphrase = "correct-horse-battery-staple" //nolint:gosec // test fixture
+
+			conf.Storage.StorageDriver = map[string]any{
+				"name":                 "sftp",
+				"host":                 "files.example.com",
+				"privatekey":           "/etc/zot/id_ed25519",
+				"privatekeypassphrase": passphrase,
+			}
+
+			sanitizedConf := conf.Sanitize()
+
+			So(sanitizedConf.Storage.StorageDriver["privatekeypassphrase"], ShouldEqual, "******")
+
+			serialized, err := json.Marshal(sanitizedConf)
+			So(err, ShouldBeNil)
+			So(strings.Contains(string(serialized), passphrase), ShouldBeFalse)
+
+			So(conf.Storage.StorageDriver["privatekeypassphrase"], ShouldEqual, passphrase)
 		})
 
 		Convey("Test Sanitize() with Event sink headers", func() {
