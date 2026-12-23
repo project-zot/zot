@@ -73,6 +73,45 @@ func StripRegistryTransport(url string) string {
 	return strings.Replace(strings.Replace(url, "http://", "", 1), "https://", "", 1)
 }
 
+// statOrNil returns the FileInfo of path, or nil when it cannot be stat'ed.
+func statOrNil(path string) os.FileInfo {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+
+	return info
+}
+
+// fileChanged reports whether the file at path differs from prev, a FileInfo previously
+// returned by statOrNil. A file that cannot be stat'ed counts as unchanged, and a missing
+// previous fingerprint as changed, so a file that appears is picked up.
+func fileChanged(path string, prev os.FileInfo) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		// Can't tell; treat as unchanged so the next attempt looks again.
+		return false
+	}
+
+	if prev == nil {
+		// No fingerprint yet, so the file just appeared.
+		return true
+	}
+
+	if !os.SameFile(prev, info) {
+		// A different file now lives at this path (atomic rename).
+		return true
+	}
+
+	if prev.Size() != info.Size() {
+		// Rewritten in place, with a different length.
+		return true
+	}
+
+	// Rewritten in place with the same length: only the mtime moved.
+	return !prev.ModTime().Equal(info.ModTime())
+}
+
 func getCertificates(certDir string) (string, string, string, error) {
 	var clientCert string
 

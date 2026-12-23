@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -106,6 +107,14 @@ type BaseService struct {
 
 	clientLock sync.RWMutex
 	log        log.Logger
+
+	// credentialsFilepath is the file-based credentials file, set only when no credential
+	// helper is configured.
+	credentialsFilepath string
+	// credentialsFileInfo fingerprints credentialsFilepath as of its last load, so
+	// refreshRegistryTemporaryCredentials can tell when the file changed on disk. Nil while
+	// the file does not exist. Guarded by clientLock.
+	credentialsFileInfo os.FileInfo
 }
 
 func New(
@@ -140,6 +149,11 @@ func New(
 		// Only load credentials from file if CredentialHelper is not set
 		log.Info().Msgf("using file-based credentials because CredentialHelper is not set")
 
+		// Fingerprint the file before reading it, whether or not it loads: a missing or invalid
+		// file is only retried when it changes, and a file replaced during the read is picked up
+		// by the next sync operation.
+		info := statOrNil(credentialsFilepath)
+
 		credentialsFile, err = getFileCredentials(credentialsFilepath)
 		if err != nil {
 			log.Error().
@@ -150,6 +164,8 @@ func New(
 		}
 		service.credentialHelper = nil
 		service.credentials = credentialsFile
+		service.credentialsFilepath = credentialsFilepath
+		service.credentialsFileInfo = info
 	} else if service.config.CredentialHelper != "" {
 		log.Info().Msgf("using credentials helper, because CredentialHelper is set to %s", service.config.CredentialHelper)
 
@@ -282,10 +298,72 @@ func (service *BaseService) initClient() error {
 	return nil
 }
 
+// reloadFileCredentials re-reads the credentials file when it changed on disk since it was
+// last loaded, and rebuilds the registry client with the new credentials. A file that
+// cannot be read or parsed leaves the previous credentials in use; its new fingerprint is
+// still recorded, so the next attempt waits for the file to change again rather than
+// retrying on every sync operation. When the client cannot be rebuilt, the fingerprint is
+// forgotten instead, so the next sync operation tries again without waiting for a change.
+func (service *BaseService) reloadFileCredentials() error {
+	// Fast path: skip the write lock and client reinit when the file did not change.
+	service.clientLock.RLock()
+	changed := fileChanged(service.credentialsFilepath, service.credentialsFileInfo)
+	service.clientLock.RUnlock()
+
+	if !changed {
+		return nil
+	}
+
+	service.clientLock.Lock()
+	defer service.clientLock.Unlock()
+
+	// Re-check under the write lock: another refresher may have won the race.
+	if !fileChanged(service.credentialsFilepath, service.credentialsFileInfo) {
+		return nil
+	}
+
+	// Fingerprint before reading, so a replacement landing mid-read is re-detected next time.
+	info := statOrNil(service.credentialsFilepath)
+
+	credentialsFile, err := getFileCredentials(service.credentialsFilepath)
+	service.credentialsFileInfo = info
+
+	if err != nil {
+		service.log.Error().
+			Str("errortype", common.TypeOf(err)).
+			Str("path", service.credentialsFilepath).
+			Err(err).
+			Msg("couldn't reload registry credentials from configured path, keeping previous credentials")
+
+		return nil
+	}
+
+	service.log.Info().Str("path", service.credentialsFilepath).
+		Msg("reloaded the upstream remote registry credentials from file")
+
+	service.credentials = credentialsFile
+
+	// Reinitialize regclient with new credentials
+	if err := service.initClient(); err != nil {
+		// The client still runs on the previous credentials, so this file must not count
+		// as loaded: forget its fingerprint to try again at the next sync operation.
+		service.credentialsFileInfo = nil
+
+		return err
+	}
+
+	return nil
+}
+
 // refreshRegistryTemporaryCredentials refreshes the temporary credentials for the registry if necessary.
 // It checks whether a CredentialHelper is configured and if the current credentials have expired.
 // If the credentials are expired, it attempts to refresh them and updates the service configuration.
+// For file-based credentials, it reloads the credentials file when it changed on disk.
 func (service *BaseService) refreshRegistryTemporaryCredentials() error {
+	if service.credentialsFilepath != "" && service.credentialHelper == nil {
+		return service.reloadFileCredentials()
+	}
+
 	// Exit early if no CredentialHelper is configured.
 	if service.config.CredentialHelper == "" || service.credentialHelper == nil {
 		return nil

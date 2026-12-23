@@ -51,44 +51,114 @@ import (
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
 )
 
+// basicAuthUpstream is a minimal registry behind HTTP basic auth, for tests. It answers
+// /v2/ and /v2/_catalog to a single username and password, returns 404 for any other
+// path, and records the credentials of every request. The password can be changed while
+// the server is running.
+type basicAuthUpstream struct {
+	mu        sync.Mutex
+	username  string
+	password  string
+	presented []string
+	// catalog is the body returned for /v2/_catalog to a request with valid credentials.
+	catalog string
+	// anonymousCatalog is the body returned for /v2/_catalog to a request with other
+	// credentials. When it is empty, the request is challenged like any other one that
+	// does not authenticate.
+	anonymousCatalog string
+}
+
+// newBasicAuthUpstream returns an upstream that accepts username and password and serves
+// an empty catalog. Set the catalog fields before calling start.
+func newBasicAuthUpstream(username, password string) *basicAuthUpstream {
+	return &basicAuthUpstream{
+		username: username,
+		password: password,
+		catalog:  `{"repositories":[]}`,
+	}
+}
+
+// start serves the upstream on a new httptest server, which is closed when the test
+// ends, and returns its host:port, which is also the key of its credentials file entry.
+func (upstream *basicAuthUpstream) start(t *testing.T) string {
+	t.Helper()
+
+	server := httptest.NewServer(upstream)
+	t.Cleanup(server.Close)
+
+	return strings.TrimPrefix(server.URL, "http://")
+}
+
+// setPassword changes the only password the upstream accepts.
+func (upstream *basicAuthUpstream) setPassword(password string) {
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+
+	upstream.password = password
+}
+
+// lastPresented returns the "username:password" of the most recent request.
+func (upstream *basicAuthUpstream) lastPresented() string {
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+
+	if len(upstream.presented) == 0 {
+		return ""
+	}
+
+	return upstream.presented[len(upstream.presented)-1]
+}
+
+func (upstream *basicAuthUpstream) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	username, password, _ := request.BasicAuth()
+
+	upstream.mu.Lock()
+	upstream.presented = append(upstream.presented, username+":"+password)
+	authenticated := username == upstream.username && password == upstream.password
+	catalog, anonymousCatalog := upstream.catalog, upstream.anonymousCatalog
+	upstream.mu.Unlock()
+
+	switch request.URL.Path {
+	case "/v2/", "/v2":
+		if authenticated {
+			response.WriteHeader(http.StatusOK)
+
+			return
+		}
+	case "/v2/_catalog":
+		// A registry may answer unauthenticated requests with a catalog of its own.
+		if authenticated || anonymousCatalog != "" {
+			response.Header().Set("Content-Type", "application/json")
+
+			if authenticated {
+				_, _ = response.Write([]byte(catalog))
+			} else {
+				_, _ = response.Write([]byte(anonymousCatalog))
+			}
+
+			return
+		}
+	default:
+		http.NotFound(response, request)
+
+		return
+	}
+
+	response.Header().Set("WWW-Authenticate", `Basic realm="zot"`)
+	http.Error(response, "authentication required", http.StatusUnauthorized)
+}
+
 func TestService(t *testing.T) {
 	Convey("GetRepositories primes auth before listing the catalog", t, func() {
 		const username = "sync-user"
 		const password = "sync-pass"
 
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hasValidAuth := false
-			if user, pass, ok := r.BasicAuth(); ok {
-				hasValidAuth = user == username && pass == password
-			}
+		upstream := newBasicAuthUpstream(username, password)
+		upstream.catalog = `{"repositories":["private/repo"]}`
+		// A request without valid credentials is answered with a different catalog.
+		upstream.anonymousCatalog = `{"repositories":["library/alpine"]}`
+		host := upstream.start(t)
 
-			switch r.URL.Path {
-			case "/v2/", "/v2":
-				if hasValidAuth {
-					w.WriteHeader(http.StatusOK)
-
-					return
-				}
-
-				w.Header().Set("WWW-Authenticate", `Basic realm="zot"`)
-				http.Error(w, "authentication required", http.StatusUnauthorized)
-			case "/v2/_catalog":
-				w.Header().Set("Content-Type", "application/json")
-
-				if hasValidAuth {
-					_, _ = w.Write([]byte(`{"repositories":["private/repo"]}`))
-
-					return
-				}
-
-				_, _ = w.Write([]byte(`{"repositories":["library/alpine"]}`))
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		host := strings.TrimPrefix(server.URL, "http://")
 		credentials := syncconf.CredentialsFile{
 			host: {
 				Username: username,
@@ -96,7 +166,7 @@ func TestService(t *testing.T) {
 			},
 		}
 		conf := syncconf.RegistryConfig{
-			URLs: []string{server.URL},
+			URLs: []string{"http://" + host},
 		}
 
 		client, hosts, err := newClient(conf, credentials, log.NewTestLogger())
@@ -3055,6 +3125,348 @@ func TestCredentialRefreshOnEverySyncEntryPoint(t *testing.T) {
 				So(err, ShouldNotBeNil)
 				So(err.Error(), ShouldNotEqual, refreshErr)
 			})
+		})
+	})
+}
+
+// newRepoUpstream starts a basic auth upstream that serves the single repository repo/a
+// to "user" with the given password, and challenges every other credential.
+func newRepoUpstream(t *testing.T, password string) (*basicAuthUpstream, string) {
+	t.Helper()
+
+	upstream := newBasicAuthUpstream("user", password)
+	upstream.catalog = `{"repositories":["repo/a"]}`
+	host := upstream.start(t)
+
+	return upstream, host
+}
+
+// bumpModTime moves the modification time of path one second ahead of what it is now, so
+// that successive in-place rewrites are told apart on any filesystem.
+func bumpModTime(t *testing.T, path string) {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	So(err, ShouldBeNil)
+
+	modTime := info.ModTime().Add(time.Second)
+	So(os.Chtimes(path, modTime, modTime), ShouldBeNil)
+}
+
+// writeCredentialsFile (re)writes a credentials file that authenticates to host as
+// "user" with the given password.
+func writeCredentialsFile(t *testing.T, path, host, password string) {
+	t.Helper()
+
+	content := fmt.Sprintf(`{"%s":{"username":"user","password":"%s"}}`, host, password)
+	So(os.WriteFile(path, []byte(content), 0o600), ShouldBeNil)
+	bumpModTime(t, path)
+}
+
+// newFileCredentialsService builds a sync service for upstreamURL with file-based
+// credentials, the way New() does in production.
+func newFileCredentialsService(t *testing.T, upstreamURL, credentialsFilepath string) (*BaseService, error) {
+	t.Helper()
+
+	conf := syncconf.RegistryConfig{
+		URLs: []string{upstreamURL},
+	}
+
+	return New(conf, credentialsFilepath, nil, t.TempDir(), storage.StoreController{}, nil, mocks.MetaDBMock{},
+		log.NewTestLogger())
+}
+
+func TestFileCredentialsReload(t *testing.T) {
+	Convey("File-based credentials are reloaded when the credentials file changes", t, func() {
+		credentialsFilepath := path.Join(t.TempDir(), "credentials.json")
+
+		Convey("An unchanged file leaves the client alone", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+
+			So(service.rc == client, ShouldBeTrue)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+			So(upstream.lastPresented(), ShouldEqual, "")
+		})
+
+		Convey("A file rewritten in place is reloaded and the client is rebuilt", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+
+			// the upstream rotates its password: the loaded one is rejected from now on
+			upstream.setPassword("new")
+			_, err = service.remote.GetRepositories(context.Background())
+			So(err, ShouldNotBeNil)
+
+			// same path and size, only the modification time tells the rewrite apart
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+
+			So(service.rc == client, ShouldBeFalse)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+			So(upstream.lastPresented(), ShouldEqual, "user:new")
+		})
+
+		Convey("A file replaced by an atomic rename is reloaded", func() {
+			_, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			// write alongside and rename over, the way kubelet and config managers replace
+			// a file; size and modification time are kept, so only the inode differs
+			info, err := os.Stat(credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			replacement := credentialsFilepath + ".tmp"
+			replacementContent := fmt.Sprintf(`{"%s":{"username":"user","password":"new"}}`, host)
+			So(os.WriteFile(replacement, []byte(replacementContent), 0o600), ShouldBeNil)
+			So(os.Chtimes(replacement, info.ModTime(), info.ModTime()), ShouldBeNil)
+			So(os.Rename(replacement, credentialsFilepath), ShouldBeNil)
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+		})
+
+		Convey("An invalid file keeps the previous credentials and client", func() {
+			_, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+
+			// a write that was cut short, as a reader may see it mid-rewrite
+			So(os.WriteFile(credentialsFilepath, []byte(`{"`), 0o600), ShouldBeNil)
+			bumpModTime(t, credentialsFilepath)
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+
+			So(service.rc == client, ShouldBeTrue)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+		})
+
+		Convey("An invalid file is only read again once it changes", func() {
+			_, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			valid := []byte(fmt.Sprintf(`{"%s":{"username":"user","password":"new"}}`, host))
+			invalid := append([]byte(nil), valid...)
+			invalid[len(invalid)-1] = ']' // same size, no longer JSON
+
+			So(os.WriteFile(credentialsFilepath, invalid, 0o600), ShouldBeNil)
+			bumpModTime(t, credentialsFilepath)
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+
+			// repairing the file without changing its fingerprint is not noticed
+			info, err := os.Stat(credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			So(os.WriteFile(credentialsFilepath, valid, 0o600), ShouldBeNil)
+			So(os.Chtimes(credentialsFilepath, info.ModTime(), info.ModTime()), ShouldBeNil)
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+
+			// the next change is
+			bumpModTime(t, credentialsFilepath)
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+		})
+
+		Convey("A file missing at startup is loaded when it appears", func() {
+			_, host := newRepoUpstream(t, "new")
+
+			// New() logs the missing file and carries on without credentials
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+			So(service.credentialsFileInfo, ShouldBeNil)
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials, ShouldBeEmpty)
+
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+		})
+
+		Convey("A deleted file keeps the previous credentials", func() {
+			_, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+
+			So(os.Remove(credentialsFilepath), ShouldBeNil)
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+
+			So(service.rc == client, ShouldBeTrue)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+		})
+
+		Convey("A sync entry point picks up a rotated credential", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			upstream.setPassword("new")
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+
+			// GetNextRepo checks the credentials file before it queries the upstream catalog;
+			// with the stale credentials the catalog request would be rejected
+			_, err = service.GetNextRepo("")
+			So(err, ShouldBeNil)
+			So(upstream.lastPresented(), ShouldEqual, "user:new")
+		})
+
+		Convey("A rotation whose client rebuild fails is retried without another change", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+
+			upstream.setPassword("new")
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+
+			// a regular file where a certificate directory is expected makes newClient fail,
+			// as a certificate that cannot be read for now does
+			service.config.CertDir = path.Join(t.TempDir(), "certs")
+			So(os.WriteFile(service.config.CertDir, []byte("not a directory"), 0o600), ShouldBeNil)
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldNotBeNil)
+			So(service.rc == client, ShouldBeTrue)
+
+			// the cause goes away; the file does not change again
+			service.config.CertDir = ""
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.rc == client, ShouldBeFalse)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+			So(upstream.lastPresented(), ShouldEqual, "user:new")
+		})
+
+		Convey("Concurrent refreshes after a rotation are safe", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			upstream.setPassword("new")
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+
+			var (
+				waitGroup sync.WaitGroup
+				mutex     sync.Mutex
+				errs      []error
+			)
+
+			for range 10 {
+				waitGroup.Add(1)
+
+				go func() {
+					defer waitGroup.Done()
+
+					for range 3 {
+						if refreshErr := service.refreshRegistryTemporaryCredentials(); refreshErr != nil {
+							mutex.Lock()
+							errs = append(errs, refreshErr)
+							mutex.Unlock()
+						}
+					}
+				}()
+			}
+
+			waitGroup.Wait()
+
+			So(errs, ShouldBeEmpty)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+		})
+
+		Convey("A change undone while the refresh waits for the write lock is not reloaded", func() {
+			_, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
+			So(err, ShouldBeNil)
+
+			client := service.rc
+			loadedModTime := service.credentialsFileInfo.ModTime()
+
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+
+			// Held for reading, the lock lets the refresh see the change and then makes it
+			// wait for writing; once it waits, TryRLock fails because a writer is pending.
+			service.clientLock.RLock()
+
+			done := make(chan error, 1)
+
+			go func() { done <- service.reloadFileCredentials() }()
+
+			deadline := time.Now().Add(10 * time.Second)
+
+			for time.Now().Before(deadline) && service.clientLock.TryRLock() {
+				service.clientLock.RUnlock()
+				time.Sleep(time.Millisecond)
+			}
+
+			// the refresh waits for writing now
+			So(service.clientLock.TryRLock(), ShouldBeFalse)
+
+			// meanwhile the file is back to what the service loaded, fingerprint included
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+			So(os.Chtimes(credentialsFilepath, loadedModTime, loadedModTime), ShouldBeNil)
+
+			service.clientLock.RUnlock()
+
+			So(<-done, ShouldBeNil)
+			So(service.rc == client, ShouldBeTrue)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(service.rc == client, ShouldBeTrue)
 		})
 	})
 }
