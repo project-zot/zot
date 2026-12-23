@@ -46,6 +46,7 @@ import (
 	"zotregistry.dev/zot/v2/pkg/storage"
 	"zotregistry.dev/zot/v2/pkg/storage/cache"
 	storageConstants "zotregistry.dev/zot/v2/pkg/storage/constants"
+	"zotregistry.dev/zot/v2/pkg/storage/errclass"
 	"zotregistry.dev/zot/v2/pkg/storage/local"
 	. "zotregistry.dev/zot/v2/pkg/test/image-utils"
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
@@ -2086,6 +2087,148 @@ func TestSyncTempLayoutPathHelpers(t *testing.T) {
 			So(errors.Is(err, errSyncTempImageStoreCreateFailed), ShouldBeTrue)
 		})
 	})
+}
+
+func TestCanSkipImageDamagedBlobs(t *testing.T) {
+	const repoName = "repo"
+
+	log := log.NewTestLogger()
+	metrics := monitoring.NewNopMetricServer()
+
+	damages := map[string]func(blobPath string) error{
+		"empty":     func(blobPath string) error { return os.Truncate(blobPath, 0) },
+		"truncated": func(blobPath string) error { return os.Truncate(blobPath, 1) },
+		"missing":   os.Remove,
+	}
+
+	Convey("a failed blob stat does not force a sync", t, func() {
+		image := CreateRandomImage()
+		content, err := json.Marshal(image.Manifest)
+		So(err, ShouldBeNil)
+
+		statErr := errclass.MarkTransient(zerr.ErrStorageTransient)
+
+		imgStore := mocks.MockedImageStore{
+			GetImageManifestFn: func(repo, reference string) ([]byte, godigest.Digest, string, error) {
+				return content, image.Digest(), ispec.MediaTypeImageManifest, nil
+			},
+			StatBlobFn: func(repo string, digest godigest.Digest) (bool, int64, time.Time, error) {
+				return false, -1, time.Time{}, statErr
+			},
+		}
+		registry := NewDestinationRegistry(storage.StoreController{DefaultStore: imgStore},
+			storage.StoreController{DefaultStore: imgStore}, nil, log)
+
+		skip, err := registry.CanSkipImage(repoName, "1.0", image.Digest())
+		So(err, ShouldBeNil)
+		So(skip, ShouldBeTrue)
+	})
+
+	for _, dedupe := range []bool{true, false} {
+		Convey(fmt.Sprintf("damaged blobs are synced again, dedupe %t", dedupe), t, func() {
+			dir := t.TempDir()
+			cacheDriver, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
+				RootDir:     dir,
+				Name:        "cache",
+				UseRelPaths: true,
+			}, log)
+			So(err, ShouldBeNil)
+
+			imgStore := local.NewImageStore(dir, dedupe, true, log, metrics, nil, cacheDriver, nil, nil)
+			storeController := storage.StoreController{DefaultStore: imgStore}
+			registry := NewDestinationRegistry(storeController, storeController, nil, log)
+
+			commit := func(write func(storage.StoreController) error) {
+				imageReference, err := registry.GetImageReference(repoName, "1.0")
+				So(err, ShouldBeNil)
+
+				tempStore, err := getImageStoreFromImageReference(repoName, imageReference, log)
+				So(err, ShouldBeNil)
+				So(write(storage.StoreController{DefaultStore: tempStore}), ShouldBeNil)
+				So(registry.CommitAll(repoName, imageReference), ShouldBeNil)
+			}
+
+			canSkip := func(digest godigest.Digest) bool {
+				skip, err := registry.CanSkipImage(repoName, "1.0", digest)
+				So(err, ShouldBeNil)
+
+				return skip
+			}
+
+			Convey("image manifest", func() {
+				image := CreateRandomImage()
+				write := func(sc storage.StoreController) error {
+					return WriteImageToFileSystem(image, repoName, "1.0", sc)
+				}
+
+				commit(write)
+				So(canSkip(image.Digest()), ShouldBeTrue)
+
+				blobs := map[godigest.Digest][]byte{image.ConfigDescriptor.Digest: nil}
+				for _, layer := range image.Manifest.Layers {
+					blobs[layer.Digest] = nil
+				}
+
+				for digest := range blobs {
+					original, err := imgStore.GetBlobContent(repoName, digest)
+					So(err, ShouldBeNil)
+
+					for _, damage := range damages {
+						So(damage(imgStore.BlobPath(repoName, digest)), ShouldBeNil)
+						So(canSkip(image.Digest()), ShouldBeFalse)
+
+						commit(write)
+						So(canSkip(image.Digest()), ShouldBeTrue)
+
+						repaired, err := imgStore.GetBlobContent(repoName, digest)
+						So(err, ShouldBeNil)
+						So(repaired, ShouldResemble, original)
+					}
+				}
+			})
+
+			Convey("image index", func() {
+				multiarch := CreateRandomMultiarch()
+
+				commit(func(sc storage.StoreController) error {
+					return WriteMultiArchImageToFileSystem(multiarch, repoName, "1.0", sc)
+				})
+
+				child := multiarch.Images[0]
+				childRef := child.Digest().String()
+				layer := child.Manifest.Layers[0].Digest
+
+				canSkipChild := func() bool {
+					skip, err := registry.CanSkipImage(repoName, childRef, child.Digest())
+					So(err, ShouldBeNil)
+
+					return skip
+				}
+
+				original, err := imgStore.GetBlobContent(repoName, layer)
+				So(err, ShouldBeNil)
+				So(canSkipChild(), ShouldBeTrue)
+
+				So(os.Truncate(imgStore.BlobPath(repoName, layer), 0), ShouldBeNil)
+				So(canSkip(multiarch.Digest()), ShouldBeTrue)
+				So(canSkipChild(), ShouldBeFalse)
+
+				imageReference, err := registry.GetImageReference(repoName, childRef)
+				So(err, ShouldBeNil)
+
+				tempStore, err := getImageStoreFromImageReference(repoName, imageReference, log)
+				So(err, ShouldBeNil)
+				So(WriteImageToFileSystem(child, repoName, childRef,
+					storage.StoreController{DefaultStore: tempStore}), ShouldBeNil)
+				So(registry.CommitAll(repoName, imageReference), ShouldBeNil)
+				So(canSkipChild(), ShouldBeTrue)
+
+				repaired, err := imgStore.GetBlobContent(repoName, layer)
+				So(err, ShouldBeNil)
+				So(repaired, ShouldResemble, original)
+			})
+		})
+	}
 }
 
 func TestDestinationRegistryCommitAllErrors(t *testing.T) {
