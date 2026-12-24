@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -752,7 +751,7 @@ func (dwr *DynamoDB) SearchTags(ctx context.Context, searchText string) ([]mType
 	protoRepoMeta.IsStarred = slices.Contains(userStars, searchedRepo)
 
 	for tag, descriptor := range protoRepoMeta.Tags {
-		if !strings.HasPrefix(tag, searchedTag) {
+		if !common.HasTagPrefix(tag, searchedTag) {
 			continue
 		}
 
