@@ -1,7 +1,9 @@
 package imagestore_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -10,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/distribution/distribution/v3/registry/storage/driver"
+	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"zotregistry.dev/zot/v2/pkg/api/config"
@@ -36,6 +40,8 @@ type countingDriver struct {
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 	readDelay   time.Duration
+	watched     string
+	watchReads  atomic.Int64
 }
 
 func (d *countingDriver) ReadFile(path string) ([]byte, error) {
@@ -57,6 +63,14 @@ func (d *countingDriver) ReadFile(path string) ([]byte, error) {
 	d.inFlight.Add(-1)
 
 	return d.Driver.ReadFile(path)
+}
+
+func (d *countingDriver) Stat(path string) (driver.FileInfo, error) {
+	if path == d.watched {
+		d.watchReads.Add(1)
+	}
+
+	return d.Driver.Stat(path)
 }
 
 func newCountingStore(t *testing.T, readDelay time.Duration) (storageTypes.ImageStore, *countingDriver,
@@ -361,5 +375,89 @@ func TestGCPassPrefetchesWhenDeletePoliciesDisabled(t *testing.T) {
 
 	if !slices.Equal(tagsBefore, sortedTags(t, store)) {
 		t.Fatal("gc changed the tag set")
+	}
+}
+
+func TestGCPassSharesMissingChildAcrossWalks(t *testing.T) {
+	children := map[string]any{
+		ispec.MediaTypeImageManifest: testImage.CreateRandomImage().Manifest,
+		ispec.MediaTypeImageIndex: ispec.Index{
+			SchemaVersion: 2,
+			MediaType:     ispec.MediaTypeImageIndex,
+			Manifests:     []ispec.Descriptor{},
+		},
+	}
+
+	for mediaType, child := range children {
+		t.Run(mediaType, func(t *testing.T) {
+			store, counter, ctrl := newCountingStore(t, 0)
+
+			body, err := json.Marshal(child)
+			if err != nil {
+				t.Fatalf("marshal child: %v", err)
+			}
+
+			digest := godigest.FromBytes(body)
+			if _, _, err := store.FullBlobUpload(context.Background(), testRepo, bytes.NewReader(body), digest); err != nil {
+				t.Fatalf("seeding child: %v", err)
+			}
+
+			present := testImage.CreateRandomImage()
+			if err := testImage.WriteImageToFileSystem(present, testRepo, present.DigestStr(), ctrl); err != nil {
+				t.Fatalf("seeding present child: %v", err)
+			}
+
+			parent, err := json.Marshal(ispec.Index{
+				SchemaVersion: 2,
+				MediaType:     ispec.MediaTypeImageIndex,
+				Manifests: []ispec.Descriptor{
+					present.Descriptor(),
+					{MediaType: mediaType, Digest: digest, Size: int64(len(body))},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal parent: %v", err)
+			}
+
+			if _, _, err := store.PutImageManifest(context.Background(), testRepo, "sparse",
+				ispec.MediaTypeImageIndex, parent, nil); err != nil {
+				t.Fatalf("seeding parent: %v", err)
+			}
+
+			if err := os.Remove(store.BlobPath(testRepo, digest)); err != nil {
+				t.Fatalf("removing child: %v", err)
+			}
+
+			deleteUntagged := true
+			collector := gc.NewGarbageCollect(store, mocks.MetaDBMock{}, gc.Options{
+				ImageRetention: config.ImageRetention{
+					Policies: []config.RetentionPolicy{
+						{Repositories: []string{testRepo}, DeleteUntagged: &deleteUntagged},
+					},
+				},
+			}, nil, zlog.NewTestLogger(), monitoring.NewNopMetricServer())
+
+			counter.watched = store.BlobPath(testRepo, digest)
+
+			for pass := 1; pass <= 2; pass++ {
+				counter.watchReads.Store(0)
+
+				if err := collector.CleanRepo(context.Background(), testRepo); err != nil {
+					t.Fatalf("gc: %v", err)
+				}
+
+				if reads := counter.watchReads.Load(); reads != 2 {
+					t.Fatalf("pass %d read the absent child %d times, want 2 (one prefetch, one walk)", pass, reads)
+				}
+			}
+
+			if _, _, _, err := store.GetImageManifest(testRepo, present.DigestStr()); err != nil {
+				t.Fatalf("gc removed the present child: %v", err)
+			}
+
+			if got := sortedTags(t, store); !slices.Equal([]string{"sparse"}, got) {
+				t.Fatalf("gc changed the tag set: %v", got)
+			}
+		})
 	}
 }
