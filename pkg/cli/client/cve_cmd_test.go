@@ -5,6 +5,7 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -619,6 +620,27 @@ func TestServerCVEResponse(t *testing.T) {
 
 		So(err, ShouldBeNil)
 		So(str, ShouldContainSubstring, "No CVEs found for image")
+	})
+
+	Convey("Test CVE by image name - GQL - no CVEs in json and yaml", t, func() {
+		_ = makeConfigFile(t, fmt.Sprintf(`{"configs":[{"_name":"cvetest","url":"%s","showspinner":false}]}`, url))
+
+		run := func(format string) string {
+			cveCmd := client.NewCVECommand(client.NewSearchService())
+			buff := bytes.NewBufferString("")
+			cveCmd.SetOut(buff)
+			cveCmd.SetErr(buff)
+			cveCmd.SetArgs([]string{
+				"list", "zot-cve-test:0.0.1", "--cve-id", "CVE-100",
+				"--config", "cvetest", "--format", format,
+			})
+			So(cveCmd.Execute(), ShouldBeNil)
+
+			return buff.String()
+		}
+
+		So(json.Valid([]byte(run("json"))), ShouldBeTrue)
+		So(run("yaml"), ShouldStartWith, "---\n")
 	})
 
 	Convey("Test CVE by image name - GQL - invalid image", t, func() {
