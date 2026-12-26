@@ -41,6 +41,7 @@ var ( //nolint: gochecknoglobals
 	errDeleteFailed       = errors.New("delete failed")
 	errDriverFailed       = errors.New("driver failed")
 	errLayoutStatBlip     = errors.New("layout stat blip")
+	errInitStatBlip       = errors.New("init stat blip")
 	errIndexBlip          = errors.New("index blip")
 	errAlgListBlip        = errors.New("alg list blip")
 	errAlgListDenied      = errors.New("alg list denied")
@@ -1441,6 +1442,66 @@ func TestRemoveIdleRepositoryLayoutEdges(t *testing.T) {
 		removed, err := removeIdle(store, repo, 0)
 		So(removed, ShouldBeFalse)
 		So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
+	})
+}
+
+func TestInitRepoStatFailures(t *testing.T) {
+	repo := "repo"
+	repoDir := path.Join("/", repo)
+	indexPath := path.Join(repoDir, ispec.ImageIndexFile)
+	layoutPath := path.Join(repoDir, ispec.ImageLayoutFile)
+
+	newStore := func(statErrs map[string]error, written *[]string) storageTypes.ImageStore {
+		storeMock := &mocks.StorageDriverMock{
+			StatFn: func(_ context.Context, objectPath string) (driver.FileInfo, error) {
+				if err, ok := statErrs[objectPath]; ok {
+					return nil, err
+				}
+
+				return mocks.FileInfoFile(10), nil
+			},
+			WriterFn: func(_ context.Context, objectPath string, _ bool) (driver.FileWriter, error) {
+				*written = append(*written, objectPath)
+
+				return &mocks.FileWriterMock{}, nil
+			},
+		}
+
+		return imagestore.NewImageStore("/", "", false, false, zlog.NewTestLogger(),
+			monitoring.NewNopMetricServer(), nil, gcs.New(storeMock), nil, nil, nil)
+	}
+
+	Convey("InitRepo does not overwrite index.json when Stat fails transiently", t, func() {
+		var written []string
+
+		store := newStore(map[string]error{indexPath: errclass.MarkTransient(errInitStatBlip)}, &written)
+
+		err := store.InitRepo(context.Background(), repo)
+		So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
+		So(written, ShouldNotContain, indexPath)
+	})
+
+	Convey("InitRepo does not rewrite oci-layout when Stat fails transiently", t, func() {
+		var written []string
+
+		store := newStore(map[string]error{layoutPath: errclass.MarkTransient(errInitStatBlip)}, &written)
+
+		err := store.InitRepo(context.Background(), repo)
+		So(errors.Is(err, zerr.ErrStorageTransient), ShouldBeTrue)
+		So(written, ShouldBeEmpty)
+	})
+
+	Convey("InitRepo creates index.json and oci-layout when they are missing", t, func() {
+		var written []string
+
+		store := newStore(map[string]error{
+			indexPath:  driver.PathNotFoundError{Path: indexPath},
+			layoutPath: driver.PathNotFoundError{Path: layoutPath},
+		}, &written)
+
+		So(store.InitRepo(context.Background(), repo), ShouldBeNil)
+		So(written, ShouldContain, indexPath)
+		So(written, ShouldContain, layoutPath)
 	})
 }
 
