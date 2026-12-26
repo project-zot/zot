@@ -240,15 +240,15 @@ func SearchCVEForImageGQL(config SearchConfig, image, searchedCveID string) erro
 		return err
 	}
 
-	if len(cveList.Data.CVEListForImage.CVEList) == 0 {
-		fmt.Fprint(config.ResultWriter, "No CVEs found for image\n")
-
-		return nil
-	}
-
 	var builder strings.Builder
 
 	if config.OutputFormat == defaultOutputFormat || config.OutputFormat == "" {
+		if len(cveList.Data.CVEListForImage.CVEList) == 0 {
+			fmt.Fprint(config.ResultWriter, "No CVEs found for image\n")
+
+			return nil
+		}
+
 		imageCVESummary := cveList.Data.CVEListForImage.Summary
 
 		statsStr := fmt.Sprintf("CRITICAL %d, HIGH %d, MEDIUM %d, LOW %d, UNKNOWN %d, TOTAL %d\n\n",
