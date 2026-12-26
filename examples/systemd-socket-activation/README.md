@@ -29,6 +29,22 @@ without validation. This is useful when systemd owns the bind entirely.
 **Do not** string-compare addresses: systemd may pass `[::]:80` while the config says
 `0.0.0.0` or `127.0.0.1`. Only the port number is validated.
 
+## Unix Socket
+
+`ListenStream` can also name a Unix socket path, for example when a reverse proxy on the same host
+forwards to zot and should reach it through filesystem permissions instead of a TCP port:
+
+```ini
+[Socket]
+ListenStream=/run/zot/zot.sock
+SocketUser=zot
+SocketMode=0660
+```
+
+A Unix socket has no port, so `http.port` is not checked and is not used for the listener.
+`zot healthcheck` still builds its URL from `http.address` and `http.port` and dials TCP, so it
+cannot probe a zot that listens only on a Unix socket; check the proxy in front of zot instead.
+
 ## Installation
 
 Install the example units as `root` after reviewing the paths and port:
