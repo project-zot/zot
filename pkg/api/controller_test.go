@@ -3524,6 +3524,132 @@ func TestLDAPClient(t *testing.T) {
 	})
 }
 
+// startStartTLSProxy adds StartTLS to the LDAP server at ldapPort, since the test server does not support it.
+func startStartTLSProxy(t *testing.T, ldapPort int, cert tls.Certificate) int {
+	t.Helper()
+
+	lc := net.ListenConfig{}
+
+	listener, err := lc.Listen(t.Context(), "tcp", net.JoinHostPort(LDAPAddress, "0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	serve := func(conn net.Conn) {
+		defer conn.Close()
+
+		// The first message has to be the StartTLS request. Its message ID is the fifth byte.
+		request := make([]byte, 64)
+
+		n, err := conn.Read(request)
+		if err != nil || !bytes.Contains(request[:n], []byte("1.3.6.1.4.1.1466.20037")) {
+			return
+		}
+
+		// An extended response with the result code "success".
+		response := []byte{0x30, 0x0c, 0x02, 0x01, request[4], 0x78, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}
+		if _, err := conn.Write(response); err != nil {
+			return
+		}
+
+		ldapConn, err := net.Dial("tcp", net.JoinHostPort(LDAPAddress, strconv.Itoa(ldapPort))) //nolint: noctx
+		if err != nil {
+			return
+		}
+		defer ldapConn.Close()
+
+		tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+
+		go func() {
+			_, _ = io.Copy(ldapConn, tlsConn)
+			_ = ldapConn.Close()
+		}()
+
+		_, _ = io.Copy(tlsConn, ldapConn)
+	}
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			go serve(conn)
+		}
+	}()
+
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+
+	return tcpAddr.Port
+}
+
+func TestLDAPStartTLS(t *testing.T) {
+	ldapServer := newTestLDAPServer()
+	ldapPort := ldapServer.Start()
+
+	defer ldapServer.Stop()
+
+	caCert, caKey, err := tlsutils.GenerateCACert()
+	require.NoError(t, err)
+
+	caCertPath := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(caCertPath, caCert, 0o600))
+
+	caCertPool := x509.NewCertPool()
+	require.True(t, caCertPool.AppendCertsFromPEM(caCert))
+
+	startProxy := func(t *testing.T, certAddress string) int {
+		t.Helper()
+
+		certPEM, keyPEM, err := tlsutils.GenerateServerCert(caCert, caKey,
+			&tlsutils.CertificateOptions{Hostname: certAddress})
+		require.NoError(t, err)
+
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
+		require.NoError(t, err)
+
+		return startStartTLSProxy(t, ldapPort, cert)
+	}
+
+	t.Run("log in with a verified certificate", func(t *testing.T) {
+		conf := config.New()
+		conf.HTTP.Port = "0"
+		conf.HTTP.Auth = &config.AuthConfig{
+			LDAP: (&config.LDAPConfig{
+				Insecure:      true,
+				StartTLS:      true,
+				CACert:        caCertPath,
+				Address:       LDAPAddress,
+				Port:          startProxy(t, LDAPAddress),
+				BaseDN:        LDAPBaseDN,
+				UserAttribute: LDAPUserAttr,
+			}).SetBindDN(LDAPBindDN).SetBindPassword(LDAPBindPassword),
+		}
+
+		cm := test.NewControllerManager(makeController(conf, t.TempDir()))
+		baseURL := cm.StartAndWait()
+
+		defer cm.StopServer()
+
+		resp, err := resty.R().SetBasicAuth(username, password).Get(baseURL + "/v2/")
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode())
+	})
+
+	t.Run("reject the certificate of another server", func(t *testing.T) {
+		client := &api.LDAPClient{
+			Host:       LDAPAddress,
+			ServerName: LDAPAddress,
+			Port:       startProxy(t, "127.0.0.2"),
+			ClientCAs:  caCertPool,
+			Log:        log.NewTestLogger(),
+		}
+
+		assert.ErrorContains(t, client.Connect(), "certificate is valid for 127.0.0.2, not 127.0.0.1")
+	})
+}
+
 func TestBearerAuthMultipleAlgorithms(t *testing.T) {
 	testCases := []struct {
 		name    string
