@@ -2124,6 +2124,41 @@ func TestCanSkipImageDamagedBlobs(t *testing.T) {
 		So(skip, ShouldBeTrue)
 	})
 
+	Convey("blobs that cannot be checked do not force a sync", t, func() {
+		image := CreateRandomImage()
+		foreign := image.Manifest
+		foreign.Layers = []ispec.Descriptor{{
+			MediaType: ispec.MediaTypeImageLayerNonDistributable, //nolint:staticcheck
+			Digest:    godigest.FromString("foreign"),
+			Size:      7,
+		}}
+
+		foreignContent, err := json.Marshal(foreign)
+		So(err, ShouldBeNil)
+
+		for _, content := range [][]byte{foreignContent, []byte("not json")} {
+			digest := godigest.FromBytes(content)
+			imgStore := mocks.MockedImageStore{
+				GetImageManifestFn: func(repo, reference string) ([]byte, godigest.Digest, string, error) {
+					return content, digest, ispec.MediaTypeImageManifest, nil
+				},
+				StatBlobFn: func(repo string, digest godigest.Digest) (bool, int64, time.Time, error) {
+					if digest == foreign.Config.Digest {
+						return true, foreign.Config.Size, time.Time{}, nil
+					}
+
+					return false, -1, time.Time{}, zerr.ErrBlobNotFound
+				},
+			}
+			registry := NewDestinationRegistry(storage.StoreController{DefaultStore: imgStore},
+				storage.StoreController{DefaultStore: imgStore}, nil, log)
+
+			skip, err := registry.CanSkipImage(repoName, "1.0", digest)
+			So(err, ShouldBeNil)
+			So(skip, ShouldBeTrue)
+		}
+	})
+
 	for _, dedupe := range []bool{true, false} {
 		Convey(fmt.Sprintf("damaged blobs are synced again, dedupe %t", dedupe), t, func() {
 			dir := t.TempDir()
