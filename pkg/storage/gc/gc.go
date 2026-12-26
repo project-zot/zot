@@ -1293,7 +1293,7 @@ func (gc GarbageCollect) identifyManifestsReferencedInIndex(ctx context.Context,
 
 	// Nested levels only need work here; root descriptors were Prefetched in cleanRepo.
 	// Skip digests already in seen so Missing children shared by multiple parents
-	// are not Prefetched again (Missing is not memoized).
+	// are not Prefetched again (Prefetch does not memoize Missing).
 	gc.memo(repo).Prefetch(ctx, gc.imgStore, repo, common.UnseenDescriptors(index.Manifests, seen), gc.log)
 	if zcommon.IsContextDone(ctx) {
 		return ctx.Err()
@@ -1314,6 +1314,7 @@ func (gc GarbageCollect) identifyManifestsReferencedInIndex(ctx context.Context,
 			indexImage, err := gc.memo(repo).GetIndex(gc.imgStore, repo, desc.Digest, gc.log)
 			if err != nil {
 				if errclass.IsBlobUnavailable(err) {
+					gc.memo(repo).RecordMiss(desc.Digest, err)
 					gc.log.Warn().Err(err).Str("module", "gc").Str("repository", repo).
 						Str("digest", desc.Digest.String()).Msg("skipping missing image index blob, continuing GC")
 
@@ -1343,6 +1344,7 @@ func (gc GarbageCollect) identifyManifestsReferencedInIndex(ctx context.Context,
 			image, err := gc.memo(repo).GetManifest(gc.imgStore, repo, desc.Digest, gc.log)
 			if err != nil {
 				if errclass.IsBlobUnavailable(err) {
+					gc.memo(repo).RecordMiss(desc.Digest, err)
 					gc.log.Warn().Err(err).Str("module", "gc").Str("repo", repo).
 						Str("digest", desc.Digest.String()).Msg("skipping missing image manifest blob, continuing GC")
 

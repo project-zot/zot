@@ -38,6 +38,7 @@ type WalkMemo struct {
 	mu                  sync.Mutex
 	indexes             map[godigest.Digest]ispec.Index
 	manifests           map[godigest.Digest]ispec.Manifest
+	misses              map[godigest.Digest]error
 	flight              singleflight.Group
 	prefetchParallelism int
 }
@@ -47,6 +48,7 @@ func NewWalkMemo() *WalkMemo {
 	return &WalkMemo{
 		indexes:             map[godigest.Digest]ispec.Index{},
 		manifests:           map[godigest.Digest]ispec.Manifest{},
+		misses:              map[godigest.Digest]error{},
 		prefetchParallelism: walkReadParallelism,
 	}
 }
@@ -62,10 +64,15 @@ func (m *WalkMemo) GetIndex(imgStore storageTypes.ImageStore, repo string, diges
 
 	m.mu.Lock()
 	idx, ok := m.indexes[digest]
+	missErr := m.misses[digest]
 	m.mu.Unlock()
 
 	if ok {
 		return idx, nil
+	}
+
+	if missErr != nil {
+		return ispec.Index{}, missErr
 	}
 
 	result, err, _ := m.flight.Do("i:"+digest.String(), func() (any, error) {
@@ -111,10 +118,15 @@ func (m *WalkMemo) GetManifest(imgStore storageTypes.ImageStore, repo string, di
 
 	m.mu.Lock()
 	man, ok := m.manifests[digest]
+	missErr := m.misses[digest]
 	m.mu.Unlock()
 
 	if ok {
 		return man, nil
+	}
+
+	if missErr != nil {
+		return ispec.Manifest{}, missErr
 	}
 
 	result, err, _ := m.flight.Do("m:"+digest.String(), func() (any, error) {
@@ -149,9 +161,19 @@ func (m *WalkMemo) GetManifest(imgStore storageTypes.ImageStore, repo string, di
 	return man, nil
 }
 
+func (m *WalkMemo) RecordMiss(digest godigest.Digest, err error) {
+	if m == nil || !errclass.IsBlobUnavailable(err) {
+		return
+	}
+
+	m.mu.Lock()
+	m.misses[digest] = err
+	m.mu.Unlock()
+}
+
 // UnseenDescriptors returns descriptors whose digests are not already in seen.
 // Nested Prefetch callers use this so Missing digests visited under one parent
-// are not re-fetched under every other parent (Missing is deliberately not memoized).
+// are not re-fetched under every other parent (Prefetch deliberately does not memoize Missing).
 func UnseenDescriptors(descs []ispec.Descriptor, seen map[godigest.Digest]struct{}) []ispec.Descriptor {
 	if len(descs) == 0 || len(seen) == 0 {
 		return descs
