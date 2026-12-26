@@ -618,7 +618,7 @@ func (rh *RouteHandler) GetManifest(response http.ResponseWriter, request *http.
 		return
 	}
 
-	if rh.c.MetaDB != nil && !streamed {
+	if rh.c.MetaDB != nil && !streamed && !isClusterReadFallback(request.Context()) {
 		// OnGetManifest only updates best-effort download bookkeeping (download count and
 		// last-pull timestamp). The manifest has already been retrieved and verified above, so a
 		// failure here must not fail the client's read. In particular, a burst of concurrent
@@ -663,7 +663,7 @@ func getReferrers(ctx context.Context, routeHandler *RouteHandler,
 	imgStore storageTypes.ImageStore, name string, digest godigest.Digest,
 	artifactTypes []string,
 ) (ispec.Index, error) {
-	if isSyncOnDemandEnabled(routeHandler.c) {
+	if !isClusterReadFallback(ctx) && isSyncOnDemandEnabled(routeHandler.c) {
 		routeHandler.c.Log.Info().Str("repository", name).Str("reference", digest.String()).
 			Msg("trying to get updated referrers by syncing on demand")
 
@@ -1222,7 +1222,7 @@ func (rh *RouteHandler) userMayMountBlob(
 func (rh *RouteHandler) resolveBlobPresence(
 	request *http.Request, imgStore storageTypes.ImageStore, repo string, digest godigest.Digest,
 ) (bool, int64, error) {
-	if rh.isHydrateBlobOnReadEnabled(repo) {
+	if !isClusterReadFallback(request.Context()) && rh.isHydrateBlobOnReadEnabled(repo) {
 		userCanMount, err := rh.userMayMountBlob(request, imgStore, digest, repo)
 		if err != nil {
 			return false, -1, err
@@ -1353,7 +1353,7 @@ func (rh *RouteHandler) CheckBlob(response http.ResponseWriter, request *http.Re
 		return
 	}
 
-	hasStreams := rh.repoHasStreams(name)
+	hasStreams := !isClusterReadFallback(request.Context()) && rh.repoHasStreams(name)
 
 	ok, blen, err := rh.resolveBlobPresence(request, imgStore, name, digest)
 	if maybeStreamingBlobPresence(hasStreams, ok, err) {
@@ -1759,7 +1759,7 @@ func (rh *RouteHandler) GetBlob(response http.ResponseWriter, request *http.Requ
 	}
 
 	// Before any storage lookup (see repoHasStreams).
-	hasStreams := rh.repoHasStreams(name)
+	hasStreams := !isClusterReadFallback(request.Context()) && rh.repoHasStreams(name)
 
 	// Keep ranged pulls on the proxy path so zot can preserve 206 semantics.
 	if !rangeHeaderPresent && rh.isBlobRedirectEnabled(name) {
@@ -3415,7 +3415,7 @@ func (rh *RouteHandler) getImageStore(name string) storageTypes.ImageStore {
 func getImageManifest(ctx context.Context, routeHandler *RouteHandler, imgStore storageTypes.ImageStore, name,
 	reference string, onStreamSynced func(manifest.Manifest),
 ) ([]byte, godigest.Digest, string, bool, error) {
-	syncEnabled := isSyncOnDemandEnabled(routeHandler.c)
+	syncEnabled := !isClusterReadFallback(ctx) && isSyncOnDemandEnabled(routeHandler.c)
 
 	_, digestErr := godigest.Parse(reference)
 	if digestErr == nil {
