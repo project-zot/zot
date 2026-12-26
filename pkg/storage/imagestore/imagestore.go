@@ -288,6 +288,14 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 	// "oci-layout" file - create if it doesn't exist
 	ilPath := path.Join(repoDir, ispec.ImageLayoutFile)
 	if _, err := is.storeDriver.Stat(ilPath); err != nil {
+		// Only a missing object means the repo is new. Any other error (a 503 or a
+		// timeout from remote storage) must not be taken as "absent".
+		if !errclass.IsStorageObjectMissing(err) {
+			is.log.Error().Err(err).Str("file", ilPath).Msg("failed to stat file")
+
+			return err
+		}
+
 		il := ispec.ImageLayout{Version: ispec.ImageLayoutVersion}
 
 		buf, err := json.Marshal(il)
@@ -307,6 +315,14 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 	// "index.json" file - create if it doesn't exist
 	indexPath := path.Join(repoDir, ispec.ImageIndexFile)
 	if _, err := is.storeDriver.Stat(indexPath); err != nil {
+		// Writing an empty index over an existing one drops every tag and manifest
+		// in the repo, so only do it when the index is really missing.
+		if !errclass.IsStorageObjectMissing(err) {
+			is.log.Error().Err(err).Str("file", indexPath).Msg("failed to stat file")
+
+			return err
+		}
+
 		index := ispec.Index{SchemaVersion: 2}
 
 		buf, err := json.Marshal(index)
