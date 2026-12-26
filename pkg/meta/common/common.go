@@ -224,6 +224,12 @@ func GetRepoTag(searchText string) (string, string, error) {
 	return repo, tag, nil
 }
 
+// HasTagPrefix reports whether the tag starts with the searched text. The case is ignored:
+// tags may contain upper case letters, but the search query is converted to lower case.
+func HasTagPrefix(tag, searchedTag string) bool {
+	return strings.HasPrefix(strings.ToLower(tag), strings.ToLower(searchedTag))
+}
+
 func MatchesArtifactTypes(descriptorMediaType string, artifactTypes []string) bool {
 	if len(artifactTypes) == 0 {
 		return true

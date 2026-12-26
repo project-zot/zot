@@ -79,7 +79,7 @@ type MetaDB interface { //nolint:interfacebloat
 	// SearchRepos searches for repos given a search string
 	SearchRepos(ctx context.Context, searchText string) ([]RepoMeta, error)
 
-	// SearchTags searches for images(repo:tag) given a search string
+	// SearchTags searches for images(repo:tag) given a search string, the case of the tag is ignored
 	SearchTags(ctx context.Context, searchText string) ([]FullImageMeta, error)
 
 	// FilterTags filters for images given a filter function
