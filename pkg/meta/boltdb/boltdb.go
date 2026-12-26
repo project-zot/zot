@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	godigest "github.com/opencontainers/go-digest"
@@ -603,7 +602,7 @@ func (bdw *BoltDB) SearchTags(ctx context.Context, searchText string,
 		protoRepoMeta.IsStarred = slices.Contains(userStars, protoRepoMeta.Name)
 
 		for tag, descriptor := range protoRepoMeta.Tags {
-			if !strings.HasPrefix(tag, searchedTag) || tag == "" {
+			if !common.HasTagPrefix(tag, searchedTag) || tag == "" {
 				continue
 			}
 
