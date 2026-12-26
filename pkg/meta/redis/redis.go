@@ -1094,7 +1094,7 @@ func (rc *RedisDB) SearchTags(ctx context.Context, searchText string) ([]mTypes.
 		protoRepoMeta.IsStarred = slices.Contains(userStars, protoRepoMeta.Name)
 
 		for tag, descriptor := range protoRepoMeta.Tags {
-			if !strings.HasPrefix(tag, searchedTag) || tag == "" {
+			if !common.HasTagPrefix(tag, searchedTag) || tag == "" {
 				continue
 			}
 

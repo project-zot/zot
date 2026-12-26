@@ -2945,6 +2945,19 @@ func RunMetaDBTests(t *testing.T, metaDB mTypes.MetaDB, preparationFuncs ...func
 				So(tags, ShouldContainKey, "0.1.0")
 			})
 
+			Convey("With upper case letters in the tag", func() {
+				err := metaDB.SetRepoReference(ctx, repo1, "RELEASE.2025-T1", image1.AsImageMeta())
+				So(err, ShouldBeNil)
+
+				// the global search converts its query to lower case
+				for _, query := range []string{"repo1:release.2025-t1", "repo1:RELEASE.2025", "repo1:Rel"} {
+					fullImageMetaList, err := metaDB.SearchTags(ctx, query)
+					So(err, ShouldBeNil)
+					So(len(fullImageMetaList), ShouldEqual, 1)
+					So(fullImageMetaList[0].Tag, ShouldResemble, "RELEASE.2025-T1")
+				}
+			})
+
 			Convey("With bad query", func() {
 				fullImageMetaList, err := metaDB.SearchTags(ctx, "repo:0.0.1:test")
 				So(err, ShouldNotBeNil)
