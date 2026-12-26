@@ -68,6 +68,15 @@ func (d *manifestDeleteFaultDriver) WriteFile(writePath string, content []byte) 
 	return d.Driver.WriteFile(writePath, content)
 }
 
+// Move fails the commit of index.json too: it is staged under .uploads, then moved into place.
+func (d *manifestDeleteFaultDriver) Move(sourcePath, destPath string) error {
+	if destPath == d.indexPath && d.writeErr != nil {
+		return d.writeErr
+	}
+
+	return d.Driver.Move(sourcePath, destPath)
+}
+
 func newManifestDeleteFixture(t *testing.T, faultDriver *manifestDeleteFaultDriver) (
 	*RouteHandler, storageTypes.ImageStore, *boltdb.BoltDB, image.Image, image.Image, *mocks.EventRecorderMock,
 ) {
