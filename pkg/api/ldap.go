@@ -58,6 +58,7 @@ func (lc *LDAPClient) Connect() error {
 			if !lc.SkipTLS {
 				config := &tls.Config{
 					InsecureSkipVerify: lc.InsecureSkipVerify, //nolint: gosec // InsecureSkipVerify is not true by default
+					ServerName:         lc.ServerName,
 					RootCAs:            lc.ClientCAs,
 				}
 
