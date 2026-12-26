@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -5176,6 +5177,102 @@ func (h *stagingHookDriver) Move(src, dst string) error {
 	}
 
 	return h.Driver.Move(src, dst)
+}
+
+func TestDeleteImageManifest_atomicIndexReplace(t *testing.T) {
+	Convey("DeleteImageManifest stages index.json under .uploads then renames it into place", t, func() {
+		const repo = "r1"
+
+		// armed once the repo is set up, so only the delete's own writes are hooked
+		var armed atomic.Bool
+
+		hookDriver := &stagingHookDriver{Driver: local.New(true)}
+
+		root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
+		defer cleanup()
+
+		storeController := storage.StoreController{DefaultStore: imgStore}
+		So(WriteImageToFileSystem(CreateRandomImage(), repo, "tag1", storeController), ShouldBeNil)
+		So(WriteImageToFileSystem(CreateRandomImage(), repo, "tag2", storeController), ShouldBeNil)
+
+		indexPath := path.Join(root, repo, ispec.ImageIndexFile)
+
+		before, err := os.ReadFile(indexPath)
+		So(err, ShouldBeNil)
+
+		Convey("a failed write never leaves index.json torn", func() {
+			// an overwrite that is not atomic, as Azure's delete-then-append: a failure part way
+			// leaves the file with only some of the new content
+			hookDriver.writeFileHook = func(filePath string, content []byte) (int, error, bool) {
+				if !armed.Load() || filepath.Base(filePath) != ispec.ImageIndexFile {
+					return 0, nil, false
+				}
+
+				n, err := hookDriver.Driver.WriteFile(filePath, content[:len(content)/2])
+				if err != nil {
+					return n, err, true
+				}
+
+				return n, io.ErrUnexpectedEOF, true
+			}
+			armed.Store(true)
+
+			So(imgStore.DeleteImageManifest(context.Background(), repo, "tag1", false), ShouldBeNil)
+
+			after, err := os.ReadFile(indexPath)
+			So(err, ShouldBeNil)
+
+			// whole: tag1 is gone, and tag2 is still there
+			var index ispec.Index
+			So(json.Unmarshal(after, &index), ShouldBeNil)
+
+			tags := []string{}
+
+			for _, desc := range index.Manifests {
+				if tag, ok := desc.Annotations[ispec.AnnotationRefName]; ok {
+					tags = append(tags, tag)
+				}
+			}
+
+			So(tags, ShouldResemble, []string{"tag2"})
+
+			_, _, _, err = imgStore.GetImageManifest(repo, "tag2")
+			So(err, ShouldBeNil)
+		})
+
+		Convey("a failed staging write leaves index.json and every tag unchanged", func() {
+			// the disk fills part way through the staging write, leaving a partial staging file
+			hookDriver.writeFileHook = func(filePath string, content []byte) (int, error, bool) {
+				if armed.Load() && filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
+					n, err := hookDriver.Driver.WriteFile(filePath, content[:len(content)/2])
+					if err != nil {
+						return n, err, true
+					}
+
+					return n, syscall.ENOSPC, true
+				}
+
+				return 0, nil, false
+			}
+			armed.Store(true)
+
+			So(imgStore.DeleteImageManifest(context.Background(), repo, "tag1", false), ShouldNotBeNil)
+
+			after, err := os.ReadFile(indexPath)
+			So(err, ShouldBeNil)
+			So(string(after), ShouldEqual, string(before))
+
+			for _, tag := range []string{"tag1", "tag2"} {
+				_, _, _, err = imgStore.GetImageManifest(repo, tag)
+				So(err, ShouldBeNil)
+			}
+
+			// the partial staging file is removed
+			uploadOrphans, err := filepath.Glob(path.Join(root, repo, storageConstants.BlobUploadDir, "*"))
+			So(err, ShouldBeNil)
+			So(uploadOrphans, ShouldBeEmpty)
+		})
+	})
 }
 
 func TestPutIndexContent_atomicReplace(t *testing.T) {
