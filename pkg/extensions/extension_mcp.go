@@ -25,10 +25,12 @@ func ValidateMCPConfig(mcpConfig *extconf.MCPConfig) error {
 	return mcp.ValidateConfig(mcpConfig)
 }
 
+// SetupMCPRoutes mounts the mcp route whenever the search extension, which it reads through, is enabled
+// at startup. Whether MCP itself is enabled is checked on every request, so that enabling it on a
+// configuration reload takes effect without a new route.
 func SetupMCPRoutes(conf *config.Config, router *mux.Router, metaDB mTypes.MetaDB, log log.Logger) {
-	extensionsConfig := conf.CopyExtensionsConfig()
-	if !extensionsConfig.IsMCPEnabled() || !extensionsConfig.IsSearchEnabled() {
-		log.Info().Msg("skip enabling the mcp route as the config prerequisites are not met")
+	if !conf.CopyExtensionsConfig().IsSearchEnabled() {
+		log.Info().Msg("skip enabling the mcp route as the search extension is not enabled")
 
 		return
 	}
@@ -37,7 +39,7 @@ func SetupMCPRoutes(conf *config.Config, router *mux.Router, metaDB mTypes.MetaD
 
 	mcpRouter := router.PathPrefix(constants.ExtMCP).Subrouter()
 	mcpRouter.Use(zcommon.AddExtensionSecurityHeaders())
-	mcpRouter.Use(zcommon.MaxBodySizeMiddleware(constants.MaxSearchBodySize))
+	mcpRouter.Use(zcommon.MaxBodySizeMiddleware(constants.MaxMCPBodySize))
 	mcpRouter.Methods(http.MethodPost, http.MethodGet, http.MethodDelete, http.MethodOptions).
 		Handler(mcp.NewHandler(conf, metaDB, log))
 

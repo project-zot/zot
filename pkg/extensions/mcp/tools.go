@@ -3,13 +3,16 @@ package mcp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/99designs/gqlgen/graphql"
+	"github.com/google/jsonschema-go/jsonschema"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	godigest "github.com/opencontainers/go-digest"
 
@@ -27,8 +30,9 @@ const maxQueryLength = 256
 
 // SearchImagesInput is the input of search_images.
 type SearchImagesInput struct {
-	Query string `json:"query"           jsonschema:"repository name or keyword to search for"`
-	Limit int    `json:"limit,omitempty" jsonschema:"maximum number of repositories to return, 1 to 100, default 20"`
+	Query  string `json:"query"            jsonschema:"repository name or keyword to search for"`
+	Limit  int    `json:"limit,omitempty"  jsonschema:"maximum number of repositories to return"`
+	Offset int    `json:"offset,omitempty" jsonschema:"number of repositories to skip, to get the next page"`
 }
 
 // GetImageInput is the input of get_image.
@@ -40,6 +44,8 @@ type GetImageInput struct {
 type ListReferrersInput struct {
 	Image         string   `json:"image"                   jsonschema:"repository:tag or repository@digest"`
 	ArtifactTypes []string `json:"artifactTypes,omitempty" jsonschema:"only return referrers of these artifact types"`
+	Limit         int      `json:"limit,omitempty"         jsonschema:"maximum number of referrers to return"`
+	Offset        int      `json:"offset,omitempty"        jsonschema:"number of referrers to skip, to get the next page"`
 }
 
 // toolEnv holds what a tool needs to answer one request on behalf of one caller.
@@ -56,6 +62,7 @@ func addTool[In, Out any](server *gomcp.Server, env *toolEnv, tool *gomcp.Tool,
 	handler func(ctx context.Context, env *toolEnv, input In) (Out, error),
 ) {
 	openWorld := false
+	tool.InputSchema = inputSchema[In](env.limits)
 	tool.Annotations = &gomcp.ToolAnnotations{
 		Title:          tool.Title,
 		ReadOnlyHint:   true,
@@ -100,6 +107,30 @@ func addTool[In, Out any](server *gomcp.Server, env *toolEnv, tool *gomcp.Tool,
 
 			return nil, output, err
 		})
+}
+
+// inputSchema returns the input schema of a tool with the configured limits advertised, so that an
+// agent knows the largest page it may ask for. The SDK rejects arguments outside these bounds.
+func inputSchema[In any](limits limits) any {
+	schema, err := jsonschema.For[In](&jsonschema.ForOptions{})
+	if err != nil {
+		// Let the SDK infer the schema itself.
+		return nil
+	}
+
+	if property, ok := schema.Properties["limit"]; ok {
+		minimum, maximum := 1.0, float64(limits.maxResults)
+		property.Minimum = &minimum
+		property.Maximum = &maximum
+		property.Default = json.RawMessage(strconv.Itoa(limits.defaultLimit()))
+	}
+
+	if property, ok := schema.Properties["offset"]; ok {
+		minimum := 0.0
+		property.Minimum = &minimum
+	}
+
+	return schema
 }
 
 func callerName(uac *reqCtx.UserAccessControl) string {
@@ -148,7 +179,7 @@ func searchImages(ctx context.Context, env *toolEnv, input SearchImagesInput) (S
 			zerr.ErrMCPInvalidArgument, maxQueryLength)
 	}
 
-	limit, err := env.limits.resolveLimit(input.Limit)
+	limit, offset, err := env.limits.resolvePage(input.Limit, input.Offset)
 	if err != nil {
 		return output, err
 	}
@@ -159,16 +190,22 @@ func searchImages(ctx context.Context, env *toolEnv, input SearchImagesInput) (S
 		return output, err
 	}
 
-	output.Total = len(repoMetaList)
-	output.Truncated = len(repoMetaList) > limit
-
 	// Select the page by relevance, then by name, before loading any image metadata, so that the cost
 	// of a call grows with the limit and not with the number of matching repositories.
 	slices.SortFunc(repoMetaList, func(left, right mTypes.RepoMeta) int {
 		return cmp.Or(cmp.Compare(left.Rank, right.Rank), strings.Compare(left.Name, right.Name))
 	})
 
-	page := repoMetaList[:min(len(repoMetaList), limit)]
+	page := pageOf(repoMetaList, offset, limit)
+	output.Total = len(repoMetaList)
+	output.Truncated = offset+len(page) < len(repoMetaList)
+
+	// SearchRepos checks access to a repository as a whole. Policy conditions may still hide some of
+	// its tags, so the summary of such a repository is built from the tags the caller can read.
+	partial := make([]bool, len(page))
+	for index := range page {
+		page[index], partial[index] = restrictToReadableTags(env.uac, page[index])
+	}
 
 	imageMetaMap, err := env.metaDB.FilterImageMeta(ctx, mTypes.GetLatestImageDigests(page))
 	if err != nil {
@@ -176,20 +213,74 @@ func searchImages(ctx context.Context, env *toolEnv, input SearchImagesInput) (S
 	}
 
 	// Vulnerability data is not computed.
-	for _, repoMeta := range page {
+	for index, repoMeta := range page {
 		result := toRepositoryResult(convert.RepoMeta2RepoSummary(ctx, repoMeta, imageMetaMap), env.limits.maxResults)
-
-		// SearchRepos checks access to the repository only; leave out a newest image whose tag
-		// the caller's policy conditions do not let it read.
-		if result.NewestImage != nil &&
-			!env.uac.CanOnResource(constants.ReadPermission, result.Name, result.NewestImage.Tag) {
-			result.NewestImage = nil
-		}
+		result.Partial = partial[index]
 
 		output.Repositories = append(output.Repositories, result)
 	}
 
 	return output, nil
+}
+
+// restrictToReadableTags returns repoMeta reduced to the tags the caller can read, and whether any tag
+// was left out. Repository-wide totals, such as size and platforms, also count the hidden tags and are
+// then dropped, and the newest image is chosen among the readable tags.
+func restrictToReadableTags(uac *reqCtx.UserAccessControl, repoMeta mTypes.RepoMeta) (mTypes.RepoMeta, bool) {
+	readable := make(map[mTypes.Tag]mTypes.Descriptor, len(repoMeta.Tags))
+
+	for tag, descriptor := range repoMeta.Tags {
+		if uac.CanOnResource(constants.ReadPermission, repoMeta.Name, tag) {
+			readable[tag] = descriptor
+		}
+	}
+
+	if len(readable) == len(repoMeta.Tags) {
+		return repoMeta, false
+	}
+
+	repoMeta.Tags = readable
+	repoMeta.Platforms = nil
+	repoMeta.Vendors = nil
+	repoMeta.Size = 0
+	repoMeta.LastUpdatedImage = newestReadableImage(readable, repoMeta.LastUpdatedImage)
+
+	return repoMeta, true
+}
+
+// newestReadableImage keeps the newest image of the repository if its tag is readable, and otherwise
+// picks the readable tag tagged last, the greatest name breaking ties.
+func newestReadableImage(readable map[mTypes.Tag]mTypes.Descriptor, newest *mTypes.LastUpdatedImage,
+) *mTypes.LastUpdatedImage {
+	if newest != nil {
+		if descriptor, ok := readable[newest.Tag]; ok && descriptor.Digest == newest.Digest {
+			return newest
+		}
+	}
+
+	var result *mTypes.LastUpdatedImage
+
+	for tag, descriptor := range readable {
+		if result != nil && cmp.Or(descriptor.TaggedTimestamp.Compare(result.TaggedTimestamp),
+			strings.Compare(tag, result.Tag)) <= 0 {
+			continue
+		}
+
+		result = &mTypes.LastUpdatedImage{Descriptor: descriptor, Tag: tag}
+	}
+
+	if result != nil && !result.TaggedTimestamp.IsZero() {
+		result.LastUpdated = &result.TaggedTimestamp
+	}
+
+	return result
+}
+
+// pageOf returns the items of a page, which is empty when offset is past the end.
+func pageOf[T any](items []T, offset, limit int) []T {
+	start := min(offset, len(items))
+
+	return items[start:min(start+limit, len(items))]
 }
 
 func getImage(ctx context.Context, env *toolEnv, input GetImageInput) (GetImageOutput, error) {
@@ -252,16 +343,27 @@ func listReferrers(ctx context.Context, env *toolEnv, input ListReferrersInput) 
 		digest = descriptor.Digest
 	}
 
+	limit, offset, err := env.limits.resolvePage(input.Limit, input.Offset)
+	if err != nil {
+		return output, err
+	}
+
 	referrers, err := env.metaDB.GetReferrersInfo(repo, godigest.Digest(digest), input.ArtifactTypes)
 	if err != nil {
 		return output, err
 	}
 
+	// Pages are stable only if the order is.
+	slices.SortFunc(referrers, func(left, right mTypes.ReferrerInfo) int {
+		return strings.Compare(left.Digest, right.Digest)
+	})
+
+	page := pageOf(referrers, offset, limit)
 	output.Digest = digest
 	output.Total = len(referrers)
-	output.Truncated = len(referrers) > env.limits.maxResults
+	output.Truncated = offset+len(page) < len(referrers)
 
-	for _, referrer := range referrers[:min(len(referrers), env.limits.maxResults)] {
+	for _, referrer := range page {
 		output.Referrers = append(output.Referrers, ReferrerResult{
 			ArtifactType: referrer.ArtifactType,
 			MediaType:    referrer.MediaType,

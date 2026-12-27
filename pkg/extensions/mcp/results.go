@@ -45,6 +45,8 @@ type RepositoryResult struct {
 	// TotalPlatforms counts every platform of the repository, also those not returned.
 	TotalPlatforms int             `json:"totalPlatforms"`
 	NewestImage    *ImageRefResult `json:"newestImage,omitempty"`
+	// Partial is set when access policy hides some tags; size and platforms are then left out.
+	Partial bool `json:"partial,omitempty" jsonschema:"true when some tags are hidden"`
 }
 
 // SearchImagesOutput is the result of search_images.

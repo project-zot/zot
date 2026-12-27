@@ -112,6 +112,9 @@ func TestCommands(t *testing.T) {
 		_, err = execute(append(auth, "load", "--concurrency", "0", "echo")...)
 		So(errors.Is(err, errInvalidArguments), ShouldBeTrue)
 
+		_, err = execute(append(auth, "load", "--duration=-1s", "--requests", "2", "echo")...)
+		So(errors.Is(err, errInvalidArguments), ShouldBeTrue)
+
 		_, err = execute(append(auth, "load", "echo", "[]")...)
 		So(errors.Is(err, errInvalidArguments), ShouldBeTrue)
 

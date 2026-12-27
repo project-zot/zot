@@ -222,7 +222,7 @@ func TestMCPExtension(t *testing.T) {
 }
 
 func TestSetupMCPRoutes(t *testing.T) {
-	Convey("The mcp route is only set up when its prerequisites are met", t, func() {
+	Convey("The mcp route is set up whenever search is enabled", t, func() {
 		enable, disable := true, false
 
 		routeExists := func(conf *config.Config) bool {
@@ -244,9 +244,13 @@ func TestSetupMCPRoutes(t *testing.T) {
 		conf.Extensions.Search.Enable = &disable
 		So(routeExists(conf), ShouldBeFalse)
 
+		// MCP itself is checked on every request, so that it can be enabled on a reload.
 		conf.Extensions.Search.Enable = &enable
 		conf.Extensions.MCP.Enable = &disable
-		So(routeExists(conf), ShouldBeFalse)
+		So(routeExists(conf), ShouldBeTrue)
+
+		conf.Extensions.MCP = nil
+		So(routeExists(conf), ShouldBeTrue)
 	})
 
 	Convey("The mcp config is validated", t, func() {
@@ -255,5 +259,43 @@ func TestSetupMCPRoutes(t *testing.T) {
 		So(extensions.ValidateMCPConfig(&extconf.MCPConfig{
 			Tools: &extconf.MCPToolsConfig{Allow: []string{"push_image"}},
 		}), ShouldNotBeNil)
+	})
+}
+
+func TestMCPEnabledOnReload(t *testing.T) {
+	Convey("MCP can be enabled on a configuration reload", t, func() {
+		enable, disable := true, false
+		access := &extconf.MCPAccessConfig{AllowAnonymous: true}
+
+		conf := config.New()
+		conf.HTTP.Port = "0"
+		conf.Extensions = &extconf.ExtensionConfig{
+			Search: &extconf.SearchConfig{Enable: &enable},
+			MCP:    &extconf.MCPConfig{Enable: &disable, Access: access},
+		}
+
+		ctlr := api.NewController(conf)
+		ctlr.Config.Storage.RootDirectory = t.TempDir()
+
+		ctrlManager := test.NewControllerManager(ctlr)
+
+		baseURL := ctrlManager.StartAndWait()
+		defer ctrlManager.StopServer()
+
+		ctx := context.Background()
+
+		_, err := connectMCP(ctx, baseURL, "", "")
+		So(err, ShouldNotBeNil)
+
+		newConf := config.New()
+		newConf.Extensions = &extconf.ExtensionConfig{
+			Search: &extconf.SearchConfig{Enable: &enable},
+			MCP:    &extconf.MCPConfig{Enable: &enable, Access: access},
+		}
+		ctlr.Config.UpdateReloadableConfig(newConf)
+
+		session, err := connectMCP(ctx, baseURL, "", "")
+		So(err, ShouldBeNil)
+		So(session.Close(), ShouldBeNil)
 	})
 }

@@ -16,7 +16,7 @@ const (
 
 	// DefaultMaxResults is used when limits.maxResults is not configured.
 	DefaultMaxResults = 50
-	// MaxResultsCeiling is the largest value limits.maxResults and a tool's limit argument can take.
+	// MaxResultsCeiling is the largest value limits.maxResults can take.
 	MaxResultsCeiling = 100
 	// DefaultCallTimeout is used when limits.callTimeout is not configured.
 	DefaultCallTimeout = 30 * time.Second
@@ -141,14 +141,25 @@ func effectiveLimits(mcpConfig *extconf.MCPConfig) limits {
 	return result
 }
 
-// resolveLimit turns the limit argument of a tool into the number of results to return.
-func (l limits) resolveLimit(requested int) (int, error) {
-	switch {
-	case requested == 0:
-		return min(defaultLimit, l.maxResults), nil
-	case requested < 0 || requested > MaxResultsCeiling:
-		return 0, fmt.Errorf("%w: limit must be between 1 and %d", zerr.ErrMCPInvalidArgument, MaxResultsCeiling)
-	default:
-		return min(requested, l.maxResults), nil
+// defaultLimit is the page size of a tool when the agent does not pass a limit.
+func (l limits) defaultLimit() int {
+	return min(defaultLimit, l.maxResults)
+}
+
+// resolvePage validates the limit and offset an agent passed, and returns the page to read. A limit
+// of 0 means the default.
+func (l limits) resolvePage(requested, offset int) (int, int, error) {
+	if requested < 0 || requested > l.maxResults {
+		return 0, 0, fmt.Errorf("%w: limit must be between 1 and %d", zerr.ErrMCPInvalidArgument, l.maxResults)
 	}
+
+	if offset < 0 {
+		return 0, 0, fmt.Errorf("%w: offset must not be negative", zerr.ErrMCPInvalidArgument)
+	}
+
+	if requested == 0 {
+		return l.defaultLimit(), offset, nil
+	}
+
+	return requested, offset, nil
 }

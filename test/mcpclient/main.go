@@ -144,7 +144,7 @@ func newLoadCmd(conn *connection) *cobra.Command {
 			"The exit code is 3 when the error rate exceeds --max-error-rate.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if opts.concurrency < 1 || (opts.duration <= 0 && opts.requests < 1) {
+			if opts.concurrency < 1 || opts.duration < 0 || (opts.duration == 0 && opts.requests < 1) {
 				return fmt.Errorf("%w: --concurrency and --requests or --duration must be positive", errInvalidArguments)
 			}
 

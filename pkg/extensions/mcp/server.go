@@ -105,7 +105,7 @@ func (g *gate) ServeHTTP(response http.ResponseWriter, request *http.Request) {
 	// The configuration is read on every request so that disabling MCP or changing its access
 	// policy takes effect on a configuration reload.
 	extensionsConfig := g.conf.CopyExtensionsConfig()
-	if !extensionsConfig.IsMCPEnabled() {
+	if !extensionsConfig.IsMCPEnabled() || !extensionsConfig.IsSearchEnabled() {
 		g.writeError(response, http.StatusNotFound, "mcp endpoint is not enabled")
 
 		return
