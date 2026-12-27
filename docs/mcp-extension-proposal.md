@@ -95,16 +95,27 @@ The cost class reflects how much work a call can cause, and drives the usage lim
 - **High:** work proportional to every image in the registry, such as comparing layers or checking cached vulnerability
   results across all images. Disabled by default.
 
+**Dependencies.** The extension reads through the search extension's metadata, so search must be enabled (`zot verify`
+rejects MCP without it). Each capability is advertised only when the extensions it needs are built in and enabled: the
+vulnerability tools need CVE scanning (trivy, configured today under `search.cve`), and signature verification details
+need image trust. A build or configuration without them simply lists fewer tools. Moving the CVE configuration out of
+the search extension, so that scanning can be enabled on its own, is worth considering as a separate change; MCP would
+follow wherever that configuration lives.
+
 Tool names, parameters and result fields below are proposed for review.
 
 **Conventions shared by all tools**
 
 - Every tool is annotated as read-only and idempotent (`readOnlyHint: true`, `idempotentHint: true`).
 - Image references use `repository:tag`, or `repository@digest` where noted.
-- `limit` is capped by the operator's `maxResults` setting. Results report a total and a `truncated` flag, so agents
-  know when more data exists instead of retrying.
-- Results are paged before they are enriched: signature and vulnerability data is computed only for the items that
-  are returned, never for a full repository or registry that is truncated afterwards.
+- Every paged tool takes `limit` and `offset`. `limit` defaults to 20 and is capped by the operator's `maxResults`
+  setting, which each tool's input schema advertises as the maximum. Results report a total and a `truncated` flag;
+  when more data exists, the agent passes `offset` to get the next page instead of retrying.
+- The page bounds enrichment: signature and vulnerability data is computed only for the items that are returned. It
+  does not always bound the lookup underneath. `get_repository` (GraphQL `getImageList`) still loads every tag of the
+  repository and builds a summary for each before it pages, which is why it is medium cost. `list_base_images` and
+  `list_derived_images` filter tags across every repository before the page, which is why they are high cost and off
+  by default.
 - Results are returned as structured JSON (`structuredContent`) plus a text copy for clients that only display text.
 - Results that zot infers rather than verifies are labeled as such. Image lineage, for example, is derived from shared
   layers, not from build provenance, so lineage results carry `inferred: true`.
@@ -130,7 +141,8 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>search_images</code></td>
       <td>
         <code>query</code> (required): name or keyword<br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>Matching repositories with newest image, last update, platforms and size</td>
       <td>
@@ -142,7 +154,8 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>get_repository</code></td>
       <td>
         <code>repository</code> (required)<br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         One page of tags, newest first (requested with <code>sortBy: UPDATE_TIME</code>, since the query sorts
@@ -176,7 +189,9 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>list_referrers</code></td>
       <td>
         <code>image</code> (required): <code>repository:tag</code> or <code>repository@digest</code><br>
-        <code>artifact_types</code>: optional filter
+        <code>artifact_types</code>: optional filter<br>
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         OCI referrers of the image, such as SBOMs, attestations and signatures stored as referrers: artifact type,
@@ -196,7 +211,8 @@ exposes the same data to agents with the limits described in the [security model
         <code>severity</code>: <code>CRITICAL</code>, <code>HIGH</code>, <code>MEDIUM</code>, <code>LOW</code> or
         <code>UNKNOWN</code><br>
         <code>search</code>: CVE ID or title<br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         Counts by severity; for each CVE its ID, severity, title and affected packages with installed and fixed versions
@@ -212,7 +228,8 @@ exposes the same data to agents with the limits described in the [security model
         <code>image</code> (required): image being evaluated<br>
         <code>compared_to</code> (required): reference image<br>
         <code>platform</code>: <code>os/arch</code><br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         <code>introduced</code>: CVEs only in <code>image</code>; <code>resolved</code>: CVEs only in
@@ -229,12 +246,13 @@ exposes the same data to agents with the limits described in the [security model
         <code>cve_id</code> (required)<br>
         <code>repository</code> (required)<br>
         <code>platform</code>: <code>os/arch</code><br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
-        Tags in which the CVE is fixed for at least one platform, newest first. For each tag: the fixed platforms and
-        the platforms still affected, each with its manifest digest. With <code>platform</code>, only tags fixed for
-        that platform
+        Tags in which the CVE appears fixed for at least one platform, newest first, each with its fixed platforms and
+        their manifest digests. "Fixed" follows zot's existing heuristic, described below the table. With
+        <code>platform</code>, only tags fixed for that platform
       </td>
       <td>
         <code>zli cve fixed team/api CVE-2026-1234</code><br>
@@ -245,7 +263,8 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>list_base_images</code></td>
       <td>
         <code>image</code> (required): <code>repository:tag</code><br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         Candidate base images: images whose layers are a prefix of this image's layers. Inferred from shared layers,
@@ -260,7 +279,8 @@ exposes the same data to agents with the limits described in the [security model
       <td><code>list_derived_images</code></td>
       <td>
         <code>image</code> (required): <code>repository:tag</code><br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         Candidate derived images: images whose layers start with this image's layers. Inferred from shared layers,
@@ -276,7 +296,8 @@ exposes the same data to agents with the limits described in the [security model
       <td>
         <code>cve_id</code> (required)<br>
         <code>platform</code>: <code>os/arch</code><br>
-        <code>limit</code>: 1 to 100, default 20
+        <code>limit</code>: up to <code>maxResults</code>, default 20<br>
+        <code>offset</code>: to get the next page
       </td>
       <td>
         Affected images: repository, tag, digest, last update; images without a completed scan are counted as
@@ -289,6 +310,19 @@ exposes the same data to agents with the limits described in the [security model
     </tr>
   </tbody>
 </table>
+
+**`find_fixed_tags` contract.** The tool wraps the same function as GraphQL `ImageListWithCVEFixed` and
+`zli cve fixed` (`GetImageListWithCVEFixed`), whose behavior shapes the result:
+
+- That function walks every tag and scans each manifest, so the cache-only check (see Layer 4) is made per manifest,
+  before each scan, not once before the query.
+- A manifest whose scan errors, or that is not scannable, counts as vulnerable there. The tool therefore records a
+  cache miss itself and reports it as not scanned, never as still affected.
+- When no tag of the repository is vulnerable, the function returns every tag. GraphQL and `zli` rely on that, so the
+  tool does not change it; it reports this case explicitly instead of presenting every tag as a fix.
+- `GetFixedTags` assumes a single timeline: a tag counts as fixed if it is newer than the last vulnerable one, so an
+  older image may hold the fix while a newer one does not. A hit is described to the agent as that heuristic. For an
+  index, only the manifests considered fixed are kept, so the platforms still affected are not part of the result.
 
 **Example**
 
@@ -305,7 +339,8 @@ The entry for `list_image_vulnerabilities` in a `tools/list` response:
       "image": { "type": "string", "description": "repository:tag or repository@digest" },
       "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"] },
       "search": { "type": "string", "description": "Filter by CVE ID or title" },
-      "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+      "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
+      "offset": { "type": "integer", "minimum": 0 }
     },
     "required": ["image"],
     "additionalProperties": false
@@ -313,6 +348,9 @@ The entry for `list_image_vulnerabilities` in a `tools/list` response:
   "annotations": { "readOnlyHint": true, "idempotentHint": true }
 }
 ```
+
+The `maximum` of `limit` is the operator's configured `maxResults`, 50 in the
+[example configuration](#operator-controls).
 
 A call and its result (`structuredContent`, shortened):
 
@@ -380,7 +418,7 @@ flowchart TB
 
     subgraph mcp_ext["New: MCP extension"]
         policy["MCP access policy<br/>may this identity use MCP<br/>and this capability?<br/>narrows, never widens"]
-        limits["MCP usage limits<br/>calls per minute, calls in flight,<br/>cost budget, timeouts"]
+        limits["MCP usage limits<br/>calls per minute, calls in flight,<br/>cost budget, timeouts,<br/>result caps"]
         proto["MCP protocol handler<br/>official MCP Go SDK, stateless"]
         catalog["Capability catalog<br/>fixed, reviewed, read-only queries"]
         shape["Response shaping<br/>compact, bounded, sanitized"]
@@ -388,7 +426,7 @@ flowchart TB
     end
 
     subgraph existing_core["Existing zot services (unchanged)"]
-        search["Search extension<br/>query budgets enforced"]
+        search["Search extension code<br/>called in process"]
         meta[("Metadata database<br/>permission-filtered")]
         cve["Vulnerability scanning"]
     end
@@ -585,14 +623,16 @@ flowchart TB
     L3["Layer 3: Authorization<br/>who may use MCP, which capabilities, which repositories"]
     L4["Layer 4: Consumption<br/>rate, concurrency and cost budgets per identity; timeouts; result caps"]
     L5["Layer 5: Data minimization<br/>metadata only, compact fields, sanitized text"]
-    L6["Layer 6: Accountability<br/>audit records, metrics, optional event sinks"]
+    L6["Layer 6: Accountability<br/>audit records, metrics, event sinks when events are enabled"]
     L0 --> L1 --> L2 --> L3 --> L4 --> L5 --> L6
 ```
 
 **Layer 0: operator opt-in.** The extension must be included at build time and enabled in configuration. zot reloads
 only some settings at runtime today (for example authentication and access control), so the `mcp` section is added to
-them, and the handler checks it on every request. Disabling MCP in the configuration file therefore takes effect on
-reload without a restart, providing a kill switch.
+them, and the handler checks it on every request. A reload does not mount new routes, so the MCP route is mounted
+whenever the extension is built in and search is enabled at startup, and `enable` decides per request whether it
+answers. Enabling or disabling MCP in the configuration file therefore takes effect on reload without a restart,
+providing a kill switch. Search itself must be enabled at startup.
 
 **Layer 1: transport.** TLS is strongly recommended and the existing request body limits and security headers apply.
 Requests with an unexpected `Origin` header are rejected, and cross-origin access is denied unless explicitly allowed.
@@ -606,13 +646,15 @@ The MCP access policy, usage limits and audit records all need a caller identity
 
 - **Username-based mechanisms** (htpasswd, LDAP, OpenID Connect login sessions, API keys, mTLS) and **OIDC bearer
   tokens**, whose claims zot already maps to a username and groups, provide that username and those groups directly.
-- **Distribution-spec bearer tokens** carry repository scopes, but today zot does not attach a username or groups to
-  such requests, so the caller looks anonymous. For MCP, the token's verified `sub` (subject) claim is used as the
-  caller identity, which requires carrying the subject into the request context (a small change to bearer
-  authentication). These callers have no groups, so they can only be admitted through `allowedUsers`; repository
-  visibility remains limited to the token's scopes.
-- **Tokens without a subject**, and unauthenticated requests, are treated as anonymous: they are denied unless
-  `allowAnonymous` is enabled, and if allowed they are limited per client address.
+- **Distribution-spec bearer tokens** carry repository scopes, but zot does not attach a username or groups to such
+  requests. MCP treats these callers as authenticated without a name: they are admitted when neither `allowedUsers`
+  nor `allowedGroups` is configured, and refused otherwise, since they cannot match either list. They see only the
+  repositories their token grants, and are limited and audited per client address, like anonymous callers. The
+  token's `sub` claim is not used as the caller identity. If a subject mapping is added later, `sub` must not become
+  the username that zot's access control configuration matches: otherwise a token issued for one repository to someone
+  who is an admin in that configuration would see every repository.
+- **Unauthenticated requests** are treated as anonymous: they are denied unless `allowAnonymous` is enabled, and if
+  allowed they are limited per client address.
 
 **Layer 3: authorization.** This layer combines zot's existing access control with one new, MCP-specific gate:
 
@@ -678,14 +720,17 @@ flowchart LR
   Vulnerability searches across all images consume more budget than describing one image.
 - A timeout on every call and a maximum number of results per call, with totals reported so the agent knows results
   were truncated instead of retrying.
-- The search layer's existing query complexity and size budgets still apply underneath.
+- A request body limit on the MCP route, set the same way as the search route's. The GraphQL parser, complexity and
+  body budgets sit on the GraphQL handler and do not apply to tools, which call zot's search code in process; the
+  limits in this list are the ones that wrap each call.
 
 **Vulnerability capabilities never start a scan.** zot scans images in the background and caches the results in memory.
 Vulnerability summaries embedded in image results already read only that cache. The vulnerability list, diff, fixed-tag
 and affected-image queries, however, start a scan when they miss the cache, and that scan is detached from the caller's
 request: a timeout would stop the wait but not the scan, and repeated agent calls could queue scan work beyond any
 per-call limit. The extension therefore runs these queries in a cache-only mode: for a single image it checks the cache
-before running the query, and for registry-wide queries it needs a cache-only option in the vulnerability layer, which
+before running the query, for the fixed-tag query it checks the cache for each manifest before it is scanned, and for
+registry-wide queries it needs a cache-only option in the vulnerability layer, which
 is a small addition to zot. If results for an image are not available yet, the agent receives a clear "scan not yet
 available" result (or, for registry-wide tools, a `not_scanned` count) and can retry later. This keeps the work done for
 every MCP call bounded by its timeout.
@@ -697,11 +742,12 @@ content, no credentials, no server configuration, and no other users' preference
 length-limited and stripped of control characters. Results are returned as structured data that clients can display
 or reason over without treating them as instructions.
 
-**Layer 6: accountability.** Each call produces an audit record with the identity, capability, outcome, result count
-and latency (argument values are not logged by default). Per-capability metrics are exposed through the existing
-metrics extension, and audit records can optionally be sent to the existing events extension sinks (HTTP or NATS)
-for integration with SIEM tooling. These destinations are set only in operator configuration; nothing in an MCP
-request can add or change them.
+**Layer 6: accountability.** Each call produces an audit record with the identity, capability, outcome, result count and
+latency (argument values are not logged by default). Per-capability metrics are exposed through the existing metrics
+extension, and audit records are sent to the existing events extension sinks (HTTP or NATS) whenever the events
+extension is enabled (`extensions.events.enable`), for integration with SIEM tooling. There is no separate MCP switch:
+an operator who enabled events already asked for records on those sinks. These destinations are set only in operator
+configuration; nothing in an MCP request can add or change them.
 
 ### Operator controls
 
@@ -727,8 +773,7 @@ Indicative configuration, illustrating the intended controls. Field names and de
         "costBudgetPerMinute": 100,
         "callTimeout": "30s",
         "maxResults": 50
-      },
-      "audit": { "events": true }
+      }
     }
   }
 }
@@ -741,7 +786,6 @@ Indicative configuration, illustrating the intended controls. Field names and de
 | `access.allowedGroups` / `allowedUsers` | all authenticated users | Restrict who may use MCP |
 | `tools.allow` / `deny` | low- and medium-cost tools | `allow` enables off-by-default tools; `deny` disables tools |
 | `limits.*` | conservative values | Bound rate, concurrency, cost and result size per identity |
-| `audit.events` | `false` | Forward audit records to configured event sinks |
 
 ### Recommended deployment profile
 
@@ -764,7 +808,8 @@ For production registries, the proposal recommends and documents:
 - **Performance.** Capabilities reuse existing search paths and their caches. Cost budgets and timeouts protect the
   registry's primary workload (pulls and pushes) from agent traffic.
 - **Configuration reload.** Enablement, access policy and limits are added to zot's runtime-reloadable settings, so
-  they change without a restart.
+  they change without a restart. Because a reload does not mount routes, the MCP route is mounted whenever the
+  extension is built in and search is enabled at startup, and `enable` is checked on every request.
 - **Documentation.** User documentation will cover client setup, the security profile above and guidance for client
   operators on handling untrusted registry content.
 
@@ -852,14 +897,22 @@ The feature is delivered in small, independently reviewable PRs after this propo
 ## Open questions
 
 1. Is the official MCP Go SDK acceptable as a dependency when limited to builds that include the extension?
+   **Resolved:** yes; it is linked only into builds that include the extension. See also
+   [dependencies](#1-tools-exposed-to-agents).
 2. Should the extension eventually join zot's default build, or remain opt-in at build time?
+   **Resolved:** extended binary only. The `mcp` build tag is part of the extended build's default extensions, not of
+   the minimal binary. It adds about 1.55 MB (0.8%) to a 203 MB stripped extended binary, and is off at runtime
+   unless enabled.
 3. Should zot advertise OAuth protected resource metadata (RFC 9728) when OIDC or bearer authentication is configured,
    so MCP clients can discover how to authenticate automatically?
 4. Should usage limits be shared across instances in cluster deployments, and if so, through which mechanism?
 5. Is the initial capability catalog the right starting set, and are the proposed cost classes reasonable?
+   **Resolved:** the starting catalog and cost classes stay as proposed.
 6. Should audit records always be emitted to event sinks when the events extension is enabled, or remain opt-in?
+   **Resolved:** they are sent whenever the events extension is enabled, with no separate switch.
 7. Should distribution-spec bearer-token callers be supported in the first phase through their `sub` claim, or
-   deferred to a later phase?
+   deferred to a later phase? **Partly resolved:** no `sub` mapping in the first phase. Still to confirm: whether the
+   handling described in [Layer 2](#defense-in-depth-how-agents-are-limited) is acceptable for phase 1.
 
 ## Related
 
