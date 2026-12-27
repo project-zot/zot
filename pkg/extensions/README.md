@@ -42,4 +42,5 @@ package extensions
 
 - the available extensions that can be used at the moment are: <b>sync, search, scrub, metrics, lint, ui, mgmt, userprefs, imagetrust </b>.
 NOTE: When multiple extensions are used, they should be listed in the above presented order.
+The `otel` extension has no build tag. Every zot binary contains it.
 

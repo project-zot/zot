@@ -34,6 +34,7 @@ import (
 	scheduler "zotregistry.dev/zot/v2/pkg/scheduler"
 	storage "zotregistry.dev/zot/v2/pkg/storage"
 	gc "zotregistry.dev/zot/v2/pkg/storage/gc"
+	telemetry "zotregistry.dev/zot/v2/pkg/telemetry"
 )
 
 const (
@@ -51,6 +52,7 @@ type Controller struct {
 	Audit             *log.Logger
 	Server            *http.Server
 	Metrics           monitoring.MetricServer
+	Telemetry         *telemetry.Provider
 	EventRecorder     events.Recorder
 	// EventRecorder, typed so a reload can replace what it points at
 	eventReloader *events.ReloadableRecorder
@@ -159,6 +161,20 @@ func (c *Controller) TLSEnabled() bool {
 	return tlsConfig != nil && tlsConfig.Key != "" && tlsConfig.Cert != ""
 }
 
+// metricsPath returns the configured path of the Prometheus metrics endpoint, or "" if it is not configured.
+func (c *Controller) metricsPath() string {
+	extensionsConfig := c.Config.CopyExtensionsConfig()
+	if !extensionsConfig.IsMetricsEnabled() {
+		return ""
+	}
+
+	if prometheusConfig := extensionsConfig.GetMetricsPrometheusConfig(); prometheusConfig != nil {
+		return prometheusConfig.Path
+	}
+
+	return ""
+}
+
 func (c *Controller) Run() error {
 	if err := c.initCookieStore(); err != nil {
 		return err
@@ -168,6 +184,12 @@ func (c *Controller) Run() error {
 
 	// setup HTTP API router
 	engine := mux.NewRouter()
+
+	// add the route template to the request span and the HTTP metrics, only if traces or metrics are on
+	httpInstrumentation := c.Telemetry.HTTPInstrumentationEnabled()
+	if httpInstrumentation {
+		engine.Use(spanRouteNameMiddleware)
+	}
 
 	// rate-limit HTTP requests if enabled
 	ratelimitConfig := c.Config.CopyRatelimit()
@@ -206,12 +228,20 @@ func (c *Controller) Run() error {
 	if err != nil {
 		return err
 	}
+
+	// mux.Router only runs its Use() middlewares for matched routes, so
+	// unmatched requests (404/405) would otherwise skip HSTS. Wrap the
+	// whole router here so every response gets it.
+	handler := StrictTransportSecurityHandler()(c.Router)
+
+	// Without traces and metrics, requests pay no OTel cost.
+	if httpInstrumentation {
+		handler = otelHandler(handler, c.Telemetry.TracerProvider(), c.Telemetry.MeterProvider(), c.metricsPath())
+	}
+
 	server := &http.Server{
-		Addr: addr,
-		// mux.Router only runs its Use() middlewares for matched routes, so
-		// unmatched requests (404/405) would otherwise skip HSTS. Wrap the
-		// whole router here so every response gets it.
-		Handler:           StrictTransportSecurityHandler()(c.Router),
+		Addr:              addr,
+		Handler:           handler,
 		ReadTimeout:       c.Config.GetHTTPReadTimeout(),
 		WriteTimeout:      c.Config.GetHTTPWriteTimeout(),
 		IdleTimeout:       idleTimeout,
@@ -374,14 +404,26 @@ func (c *Controller) Init() error {
 	// print the current runtime environment
 	DumpRuntimeParams(c.Log)
 
-	var enabled bool
 	extensionsConfig := c.Config.CopyExtensionsConfig()
 
-	if extensionsConfig.IsMetricsEnabled() {
-		enabled = true
+	commit, binaryType, _, _ := c.Config.GetVersionInfo()
+
+	// Telemetry is set up once per process. A configuration reload does not touch it.
+	// If a later step of Init fails, the caller must call Shutdown, which also stops the
+	// telemetry providers. cli.InitController does this.
+	telemetryProvider, err := telemetry.Setup(context.Background(), extensionsConfig,
+		telemetry.VersionInfo{ReleaseTag: c.Config.ReleaseTag, Commit: commit, BinaryType: binaryType}, c.Log)
+	if err != nil {
+		return err
 	}
 
-	c.Metrics = monitoring.NewMetricsServer(enabled, c.Log)
+	c.Telemetry = telemetryProvider
+
+	// Metrics are recorded for the /metrics endpoint and for OTLP export.
+	// The Prometheus side records only for the /metrics endpoint. The zot metrics go to OTel only if
+	// OTel metrics are on. With the no-op meter provider the metric helpers do no OTel work.
+	c.Metrics = monitoring.NewMetricsServer(extensionsConfig.IsMetricsEnabled(), c.Log,
+		monitoring.WithMeterProvider(c.Telemetry.MeterProvider()))
 
 	if err := c.InitEventRecorder(); err != nil {
 		return err
@@ -642,6 +684,16 @@ func (c *Controller) Shutdown() {
 		c.shutdownServer()
 	}
 
+	// Flush telemetry after in-flight requests finish, and before the metrics server stops.
+	if c.Telemetry != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), telemetry.ShutdownTimeout)
+		defer cancel()
+
+		if err := c.Telemetry.Shutdown(ctx); err != nil {
+			c.Log.Warn().Err(err).Msg("failed to shut down telemetry")
+		}
+	}
+
 	// Stop metrics server to prevent resource leaks (only during full shutdown).
 	// In-flight requests send metrics when they finish, so stop it only after they have.
 	if c.Metrics != nil {
@@ -723,7 +775,7 @@ func (c *Controller) StartBackgroundTasks() {
 
 	// runs once if metrics are enabled & imagestore is local
 	extensionsConfig := c.Config.CopyExtensionsConfig()
-	if extensionsConfig.IsMetricsEnabled() && storageConfig.StorageDriver == nil {
+	if telemetry.MetricsRecordingEnabled(extensionsConfig) && storageConfig.StorageDriver == nil {
 		c.StoreController.DefaultStore.PopulateStorageMetrics(time.Duration(0), c.taskScheduler)
 	}
 
@@ -737,7 +789,7 @@ func (c *Controller) StartBackgroundTasks() {
 			if substore != nil {
 				substore.RunDedupeBlobs(time.Duration(0), c.taskScheduler)
 
-				if extensionsConfig.IsMetricsEnabled() && storageConfig.StorageDriver == nil {
+				if telemetry.MetricsRecordingEnabled(extensionsConfig) && storageConfig.StorageDriver == nil {
 					substore.PopulateStorageMetrics(time.Duration(0), c.taskScheduler)
 				}
 			}

@@ -24,6 +24,7 @@ type ExtensionConfig struct {
 	APIKey  *APIKeyConfig
 	Trust   *ImageTrustConfig
 	Events  *events.Config
+	OTel    *OTelConfig
 }
 
 type ImageTrustConfig struct {
@@ -167,6 +168,42 @@ func (e *ExtensionConfig) IsMetricsEnabled() bool {
 	}
 
 	return e.Metrics != nil && e.Metrics.Enable != nil && *e.Metrics.Enable
+}
+
+// IsOTelEnabled reports whether OTLP export is on in this extensions configuration.
+func (e *ExtensionConfig) IsOTelEnabled() bool {
+	if e == nil {
+		return false
+	}
+
+	return e.OTel != nil && e.OTel.Enable != nil && *e.OTel.Enable
+}
+
+// IsOTelTracesEnabled reports whether OTLP trace export is on. Traces default to on when OTel is on.
+func (e *ExtensionConfig) IsOTelTracesEnabled() bool {
+	if !e.IsOTelEnabled() {
+		return false
+	}
+
+	return e.OTel.Traces == nil || e.OTel.Traces.Enable == nil || *e.OTel.Traces.Enable
+}
+
+// IsOTelMetricsEnabled reports whether OTLP metrics export is on. Metrics default to on when OTel is on.
+func (e *ExtensionConfig) IsOTelMetricsEnabled() bool {
+	if !e.IsOTelEnabled() {
+		return false
+	}
+
+	return e.OTel.Metrics == nil || e.OTel.Metrics.Enable == nil || *e.OTel.Metrics.Enable
+}
+
+// GetOTelConfig returns the OTel configuration, or nil if none is set.
+func (e *ExtensionConfig) GetOTelConfig() *OTelConfig {
+	if e == nil {
+		return nil
+	}
+
+	return e.OTel
 }
 
 // IsCosignEnabled checks if Cosign is enabled in this extensions config.

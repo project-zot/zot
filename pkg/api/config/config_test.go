@@ -4260,3 +4260,40 @@ func TestIsSensitiveKey(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeOTelHeaders(t *testing.T) {
+	Convey("Sanitize hides OTel header values", t, func() {
+		enabled := true
+		conf := config.New()
+		otel := &extconf.OTelConfig{
+			Endpoint: "collector:4317",
+			Headers:  map[string]string{"Authorization": "Bearer secret", "X-Tenant": "acme"},
+		}
+		otel.Enable = &enabled
+		conf.Extensions = &extconf.ExtensionConfig{OTel: otel}
+
+		sanitized := conf.Sanitize()
+		So(sanitized.Extensions.OTel.Headers["Authorization"], ShouldEqual, "******")
+		So(sanitized.Extensions.OTel.Headers["X-Tenant"], ShouldEqual, "******")
+		So(sanitized.Extensions.OTel.Endpoint, ShouldEqual, "collector:4317")
+
+		So(conf.Extensions.OTel.Headers["Authorization"], ShouldEqual, "Bearer secret")
+		So(conf.Extensions.OTel.Headers["X-Tenant"], ShouldEqual, "acme")
+	})
+
+	Convey("Sanitize hides credentials in the OTel endpoint URL", t, func() {
+		enabled := true
+		conf := config.New()
+		otel := &extconf.OTelConfig{Endpoint: "https://user:tok@collector:4318/otlp"} //nolint:gosec // test value
+		otel.Enable = &enabled
+		conf.Extensions = &extconf.ExtensionConfig{OTel: otel}
+
+		sanitized := conf.Sanitize()
+		So(sanitized.Extensions.OTel.Endpoint, ShouldEqual, "https://user:******@collector:4318/otlp")
+		So(sanitized.Extensions.OTel.Endpoint, ShouldNotContainSubstring, "tok")
+		So(conf.Extensions.OTel.Endpoint, ShouldEqual, "https://user:tok@collector:4318/otlp")
+
+		otel.Endpoint = "https://tok@collector:4318"
+		So(conf.Sanitize().Extensions.OTel.Endpoint, ShouldEqual, "https://******@collector:4318")
+	})
+}

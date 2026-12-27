@@ -1,5 +1,6 @@
 //go:build metrics
 
+//nolint:varnamelen
 package monitoring
 
 import (
@@ -165,6 +166,8 @@ var (
 )
 
 type metricServer struct {
+	otelHolder
+
 	enabled bool
 	log     log.Logger
 }
@@ -182,9 +185,12 @@ func GetStorageLatencyBuckets() []float64 {
 	return []float64{.001, .01, 0.1, 1, 5, 10, 15, 30, 60}
 }
 
-func NewMetricsServer(enabled bool, log log.Logger) MetricServer {
+// NewMetricsServer returns a MetricServer that records into the default Prometheus registry if enabled is true.
+// With the WithMeterProvider option, it also records the zot metrics into OTel, whatever the value of enabled.
+func NewMetricsServer(enabled bool, log log.Logger, opts ...Option) MetricServer {
 	return &metricServer{
 		enabled: enabled,
+		otel:    newOTelInstruments(meterProviderOf(opts), log),
 		log:     log,
 	}
 }
@@ -220,8 +226,10 @@ func (ms *metricServer) ReceiveMetrics() any {
 	return nil
 }
 
+// IsEnabled reports whether the server records metrics, for Prometheus or for OTel.
+// The scheduler measures its tasks only if it is true.
 func (ms *metricServer) IsEnabled() bool {
-	return ms.enabled
+	return ms.enabled || ms.otel != nil
 }
 
 func IncHTTPConnRequests(ms MetricServer, lvalues ...string) {
@@ -252,6 +260,8 @@ func IncDownloadCounter(ms MetricServer, repo string) {
 	ms.SendMetric(func() {
 		downloadCounter.WithLabelValues(repo).Inc()
 	})
+
+	otelOf(ms).incDownloads(repo)
 }
 
 func SetStorageUsage(ms MetricServer, rootDir, repo string) {
@@ -261,6 +271,8 @@ func SetStorageUsage(ms MetricServer, rootDir, repo string) {
 		repoSize, err := GetDirSize(dir)
 		if err == nil {
 			repoStorageBytes.WithLabelValues(repo).Set(float64(repoSize))
+
+			otelOf(ms).setRepoStorage(repo, repoSize)
 		}
 	})
 }
@@ -269,6 +281,8 @@ func IncUploadCounter(ms MetricServer, repo string) {
 	ms.SendMetric(func() {
 		uploadCounter.WithLabelValues(repo).Inc()
 	})
+
+	otelOf(ms).incUploads(repo)
 }
 
 func SetServerInfo(ms MetricServer, lvalues ...string) {
@@ -281,18 +295,24 @@ func ObserveStorageLockLatency(ms MetricServer, latency time.Duration, storageNa
 	ms.SendMetric(func() {
 		storageLockLatency.WithLabelValues(storageName, lockType).Observe(latency.Seconds())
 	})
+
+	otelOf(ms).observeStorageLock(latency.Seconds(), storageName, lockType)
 }
 
 func ObserveStorageOperationTime(ms MetricServer, duration time.Duration, operation, part string) {
 	ms.SendMetric(func() {
 		storageOperationTime.WithLabelValues(operation, part).Observe(duration.Seconds())
 	})
+
+	otelOf(ms).observeStorageOperation(duration.Seconds(), operation, part)
 }
 
 func IncSchedulerGenerators(ms MetricServer) {
 	ms.ForceSendMetric(func() {
 		schedulerGenerators.Inc()
 	})
+
+	otelOf(ms).incGeneratorRegistrations()
 }
 
 func SetSchedulerGenerators(ms MetricServer, gen map[string]map[string]uint64) {
@@ -303,12 +323,16 @@ func SetSchedulerGenerators(ms MetricServer, gen map[string]map[string]uint64) {
 			}
 		}
 	})
+
+	otelOf(ms).setGeneratorCounts(gen)
 }
 
 func SetSchedulerNumWorkers(ms MetricServer, total int) {
 	ms.SendMetric(func() {
 		schedulerNumWorkers.Set(float64(total))
 	})
+
+	otelOf(ms).setWorkerLimit(int64(total))
 }
 
 func SetSchedulerWorkers(ms MetricServer, w map[string]int) {
@@ -317,6 +341,8 @@ func SetSchedulerWorkers(ms MetricServer, w map[string]int) {
 			schedulerWorkers.WithLabelValues(state).Set(float64(value))
 		}
 	})
+
+	otelOf(ms).setWorkerCounts(w)
 }
 
 func SetSchedulerTasksQueue(ms MetricServer, tq map[string]int) {
@@ -325,24 +351,32 @@ func SetSchedulerTasksQueue(ms MetricServer, tq map[string]int) {
 			schedulerTasksQueue.WithLabelValues(priority).Set(float64(value))
 		}
 	})
+
+	otelOf(ms).setQueueSizes(tq)
 }
 
 func ObserveWorkersTasksDuration(ms MetricServer, taskName string, duration time.Duration) {
 	ms.SendMetric(func() {
 		workersTasksDuration.WithLabelValues(taskName).Observe(duration.Seconds())
 	})
+
+	otelOf(ms).observeTaskDuration(taskName, duration.Seconds())
 }
 
 func IncGCRuns(ms MetricServer, hasError bool) {
 	ms.SendMetric(func() {
 		gcRuns.WithLabelValues(strconv.FormatBool(hasError)).Inc()
 	})
+
+	otelOf(ms).incGCRuns(strconv.FormatBool(hasError))
 }
 
 func ObserveGCDuration(ms MetricServer, latency time.Duration) {
 	ms.SendMetric(func() {
 		gcDuration.Observe(latency.Seconds())
 	})
+
+	otelOf(ms).observeGCDuration(latency.Seconds())
 }
 
 func IncGCDeleted(ms MetricServer, artifactType string, count int) {
@@ -350,5 +384,7 @@ func IncGCDeleted(ms MetricServer, artifactType string, count int) {
 		ms.SendMetric(func() {
 			gcDeleted.WithLabelValues(artifactType).Add(float64(count))
 		})
+
+		otelOf(ms).addGCDeleted(artifactType, count)
 	}
 }

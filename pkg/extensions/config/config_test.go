@@ -566,3 +566,57 @@ func TestExtensionConfig(t *testing.T) {
 		})
 	})
 }
+
+func TestOTelConfigAccessors(t *testing.T) {
+	Convey("Test OTel accessors", t, func() {
+		Convey("nil extension config", func() {
+			var ext *config.ExtensionConfig
+
+			So(ext.IsOTelEnabled(), ShouldBeFalse)
+			So(ext.IsOTelTracesEnabled(), ShouldBeFalse)
+			So(ext.IsOTelMetricsEnabled(), ShouldBeFalse)
+			So(ext.GetOTelConfig(), ShouldBeNil)
+		})
+
+		Convey("enabled with nil traces and metrics", func() {
+			enabled := true
+			ext := &config.ExtensionConfig{OTel: &config.OTelConfig{}}
+			ext.OTel.Enable = &enabled
+
+			So(ext.IsOTelEnabled(), ShouldBeTrue)
+			So(ext.IsOTelTracesEnabled(), ShouldBeTrue)
+			So(ext.IsOTelMetricsEnabled(), ShouldBeTrue)
+			So(ext.GetOTelConfig(), ShouldEqual, ext.OTel)
+		})
+
+		Convey("metrics and traces disabled", func() {
+			enabled := true
+			disabled := false
+			ext := &config.ExtensionConfig{OTel: &config.OTelConfig{
+				Traces:  &config.OTelTracesConfig{Enable: &disabled},
+				Metrics: &config.OTelMetricsConfig{Enable: &disabled},
+			}}
+			ext.OTel.Enable = &enabled
+
+			So(ext.IsOTelEnabled(), ShouldBeTrue)
+			So(ext.IsOTelTracesEnabled(), ShouldBeFalse)
+			So(ext.IsOTelMetricsEnabled(), ShouldBeFalse)
+		})
+
+		Convey("OTel block disabled", func() {
+			disabled := false
+			ext := &config.ExtensionConfig{OTel: &config.OTelConfig{}}
+			ext.OTel.Enable = &disabled
+
+			So(ext.IsOTelEnabled(), ShouldBeFalse)
+			So(ext.IsOTelTracesEnabled(), ShouldBeFalse)
+			So(ext.IsOTelMetricsEnabled(), ShouldBeFalse)
+		})
+
+		Convey("prometheus metrics enabled without OTel", func() {
+			ext := buildMetricsConfig(true)
+
+			So(ext.IsOTelMetricsEnabled(), ShouldBeFalse)
+		})
+	})
+}
