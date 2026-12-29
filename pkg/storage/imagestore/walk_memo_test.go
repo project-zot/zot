@@ -446,8 +446,8 @@ func TestGCPassSharesMissingChildAcrossWalks(t *testing.T) {
 					t.Fatalf("gc: %v", err)
 				}
 
-				if reads := counter.watchReads.Load(); reads != 2 {
-					t.Fatalf("pass %d read the absent child %d times, want 2 (one prefetch, one walk)", pass, reads)
+				if reads := counter.watchReads.Load(); reads != 1 {
+					t.Fatalf("pass %d read the absent child %d times, want 1 (Prefetch's, shared by every walk)", pass, reads)
 				}
 			}
 

@@ -172,8 +172,8 @@ func (m *WalkMemo) RecordMiss(digest godigest.Digest, err error) {
 }
 
 // UnseenDescriptors returns descriptors whose digests are not already in seen.
-// Nested Prefetch callers use this so Missing digests visited under one parent
-// are not re-fetched under every other parent (Prefetch deliberately does not memoize Missing).
+// Nested Prefetch callers use this so a child visited under one parent is not
+// scheduled again under every other parent.
 func UnseenDescriptors(descs []ispec.Descriptor, seen map[godigest.Digest]struct{}) []ispec.Descriptor {
 	if len(descs) == 0 || len(seen) == 0 {
 		return descs
@@ -192,7 +192,9 @@ func UnseenDescriptors(descs []ispec.Descriptor, seen map[godigest.Digest]struct
 }
 
 // Prefetch warms the memo concurrently so the following walk avoids one
-// storage round-trip per descriptor. Errors are not cached (the walk re-reads).
+// storage round-trip per descriptor. A Missing result is recorded as a miss, so
+// no walk of the pass reads that blob again; other errors are not cached (the
+// walk re-reads and applies its own policy). Known misses are not scheduled.
 // Scheduling stops on ctx cancel or a non-Missing error; in-flight workers are
 // still waited on. Duplicate digests are scheduled once; stores that are not
 // ConcurrentReadSafe are skipped.
@@ -238,9 +240,10 @@ func (m *WalkMemo) Prefetch(ctx context.Context, imgStore storageTypes.ImageStor
 		m.mu.Lock()
 		_, haveIdx := m.indexes[desc.Digest]
 		_, haveMan := m.manifests[desc.Digest]
+		_, missed := m.misses[desc.Digest]
 		m.mu.Unlock()
 
-		if (isIndex && haveIdx) || (isManifest && haveMan) {
+		if (isIndex && haveIdx) || (isManifest && haveMan) || missed {
 			continue
 		}
 
@@ -290,7 +293,9 @@ func (m *WalkMemo) Prefetch(ctx context.Context, imgStore storageTypes.ImageStor
 				_, err = m.GetManifest(imgStore, repo, dgst, log)
 			}
 
-			if err != nil && !errclass.IsBlobUnavailable(err) {
+			if errclass.IsBlobUnavailable(err) {
+				m.RecordMiss(dgst, err)
+			} else if err != nil {
 				stop.Store(true)
 			}
 		})
