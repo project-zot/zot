@@ -181,6 +181,26 @@ dex_session () {
     local listed=$(echo "$output" | jq -r '.manifests[].digest' | sort)
     local attached=$(printf '%s\n' "${signature_digest}" "${sbom_digest}" | sort)
     [ "${listed}" = "${attached}" ]
+
+    # the same listing again, now that zot has read the manifests once
+    run curl -s -f http://127.0.0.1:8080/v2/busybox/referrers/${subject}
+    [ "$status" -eq 0 ]
+    listed=$(echo "$output" | jq -r '.manifests[].digest' | sort)
+    [ "${listed}" = "${attached}" ]
+
+    # a referrer attached since then is listed too
+    echo '{"artifact": "attestation"}' > ${sbom}
+    run oras attach --disable-path-validation --plain-http ${repo}:1.38 \
+        --artifact-type 'attestation/example' ${sbom}:application/json
+    [ "$status" -eq 0 ]
+    local attestation_digest=$(echo "$output" | sed -n 's/^Digest: //p')
+    [ -n "${attestation_digest}" ]
+
+    run curl -s -f http://127.0.0.1:8080/v2/busybox/referrers/${subject}
+    [ "$status" -eq 0 ]
+    listed=$(echo "$output" | jq -r '.manifests[].digest' | sort)
+    attached=$(printf '%s\n' "${signature_digest}" "${sbom_digest}" "${attestation_digest}" | sort)
+    [ "${listed}" = "${attached}" ]
 }
 
 # A manifest and the oci-layout file are each written to the bucket in one request.
