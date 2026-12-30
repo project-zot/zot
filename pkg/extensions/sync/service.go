@@ -263,31 +263,40 @@ func (service *BaseService) init() error {
 	return service.initClient()
 }
 
-// initClient rebuilds the registry client from the current credentials.
+// newClientFn builds a registry client; it is a variable so the tests can make one of the
+// builds in a rebuild fail, since both builds read the same inputs and nothing else sets
+// them apart.
+//
+//nolint:gochecknoglobals // test seam, replaced and restored by the local package tests
+var newClientFn = newClient
+
+// initClient rebuilds the registry clients from the current credentials, and replaces the
+// working set only once all of them are built.
 // Caller must hold clientLock for writing.
 func (service *BaseService) initClient() error {
-	client, hosts, err := newClient(service.config, service.credentials, service.log)
+	client, hosts, err := newClientFn(service.config, service.credentials, service.log)
 	if err != nil {
 		service.log.Err(err).Msg("failed to create registry client")
 
 		return err
 	}
 
-	service.rc = client
-	service.hosts = hosts
-
-	service.priorityRC = nil
+	// Build the priority client, when streaming, before replacing the main one: a failure
+	// then leaves every client as it was.
+	var priorityClient *regclient.RegClient
 
 	if service.config.IsStreamEnabled() {
-		priorityClient, _, err := newClient(service.config, service.credentials, service.log)
+		priorityClient, _, err = newClientFn(service.config, service.credentials, service.log)
 		if err != nil {
 			service.log.Err(err).Msg("failed to create priority registry client")
 
 			return err
 		}
-
-		service.priorityRC = priorityClient
 	}
+
+	service.rc = client
+	service.hosts = hosts
+	service.priorityRC = priorityClient
 
 	service.remote = NewRemoteRegistry(
 		service.rc,
@@ -302,8 +311,9 @@ func (service *BaseService) initClient() error {
 // last loaded, and rebuilds the registry client with the new credentials. A file that
 // cannot be read or parsed leaves the previous credentials in use; its new fingerprint is
 // still recorded, so the next attempt waits for the file to change again rather than
-// retrying on every sync operation. When the client cannot be rebuilt, the fingerprint is
-// forgotten instead, so the next sync operation tries again without waiting for a change.
+// retrying on every sync operation. When the client cannot be rebuilt, the previous
+// credentials and clients stay in use and the fingerprint is forgotten instead, so the
+// next sync operation tries again without waiting for a change.
 func (service *BaseService) reloadFileCredentials() error {
 	// Fast path: skip the write lock and client reinit when the file did not change.
 	service.clientLock.RLock()
@@ -341,12 +351,15 @@ func (service *BaseService) reloadFileCredentials() error {
 	service.log.Info().Str("path", service.credentialsFilepath).
 		Msg("reloaded the upstream remote registry credentials from file")
 
+	previousCredentials := service.credentials
 	service.credentials = credentialsFile
 
 	// Reinitialize regclient with new credentials
 	if err := service.initClient(); err != nil {
-		// The client still runs on the previous credentials, so this file must not count
-		// as loaded: forget its fingerprint to try again at the next sync operation.
+		// initClient leaves the clients as they were, so put the credentials back with
+		// them. The file must not count as loaded: forget its fingerprint to try again
+		// at the next sync operation.
+		service.credentials = previousCredentials
 		service.credentialsFileInfo = nil
 
 		return err

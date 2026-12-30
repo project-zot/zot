@@ -3383,6 +3383,66 @@ func TestFileCredentialsReload(t *testing.T) {
 			So(upstream.lastPresented(), ShouldEqual, "user:new")
 		})
 
+		Convey("A failed rebuild leaves the previous clients in place when streaming", func() {
+			upstream, host := newRepoUpstream(t, "old")
+			writeCredentialsFile(t, credentialsFilepath, host, "old")
+
+			stream := true
+
+			service, err := New(
+				syncconf.RegistryConfig{URLs: []string{"http://" + host}, Stream: &stream},
+				credentialsFilepath, nil, t.TempDir(), storage.StoreController{}, nil, mocks.MetaDBMock{},
+				log.NewTestLogger(),
+			)
+			So(err, ShouldBeNil)
+			So(service.priorityRC, ShouldNotBeNil)
+
+			client, hosts, priorityClient := service.rc, service.hosts, service.priorityRC
+			remote := service.remote
+
+			// the next rebuild builds its main client, then fails on the priority client
+			previous, builds := newClientFn, 0
+			newClientFn = func(opts syncconf.RegistryConfig, credentials syncconf.CredentialsFile, logger log.Logger,
+			) (*regclient.RegClient, []regconfig.Host, error) {
+				builds++
+				if builds == 2 {
+					return nil, nil, errors.New("the priority client cannot be built")
+				}
+
+				return previous(opts, credentials, logger)
+			}
+			defer func() { newClientFn = previous }()
+
+			upstream.setPassword("new")
+			writeCredentialsFile(t, credentialsFilepath, host, "new")
+
+			So(service.refreshRegistryTemporaryCredentials(), ShouldNotBeNil)
+			So(builds, ShouldEqual, 2)
+
+			// every client and the credentials are still the previous ones
+			So(service.rc == client, ShouldBeTrue)
+			So(service.hosts, ShouldResemble, hosts)
+			So(service.priorityRC == priorityClient, ShouldBeTrue)
+			So(service.remote == remote, ShouldBeTrue)
+			So(service.credentials[host].Password, ShouldEqual, "old")
+			So(service.credentialsFileInfo, ShouldBeNil)
+
+			// the next builds succeed; the file does not change again
+			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
+			So(builds, ShouldEqual, 4)
+
+			So(service.rc == client, ShouldBeFalse)
+			So(service.priorityRC == priorityClient, ShouldBeFalse)
+			So(service.priorityRC, ShouldNotBeNil)
+			So(service.remote == remote, ShouldBeFalse)
+			So(service.credentials[host].Password, ShouldEqual, "new")
+
+			repositories, err := service.remote.GetRepositories(context.Background())
+			So(err, ShouldBeNil)
+			So(repositories, ShouldResemble, []string{"repo/a"})
+			So(upstream.lastPresented(), ShouldEqual, "user:new")
+		})
+
 		Convey("Concurrent refreshes after a rotation are safe", func() {
 			upstream, host := newRepoUpstream(t, "old")
 			writeCredentialsFile(t, credentialsFilepath, host, "old")
