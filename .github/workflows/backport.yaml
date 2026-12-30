@@ -162,7 +162,7 @@ jobs:
           echo "email=${user_id}+${APP_SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
       - name: Open backport PR to ${{ steps.pr.outputs.target }}
         id: backport
-        uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v5.0.0
+        uses: korthout/backport-action@9dce6d167545b056008566103faa694b173d3b3f # v5.1.0
         with:
           github_token: ${{ steps.app-token.outputs.token }}
           source_pr_number: ${{ steps.pr.outputs.number }}
