@@ -51,10 +51,9 @@ import (
 	"zotregistry.dev/zot/v2/pkg/test/mocks"
 )
 
-// basicAuthUpstream is a minimal registry behind HTTP basic auth, for tests. It answers
-// /v2/ and /v2/_catalog to a single username and password, returns 404 for any other
-// path, and records the credentials of every request. The password can be changed while
-// the server is running.
+// basicAuthUpstream is a basic auth registry for tests. It answers /v2/ and /v2/_catalog
+// to one username and password, returns 404 for anything else, and records the credentials
+// of every request. The password can be changed while it runs.
 type basicAuthUpstream struct {
 	mu        sync.Mutex
 	username  string
@@ -62,9 +61,8 @@ type basicAuthUpstream struct {
 	presented []string
 	// catalog is the body returned for /v2/_catalog to a request with valid credentials.
 	catalog string
-	// anonymousCatalog is the body returned for /v2/_catalog to a request with other
-	// credentials. When it is empty, the request is challenged like any other one that
-	// does not authenticate.
+	// anonymousCatalog is the body for /v2/_catalog when other credentials are presented.
+	// When it is empty, the request is challenged.
 	anonymousCatalog string
 }
 
@@ -78,8 +76,8 @@ func newBasicAuthUpstream(username, password string) *basicAuthUpstream {
 	}
 }
 
-// start serves the upstream on a new httptest server, which is closed when the test
-// ends, and returns its host:port, which is also the key of its credentials file entry.
+// start serves the upstream on a httptest server that is closed when the test ends, and
+// returns its host:port, the key of its credentials file entry.
 func (upstream *basicAuthUpstream) start(t *testing.T) string {
 	t.Helper()
 
@@ -3129,8 +3127,8 @@ func TestCredentialRefreshOnEverySyncEntryPoint(t *testing.T) {
 	})
 }
 
-// newRepoUpstream starts a basic auth upstream that serves the single repository repo/a
-// to "user" with the given password, and challenges every other credential.
+// newRepoUpstream starts a basic auth upstream with the single repository repo/a, open to
+// "user" with the given password.
 func newRepoUpstream(t *testing.T, password string) (*basicAuthUpstream, string) {
 	t.Helper()
 
@@ -3141,8 +3139,8 @@ func newRepoUpstream(t *testing.T, password string) (*basicAuthUpstream, string)
 	return upstream, host
 }
 
-// bumpModTime moves the modification time of path one second ahead of what it is now, so
-// that successive in-place rewrites are told apart on any filesystem.
+// bumpModTime moves the modification time of path one second ahead, so that successive
+// in-place rewrites differ on any filesystem.
 func bumpModTime(t *testing.T, path string) {
 	t.Helper()
 
@@ -3163,8 +3161,7 @@ func writeCredentialsFile(t *testing.T, path, host, password string) {
 	bumpModTime(t, path)
 }
 
-// newFileCredentialsService builds a sync service for upstreamURL with file-based
-// credentials, the way New() does in production.
+// newFileCredentialsService builds a sync service for upstreamURL with file-based credentials.
 func newFileCredentialsService(t *testing.T, upstreamURL, credentialsFilepath string) (*BaseService, error) {
 	t.Helper()
 
@@ -3204,7 +3201,7 @@ func TestFileCredentialsReload(t *testing.T) {
 
 			client := service.rc
 
-			// the upstream rotates its password: the loaded one is rejected from now on
+			// the upstream now rejects the loaded password
 			upstream.setPassword("new")
 			_, err = service.remote.GetRepositories(context.Background())
 			So(err, ShouldNotBeNil)
@@ -3229,8 +3226,7 @@ func TestFileCredentialsReload(t *testing.T) {
 			service, err := newFileCredentialsService(t, "http://"+host, credentialsFilepath)
 			So(err, ShouldBeNil)
 
-			// write alongside and rename over, the way kubelet and config managers replace
-			// a file; size and modification time are kept, so only the inode differs
+			// renamed over like kubelet does it; same size and mtime, only the inode differs
 			info, err := os.Stat(credentialsFilepath)
 			So(err, ShouldBeNil)
 
@@ -3253,7 +3249,7 @@ func TestFileCredentialsReload(t *testing.T) {
 
 			client := service.rc
 
-			// a write that was cut short, as a reader may see it mid-rewrite
+			// a write cut short
 			So(os.WriteFile(credentialsFilepath, []byte(`{"`), 0o600), ShouldBeNil)
 			bumpModTime(t, credentialsFilepath)
 			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
@@ -3343,8 +3339,7 @@ func TestFileCredentialsReload(t *testing.T) {
 			upstream.setPassword("new")
 			writeCredentialsFile(t, credentialsFilepath, host, "new")
 
-			// GetNextRepo checks the credentials file before it queries the upstream catalog;
-			// with the stale credentials the catalog request would be rejected
+			// GetNextRepo checks the credentials file before it queries the upstream
 			_, err = service.GetNextRepo("")
 			So(err, ShouldBeNil)
 			So(upstream.lastPresented(), ShouldEqual, "user:new")
@@ -3362,15 +3357,14 @@ func TestFileCredentialsReload(t *testing.T) {
 			upstream.setPassword("new")
 			writeCredentialsFile(t, credentialsFilepath, host, "new")
 
-			// a regular file where a certificate directory is expected makes newClient fail,
-			// as a certificate that cannot be read for now does
+			// a file where a certificate directory is expected makes newClient fail
 			service.config.CertDir = path.Join(t.TempDir(), "certs")
 			So(os.WriteFile(service.config.CertDir, []byte("not a directory"), 0o600), ShouldBeNil)
 
 			So(service.refreshRegistryTemporaryCredentials(), ShouldNotBeNil)
 			So(service.rc == client, ShouldBeTrue)
 
-			// the cause goes away; the file does not change again
+			// the file does not change again
 			service.config.CertDir = ""
 
 			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
@@ -3400,7 +3394,7 @@ func TestFileCredentialsReload(t *testing.T) {
 			client, hosts, priorityClient := service.rc, service.hosts, service.priorityRC
 			remote := service.remote
 
-			// the next rebuild builds its main client, then fails on the priority client
+			// fail the second build, the priority client
 			previous, builds := newClientFn, 0
 			newClientFn = func(opts syncconf.RegistryConfig, credentials syncconf.CredentialsFile, logger log.Logger,
 			) (*regclient.RegClient, []regconfig.Host, error) {
@@ -3419,7 +3413,7 @@ func TestFileCredentialsReload(t *testing.T) {
 			So(service.refreshRegistryTemporaryCredentials(), ShouldNotBeNil)
 			So(builds, ShouldEqual, 2)
 
-			// every client and the credentials are still the previous ones
+			// nothing changed
 			So(service.rc == client, ShouldBeTrue)
 			So(service.hosts, ShouldResemble, hosts)
 			So(service.priorityRC == priorityClient, ShouldBeTrue)
@@ -3427,7 +3421,7 @@ func TestFileCredentialsReload(t *testing.T) {
 			So(service.credentials[host].Password, ShouldEqual, "old")
 			So(service.credentialsFileInfo, ShouldBeNil)
 
-			// the next builds succeed; the file does not change again
+			// the file does not change again
 			So(service.refreshRegistryTemporaryCredentials(), ShouldBeNil)
 			So(builds, ShouldEqual, 4)
 
@@ -3497,8 +3491,8 @@ func TestFileCredentialsReload(t *testing.T) {
 
 			writeCredentialsFile(t, credentialsFilepath, host, "new")
 
-			// Held for reading, the lock lets the refresh see the change and then makes it
-			// wait for writing; once it waits, TryRLock fails because a writer is pending.
+			// with the read lock held the refresh passes its first check and waits for the write
+			// lock; TryRLock fails once it waits
 			service.clientLock.RLock()
 
 			done := make(chan error, 1)
@@ -3512,10 +3506,9 @@ func TestFileCredentialsReload(t *testing.T) {
 				time.Sleep(time.Millisecond)
 			}
 
-			// the refresh waits for writing now
 			So(service.clientLock.TryRLock(), ShouldBeFalse)
 
-			// meanwhile the file is back to what the service loaded, fingerprint included
+			// back to the loaded state, fingerprint included
 			writeCredentialsFile(t, credentialsFilepath, host, "old")
 			So(os.Chtimes(credentialsFilepath, loadedModTime, loadedModTime), ShouldBeNil)
 

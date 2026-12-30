@@ -83,23 +83,22 @@ func statOrNil(path string) os.FileInfo {
 	return info
 }
 
-// fileChanged reports whether the file at path differs from prev, a FileInfo previously
-// returned by statOrNil. A file that cannot be stat'ed counts as unchanged, and a missing
-// previous fingerprint as changed, so a file that appears is picked up.
+// fileChanged reports whether the file at path differs from prev, as returned by statOrNil.
+// A file that cannot be stat'ed counts as unchanged, a nil prev as changed.
 func fileChanged(path string, prev os.FileInfo) bool {
 	info, err := os.Stat(path)
 	if err != nil {
-		// Can't tell; treat as unchanged so the next attempt looks again.
+		// Can't tell, treat as unchanged.
 		return false
 	}
 
 	if prev == nil {
-		// No fingerprint yet, so the file just appeared.
+		// No fingerprint yet, the file just appeared.
 		return true
 	}
 
 	if !os.SameFile(prev, info) {
-		// A different file now lives at this path (atomic rename).
+		// Replaced by a rename.
 		return true
 	}
 
@@ -108,7 +107,7 @@ func fileChanged(path string, prev os.FileInfo) bool {
 		return true
 	}
 
-	// Rewritten in place with the same length: only the mtime moved.
+	// Rewritten in place with the same length, only the mtime moved.
 	return !prev.ModTime().Equal(info.ModTime())
 }
 
