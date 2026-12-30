@@ -31,6 +31,7 @@ func SinkConfigDecoderHook() mapstructure.DecodeHookFunc {
 			DecodeHook:       mapstructure.StringToTimeDurationHookFunc(),
 			Result:           config,
 			WeaklyTypedInput: true,
+			ErrorUnused:      true, // reject misspelled keys, mirroring the strict top-level config load
 			TagName:          "mapstructure",
 		}
 
