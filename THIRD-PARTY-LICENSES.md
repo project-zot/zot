@@ -15,7 +15,9 @@ github.com/docker/go-connections|https://github.com/docker/go-connections/blob/v
 github.com/google/wire|https://github.com/google/wire/blob/v0.6.0/LICENSE|Apache-2.0
 github.com/inconshreveable/mousetrap|https://github.com/inconshreveable/mousetrap/blob/v1.1.0/LICENSE|Apache-2.0
 github.com/jbenet/go-context|https://github.com/jbenet/go-context/blob/d14ea06fba99/LICENSE|MIT
+github.com/kr/fs|https://github.com/kr/fs/blob/v0.1.0/LICENSE|BSD-3-Clause
 github.com/moby/buildkit|https://github.com/moby/buildkit/blob/v0.13.2/LICENSE|Apache-2.0
+github.com/pkg/sftp|https://github.com/pkg/sftp/blob/v1.13.11/LICENSE|BSD-2-Clause
 github.com/stretchr/testify|https://github.com/stretchr/testify/blob/v1.9.0/LICENSE|MIT
 github.com/transparency-dev/merkle|https://github.com/transparency-dev/merkle/blob/v0.0.2/LICENSE|Apache-2.0
 github.com/zitadel/oidc/v3|https://github.com/zitadel/oidc/blob/v3.27.0/LICENSE|Apache-2.0
