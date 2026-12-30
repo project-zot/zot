@@ -4345,6 +4345,59 @@ func TestVerifyEventsConfig(t *testing.T) {
 			So(err, ShouldBeNil)
 		})
 	})
+
+	Convey("events sink keys validation", t, func() {
+		makeContent := func(sinkOptions string) string {
+			return `{
+				"storage": {"rootDirectory": "/tmp/zot"},
+				"http": {
+					"address": "127.0.0.1", "port": "8080"
+				},
+				"extensions": {
+					"events": {
+						"enable": true,
+						"sinks": [{
+							"type": "http",
+							"address": "https://127.0.0.1:8000",
+							"timeout": "10s",
+							` + sinkOptions + `
+						}]
+					}
+				}
+			}`
+		}
+
+		for _, test := range []struct{ key, sinkOptions string }{
+			{"credential", `"credential": {"username": "user", "password": "pass"}`},
+			{"cacertfile", `"cacertfile": "/etc/zot/ca.crt"`},
+			{"tls", `"tls": {"cacertfile": "/etc/zot/ca.crt"}`},
+			{"cacert", `"tlsconfig": {"cacert": "/etc/zot/ca.crt"}`},
+		} {
+			Convey("Reject unknown key "+test.key, func() {
+				cfg := config.New()
+				tmpfile := MakeTempFileWithContent(t, "zot-test.json", makeContent(test.sinkOptions))
+				err := cli.LoadConfiguration(cfg, tmpfile)
+				So(err, ShouldNotBeNil)
+				So(err.Error(), ShouldContainSubstring, "invalid keys: "+test.key)
+			})
+		}
+
+		Convey("Allow all supported keys", func() {
+			cfg := config.New()
+			tmpfile := MakeTempFileWithContent(t, "zot-test.json", makeContent(`
+				"channel": "alerts",
+				"proxy": "http://127.0.0.1:3128",
+				"headers": {"X-Team": "registry"},
+				"credentials": {"username": "user", "password": "pass", "file": "/etc/zot/creds", "token": "token"},
+				"tlsconfig": {"cacertfile": "/etc/zot/ca.crt", "certfile": "/etc/zot/tls.crt", "keyfile": "/etc/zot/tls.key"}`))
+			err := cli.LoadConfiguration(cfg, tmpfile)
+			So(err, ShouldBeNil)
+
+			sink := cfg.Extensions.Events.Sinks[0]
+			So(sink.Credentials.Username, ShouldEqual, "user")
+			So(sink.TLSConfig.CACertFile, ShouldEqual, "/etc/zot/ca.crt")
+		})
+	})
 }
 
 func TestManifestCheckIntervalConfig(t *testing.T) {
