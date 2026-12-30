@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync/atomic"
 
 	"github.com/gorilla/mux"
 
@@ -13,6 +17,69 @@ import (
 	"zotregistry.dev/zot/v2/pkg/cluster"
 	"zotregistry.dev/zot/v2/pkg/common"
 )
+
+type clusterReadFallbackKey struct{}
+
+// withClusterReadFallback marks a request context as being served locally by a
+// non-owning cluster member after the owning member could not be reached.
+func withClusterReadFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clusterReadFallbackKey{}, true)
+}
+
+// isClusterReadFallback reports whether ctx is handling a read-only fallback
+// for a repository owned by another cluster member.
+func isClusterReadFallback(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+
+	v, _ := ctx.Value(clusterReadFallbackKey{}).(bool)
+
+	return v
+}
+
+// isReadFallbackEligible reports whether request is a read-only dist-spec
+// operation that can be served safely from shared storage without the owner.
+// Upload-session GETs (/v2/<name>/blobs/uploads/<session_id>) are excluded
+// because upload sessions belong to the owning member.
+func isReadFallbackEligible(request *http.Request, name string, vars map[string]string) bool {
+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+		return false
+	}
+
+	if vars["session_id"] != "" {
+		return false
+	}
+
+	prefix := constants.RoutePrefix + "/" + name
+	if suffix, ok := strings.CutPrefix(request.URL.Path, prefix); ok &&
+		strings.HasPrefix(suffix, "/blobs/uploads/") {
+		return false
+	}
+
+	return true
+}
+
+// ownerNotServing reports whether proxyErr proves the owning cluster member
+// could not be reached (DNS resolution or TCP dial failure) while the caller's
+// request context is still active. Read/TLS/post-connect errors return false so
+// a live owner is never bypassed while it may be writing or returning a real
+// upstream error.
+func ownerNotServing(ctx context.Context, proxyErr error) bool {
+	if proxyErr == nil || ctx.Err() != nil {
+		return false
+	}
+
+	if _, ok := errors.AsType[*net.DNSError](proxyErr); ok {
+		return true
+	}
+
+	if opErr, ok := errors.AsType[*net.OpError](proxyErr); ok && opErr.Op == "dial" {
+		return true
+	}
+
+	return false
+}
 
 // ClusterProxy wraps an http.HandlerFunc which requires proxying between zot instances to ensure
 // that a given repository only has a single writer and reader for dist-spec operations in a scale-out cluster.
@@ -69,8 +136,36 @@ func ClusterProxy(ctrlr *Controller) func(http.HandlerFunc) http.HandlerFunc {
 
 			logger.Debug().Str(constants.RepositoryLogKey, name).Msg("proxying the request")
 
-			proxyResponse, err := proxyHTTPRequest(request.Context(), request, targetMember, ctrlr)
+			readFallbackEligible := clusterConfig.ReadFallback && isReadFallbackEligible(request, name, vars)
+
+			proxyRequest := request
+			if readFallbackEligible && request.Body != nil {
+				proxyRequest = request.Clone(request.Context())
+				proxyRequest.Body = io.NopCloser(request.Body)
+			}
+
+			var connected atomic.Bool
+
+			proxyCtx := request.Context()
+			if readFallbackEligible {
+				proxyCtx = httptrace.WithClientTrace(proxyCtx, &httptrace.ClientTrace{
+					GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+				})
+			}
+
+			proxyResponse, err := proxyHTTPRequest(proxyCtx, proxyRequest, targetMember, ctrlr)
 			if err != nil {
+				if readFallbackEligible &&
+					!connected.Load() &&
+					ownerNotServing(request.Context(), err) {
+					logger.Warn().Err(err).Str(constants.RepositoryLogKey, name).
+						Str("method", request.Method).Str("target", targetMember).
+						Msg("owning cluster member unreachable; serving read-only fallback locally")
+					next.ServeHTTP(response, request.WithContext(withClusterReadFallback(request.Context())))
+
+					return
+				}
+
 				logger.Error().Err(err).Str(constants.RepositoryLogKey, name).Msg("failed to proxy the request")
 				// do not echo err to the client: it can carry another member's address
 				// (from http.Client.Do) or local TLS file paths (from CreateHTTPClient),

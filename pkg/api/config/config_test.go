@@ -2072,8 +2072,9 @@ func TestConfig(t *testing.T) {
 			Convey("Test ClusterConfig deep copy isolation", func() {
 				cfg := &config.Config{
 					Cluster: &config.ClusterConfig{
-						Members: []string{"node1", "node2"},
-						HashKey: "test-key",
+						Members:      []string{"node1", "node2"},
+						HashKey:      "test-key",
+						ReadFallback: true,
 						TLS: &config.TLSConfig{
 							Cert:   "test-cert",
 							Key:    "test-key",
@@ -2089,22 +2090,26 @@ func TestConfig(t *testing.T) {
 				// Get a copy of the cluster config
 				clusterConfig := cfg.CopyClusterConfig()
 				So(clusterConfig, ShouldNotBeNil)
+				So(clusterConfig.ReadFallback, ShouldBeTrue)
 
 				// Mutate the copy
 				clusterConfig.Members[0] = "modified-node"
 				clusterConfig.HashKey = "modified-key"
+				clusterConfig.ReadFallback = false
 				clusterConfig.TLS.Cert = "modified-cert"
 				clusterConfig.Proxy.LocalMemberClusterSocket = "modified-socket"
 
 				// Verify original config is unchanged
 				So(cfg.Cluster.Members[0], ShouldEqual, "node1")
 				So(cfg.Cluster.HashKey, ShouldEqual, "test-key")
+				So(cfg.Cluster.ReadFallback, ShouldBeTrue)
 				So(cfg.Cluster.TLS.Cert, ShouldEqual, "test-cert")
 				So(cfg.Cluster.Proxy.LocalMemberClusterSocket, ShouldEqual, "127.0.0.1:8080")
 
 				// Verify copy has the mutations
 				So(clusterConfig.Members[0], ShouldEqual, "modified-node")
 				So(clusterConfig.HashKey, ShouldEqual, "modified-key")
+				So(clusterConfig.ReadFallback, ShouldBeFalse)
 				So(clusterConfig.TLS.Cert, ShouldEqual, "modified-cert")
 				So(clusterConfig.Proxy.LocalMemberClusterSocket, ShouldEqual, "modified-socket")
 			})
