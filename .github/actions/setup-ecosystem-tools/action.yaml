@@ -71,12 +71,15 @@ runs:
     - name: Install CRI-O
       if: ${{ inputs.with-crio == 'true' }}
       shell: bash
+      env:
+        CRIO_VERSION: v1.32
       run: |
         set -euo pipefail
-        curl -fsSL https://download.opensuse.org/repositories/isv:/kubernetes:/addons:/cri-o:/prerelease:/main:/build/deb/Release.key \
-          | sudo gpg --dearmor -o /etc/apt/keyrings/cri-o-apt-keyring.gpg
-        echo "deb [signed-by=/etc/apt/keyrings/cri-o-apt-keyring.gpg] https://download.opensuse.org/repositories/isv:/kubernetes:/addons:/cri-o:/prerelease:/main:/build/deb/ /" \
-          | sudo tee /etc/apt/sources.list.d/cri-o.list
+        sudo mkdir -p -m 755 /etc/apt/keyrings
+        curl -fsSL "https://download.opensuse.org/repositories/isv:/cri-o:/stable:/${CRIO_VERSION}/deb/Release.key" | \
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/cri-o-apt-keyring.gpg
+        echo "deb [signed-by=/etc/apt/keyrings/cri-o-apt-keyring.gpg] https://download.opensuse.org/repositories/isv:/cri-o:/stable:/${CRIO_VERSION}/deb/ /" | \
+          sudo tee /etc/apt/sources.list.d/cri-o.list
         sudo apt update
         sudo apt install -y cri-o runc
         sudo systemctl enable crio.service
