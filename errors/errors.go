@@ -184,6 +184,7 @@ var (
 	ErrFileAlreadyCommitted             = errors.New("storageDriver file already committed")
 	ErrInvalidOutputFormat              = errors.New("invalid cli output format")
 	ErrServerIsRunning                  = errors.New("server is running")
+	ErrScrubAffectedImages              = errors.New("scrub found affected images")
 	ErrHealthcheckFailed                = errors.New("healthcheck failed")
 	ErrDatabaseFileAlreadyInUse         = errors.New("boltdb file is already in use")
 	ErrFlagValueUnsupported             = errors.New("supported values ")

@@ -200,6 +200,18 @@ func newScrubCmd(conf *config.Config) *cobra.Command {
 				}
 
 				result.PrintScrubResults(cmd.OutOrStdout())
+
+				affected := 0
+
+				for _, image := range result.ScrubResults {
+					if image.Status == "affected" {
+						affected++
+					}
+				}
+
+				if affected > 0 {
+					return fmt.Errorf("%w: %d", zerr.ErrScrubAffectedImages, affected)
+				}
 			}
 
 			return nil
