@@ -400,7 +400,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 		SkipClientIDCheck:    true, // Check audiences manually to support multiple
 		SkipExpiryCheck:      false,
 		Now:                  time.Now,
-		SupportedSigningAlgs: supportedOIDCSigningAlgorithms(current.Algorithms),
+		SupportedSigningAlgs: oidcVerifierSigningAlgorithms(current.Algorithms, currentKeySet),
 	})
 
 	o.finishVerifierRefresh(done, verifier)
@@ -415,6 +415,27 @@ func supportedOIDCSigningAlgorithms(advertised []string) []string {
 			oidc.ES256, oidc.ES384, oidc.ES512,
 			oidc.PS256, oidc.PS384, oidc.PS512,
 			oidc.EdDSA:
+			supported = append(supported, algorithm)
+		}
+	}
+
+	return supported
+}
+
+func oidcVerifierSigningAlgorithms(advertised []string, keySet *cachedOIDCKeySet) []string {
+	supported := supportedOIDCSigningAlgorithms(advertised)
+	if len(supported) > 0 {
+		return supported
+	}
+
+	seen := make(map[string]struct{}, len(keySet.keys))
+	for _, key := range keySet.keys {
+		for _, algorithm := range supportedOIDCSigningAlgorithms([]string{key.Algorithm}) {
+			if _, ok := seen[algorithm]; ok {
+				continue
+			}
+
+			seen[algorithm] = struct{}{}
 			supported = append(supported, algorithm)
 		}
 	}

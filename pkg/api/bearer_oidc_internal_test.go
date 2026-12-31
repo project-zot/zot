@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -100,6 +101,59 @@ func newOIDCOutageTestServer(t *testing.T, tokenIssuer string) (*httptest.Server
 	}
 
 	return server, "Bearer " + signed, down, keyRequests
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesJWKSAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: publicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+			}}})
+
+			return
+		}
+
+		// Deliberately omit id_token_signing_alg_values_supported, like issuers that only
+		// publish the algorithm on their JWK.
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "ed-key"
+	signed, err := token.SignedString(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	username, groups, ok, err := authorizer.AuthenticateRequest(context.Background(), "Bearer "+signed)
+	if err != nil || !ok {
+		t.Fatalf("expected EdDSA token to authenticate when discovery omits algorithms: ok=%v err=%v", ok, err)
+	}
+	if username != server.URL+"/test-user" || len(groups) != 0 {
+		t.Fatalf("unexpected identity: username=%q groups=%v", username, groups)
+	}
 }
 
 func TestOIDCCachedKeySetSelectsKeyID(t *testing.T) {
