@@ -20,7 +20,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ecr v1.72.3
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.3
 	github.com/aws/aws-secretsmanager-caching-go/v2 v2.3.0
-	github.com/aws/smithy-go v1.32.0
+	github.com/aws/smithy-go v1.32.1
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/briandowns/spinner v1.23.2
 	github.com/cloudevents/sdk-go/protocol/nats/v2 v2.16.2
@@ -58,7 +58,7 @@ require (
 	github.com/notaryproject/notation-go v1.3.2
 	github.com/oauth2-proxy/mockoidc v0.0.0-20261103160011-e06ed0b7cb7f
 	github.com/olekukonko/tablewriter v1.1.5
-	github.com/onsi/gomega v1.47.3
+	github.com/onsi/gomega v1.47.4
 	github.com/opencontainers/distribution-spec/specs-go v0.0.0-20250123160558-a139cc423184
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/opencontainers/image-spec v1.1.1
@@ -85,7 +85,7 @@ require (
 	github.com/vektah/gqlparser/v2 v2.5.67
 	github.com/zitadel/oidc/v3 v3.56.0
 	go.etcd.io/bbolt v1.5.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
