@@ -314,16 +314,48 @@ func TestPrefetchStopsAfterNonMissingError(t *testing.T) {
 	}
 }
 
-func TestPrefetchDoesNotMemoizeMissing(t *testing.T) {
+func TestPrefetchRemembersAMissForThePass(t *testing.T) {
 	missingDigest := godigest.FromString("missing-idx")
+
+	var calls atomic.Int64
+
+	store := &concurrentPrefetchStore{}
+	store.RootDirFn = func() string { return "/tmp" }
+	store.GetBlobContentFn = func(repo string, digest godigest.Digest) ([]byte, error) {
+		calls.Add(1)
+
+		return nil, errclass.MarkMissing(errors.New("gone"))
+	}
+
+	desc := []ispec.Descriptor{{MediaType: ispec.MediaTypeImageIndex, Digest: missingDigest}}
+	memo := NewWalkMemo()
+	memo.Prefetch(context.Background(), store, "repo", desc, zlog.NewTestLogger())
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("Prefetch issued %d reads, want 1", got)
+	}
+
+	if _, err := memo.GetIndex(store, "repo", missingDigest, zlog.NewTestLogger()); !errclass.IsBlobUnavailable(err) {
+		t.Fatalf("GetIndex after a missing Prefetch = %v, want the missing error", err)
+	}
+
+	memo.Prefetch(context.Background(), store, "repo", desc, zlog.NewTestLogger())
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("storage reads after GetIndex and a second Prefetch = %d, want 1 (the miss is remembered)", got)
+	}
+}
+
+func TestPrefetchReadsATransientErrorAgain(t *testing.T) {
+	flakyDigest := godigest.FromString("flaky-idx")
 	emptyIndex, err := json.Marshal(ispec.Index{SchemaVersion: 2})
 	if err != nil {
 		t.Fatalf("marshal index: %v", err)
 	}
 
 	var (
-		calls       atomic.Int64
-		missingOnce atomic.Bool
+		calls     atomic.Int64
+		failedOne atomic.Bool
 	)
 
 	store := &concurrentPrefetchStore{}
@@ -331,8 +363,8 @@ func TestPrefetchDoesNotMemoizeMissing(t *testing.T) {
 	store.GetBlobContentFn = func(repo string, digest godigest.Digest) ([]byte, error) {
 		calls.Add(1)
 
-		if digest == missingDigest && missingOnce.CompareAndSwap(false, true) {
-			return nil, errclass.MarkMissing(errors.New("gone"))
+		if failedOne.CompareAndSwap(false, true) {
+			return nil, errors.New("connection reset")
 		}
 
 		return emptyIndex, nil
@@ -341,19 +373,15 @@ func TestPrefetchDoesNotMemoizeMissing(t *testing.T) {
 	memo := NewWalkMemo()
 	memo.Prefetch(context.Background(), store, "repo", []ispec.Descriptor{{
 		MediaType: ispec.MediaTypeImageIndex,
-		Digest:    missingDigest,
+		Digest:    flakyDigest,
 	}}, zlog.NewTestLogger())
 
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("Prefetch issued %d reads, want 1", got)
-	}
-
-	if _, err := memo.GetIndex(store, "repo", missingDigest, zlog.NewTestLogger()); err != nil {
-		t.Fatalf("GetIndex after Missing Prefetch: %v", err)
+	if _, err := memo.GetIndex(store, "repo", flakyDigest, zlog.NewTestLogger()); err != nil {
+		t.Fatalf("GetIndex after a transient Prefetch error: %v", err)
 	}
 
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("storage reads after GetIndex = %d, want 2 (Missing not memoized)", got)
+		t.Fatalf("storage reads = %d, want 2 (a transient error is read again)", got)
 	}
 }
 
@@ -650,10 +678,10 @@ func TestCollectReferencedBlobsPrefetchSkipsSeenMissingChild(t *testing.T) {
 		t.Fatalf("GetReferencedBlobsWithMemo: %v", err)
 	}
 
-	// First parent: Prefetch + sequential GetIndex (Missing is not memoized).
+	// First parent: Prefetch reads the child and records the miss.
 	// Second parent must not Prefetch again once seen.
-	if got := missingReads.Load(); got != 2 {
-		t.Fatalf("Missing child storage reads = %d, want 2 (Prefetch+GetIndex once; no re-Prefetch)", got)
+	if got := missingReads.Load(); got != 1 {
+		t.Fatalf("Missing child storage reads = %d, want 1 (Prefetch's; no re-read, no re-Prefetch)", got)
 	}
 }
 
