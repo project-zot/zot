@@ -4672,10 +4672,12 @@ func TestS3DedupeErr(t *testing.T) {
 		digest := godigest.NewDigestFromEncoded(godigest.SHA256, hash)
 
 		blobPath := path.Join(testDir, "repo/blobs/sha256", hash)
+		layoutPath := path.Join(testDir, "repo2", ispec.ImageLayoutFile)
+		indexPath := path.Join(testDir, "repo2", ispec.ImageIndexFile)
 
 		imgStore = createMockStorage(testDir, tdir, true, &mocks.StorageDriverMock{
 			MoveFn: func(ctx context.Context, sourcePath, destPath string) error {
-				if destPath == blobPath {
+				if destPath == blobPath || destPath == layoutPath || destPath == indexPath {
 					return nil
 				}
 

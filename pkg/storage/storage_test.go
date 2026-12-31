@@ -5475,8 +5475,14 @@ func TestInitRepo_atomicLayoutFiles(t *testing.T) {
 			So(uploadOrphans, ShouldBeEmpty)
 		}
 
+		layoutExists := func(layoutPath string) bool {
+			_, err := os.Stat(layoutPath)
+
+			return err == nil
+		}
+
 		hookIndexStage := func(
-			fn func(filePath string, content []byte) (int, error),
+			writeFn func(filePath string, content []byte) (int, error),
 		) func(string, []byte) (int, error, bool) {
 			return func(filePath string, content []byte) (int, error, bool) {
 				if !isUploadPath(filePath) {
@@ -5484,11 +5490,11 @@ func TestInitRepo_atomicLayoutFiles(t *testing.T) {
 				}
 
 				layoutPath := path.Join(filepath.Dir(filepath.Dir(filePath)), ispec.ImageLayoutFile)
-				if _, err := os.Stat(layoutPath); err != nil {
+				if !layoutExists(layoutPath) {
 					return 0, nil, false
 				}
 
-				n, err := fn(filePath, content)
+				n, err := writeFn(filePath, content)
 
 				return n, err, true
 			}
