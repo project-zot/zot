@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -353,5 +355,62 @@ func TestDigestSearchDisabled(t *testing.T) {
 		So(resp, ShouldNotBeNil)
 		So(err, ShouldBeNil)
 		So(resp.StatusCode(), ShouldEqual, 404)
+	})
+}
+
+func TestIndexDigestSearchHTTP(t *testing.T) {
+	Convey("Test multiarch image search by index digest", t, func() {
+		conf := config.New()
+		conf.HTTP.Port = "0"
+		conf.Storage.RootDirectory = t.TempDir()
+		defaultVal := true
+		conf.Extensions = &extconf.ExtensionConfig{
+			Search: &extconf.SearchConfig{Enable: &defaultVal},
+		}
+
+		ctlrManager := NewControllerManager(api.NewController(conf))
+		baseURL := ctlrManager.StartAndWait()
+
+		defer ctlrManager.StopServer()
+
+		multiarch := CreateRandomMultiarch()
+
+		err := UploadMultiarchImage(multiarch, baseURL, "multiarch", "0.0.1")
+		So(err, ShouldBeNil)
+
+		err = UploadImage(CreateRandomImage(), baseURL, "other", "0.0.1")
+		So(err, ShouldBeNil)
+
+		digest := multiarch.Digest()
+
+		// the digest can be searched in full or by a part of it, such as the short digest shown by zli
+		for _, id := range []string{digest.String(), digest.Encoded(), digest.Encoded()[:8], digest.String()[:15]} {
+			for _, field := range []string{
+				`ImageListForDigest(id:"` + id + `"){Results{RepoName Digest Manifests{Digest}}}`,
+				`GlobalSearch(query:"sha256:` + strings.TrimPrefix(id, "sha256:") +
+					`"){Images{RepoName Digest Manifests{Digest}}}`,
+			} {
+				resp, err := resty.R().Get(baseURL + constants.FullSearchPrefix + "?query=" + url.QueryEscape("{"+field+"}"))
+				So(err, ShouldBeNil)
+				So(resp.StatusCode(), ShouldEqual, 200)
+
+				var response struct {
+					Data struct {
+						ImageListForDigest common.PaginatedImagesResult
+						GlobalSearch       common.GlobalSearch
+					}
+					Errors []common.ErrorGQL
+				}
+
+				So(json.Unmarshal(resp.Body(), &response), ShouldBeNil)
+				So(response.Errors, ShouldBeEmpty)
+
+				images := slices.Concat(response.Data.ImageListForDigest.Results, response.Data.GlobalSearch.Images)
+				So(images, ShouldHaveLength, 1)
+				So(images[0].RepoName, ShouldEqual, "multiarch")
+				So(images[0].Digest, ShouldEqual, digest.String())
+				So(images[0].Manifests, ShouldHaveLength, len(multiarch.Images))
+			}
+		}
 	})
 }
