@@ -1463,7 +1463,14 @@ func TestInitRepoStatFailures(t *testing.T) {
 			WriterFn: func(_ context.Context, objectPath string, _ bool) (driver.FileWriter, error) {
 				*written = append(*written, objectPath)
 
-				return &mocks.FileWriterMock{}, nil
+				return &mocks.FileWriterMock{
+					WriteFn: func(p []byte) (int, error) { return len(p), nil },
+				}, nil
+			},
+			MoveFn: func(_ context.Context, _, destPath string) error {
+				*written = append(*written, destPath)
+
+				return nil
 			},
 		}
 
@@ -1983,6 +1990,11 @@ func TestCheckBlobWithSizeCacheOrigin(t *testing.T) {
 							return nil, driver.PathNotFoundError{Path: statPath}
 						}
 					},
+					WriterFn: func(_ context.Context, _ string, _ bool) (driver.FileWriter, error) {
+						return &mocks.FileWriterMock{
+							WriteFn: func(p []byte) (int, error) { return len(p), nil },
+						}, nil
+					},
 				}
 
 				store := imagestore.NewImageStore(rootDir, "", true, false, log, metrics, nil,
@@ -2090,6 +2102,11 @@ func TestCheckBlobMissingCacheLookupErrors(t *testing.T) {
 				},
 				PutContentFn: func(_ context.Context, _ string, _ []byte) error {
 					return nil
+				},
+				WriterFn: func(_ context.Context, _ string, _ bool) (driver.FileWriter, error) {
+					return &mocks.FileWriterMock{
+						WriteFn: func(p []byte) (int, error) { return len(p), nil },
+					}, nil
 				},
 			}
 
@@ -2824,6 +2841,11 @@ func TestBlobUploadWriterMissing(t *testing.T) {
 
 		missingWriter := &mocks.StorageDriverMock{
 			StatFn: func(_ context.Context, statPath string) (driver.FileInfo, error) {
+				base := path.Base(statPath)
+				if base == ispec.ImageLayoutFile || base == ispec.ImageIndexFile {
+					return mocks.FileInfoFile(10), nil
+				}
+
 				return nil, driver.PathNotFoundError{Path: statPath}
 			},
 			WriterFn: func(_ context.Context, writerPath string, _ bool) (driver.FileWriter, error) {

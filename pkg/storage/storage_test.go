@@ -5280,21 +5280,20 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 		const repo = "r1"
 
 		Convey("staging WriteFile failure leaves index.json unchanged", func() {
-			hookDriver := &stagingHookDriver{
-				Driver: local.New(true),
-				writeFileHook: func(filePath string, content []byte) (int, error, bool) {
-					if filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
-						return -1, syscall.ENOSPC, true
-					}
-
-					return 0, nil, false
-				},
-			}
+			hookDriver := &stagingHookDriver{Driver: local.New(true)}
 
 			root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
 			defer cleanup()
 
 			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
+			hookDriver.writeFileHook = func(filePath string, content []byte) (int, error, bool) {
+				if filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
+					return -1, syscall.ENOSPC, true
+				}
+
+				return 0, nil, false
+			}
 
 			before, err := os.ReadFile(path.Join(root, repo, ispec.ImageIndexFile))
 			So(err, ShouldBeNil)
@@ -5316,21 +5315,20 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 		})
 
 		Convey("short staging write leaves index.json unchanged", func() {
-			hookDriver := &stagingHookDriver{
-				Driver: local.New(true),
-				writeFileHook: func(filePath string, content []byte) (int, error, bool) {
-					if filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
-						return len(content) - 1, nil, true
-					}
-
-					return 0, nil, false
-				},
-			}
+			hookDriver := &stagingHookDriver{Driver: local.New(true)}
 
 			root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
 			defer cleanup()
 
 			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
+			hookDriver.writeFileHook = func(filePath string, content []byte) (int, error, bool) {
+				if filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir {
+					return len(content) - 1, nil, true
+				}
+
+				return 0, nil, false
+			}
 
 			before, err := os.ReadFile(path.Join(root, repo, ispec.ImageIndexFile))
 			So(err, ShouldBeNil)
@@ -5351,22 +5349,21 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 		})
 
 		Convey("Move into index.json failure leaves index.json unchanged", func() {
-			hookDriver := &stagingHookDriver{
-				Driver: local.New(true),
-				moveHook: func(src, dst string) (error, bool) {
-					if filepath.Base(dst) == ispec.ImageIndexFile {
-						//nolint: err113
-						return errors.New("forced move failure"), true
-					}
-
-					return nil, false
-				},
-			}
+			hookDriver := &stagingHookDriver{Driver: local.New(true)}
 
 			root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
 			defer cleanup()
 
 			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
+			hookDriver.moveHook = func(src, dst string) (error, bool) {
+				if filepath.Base(dst) == ispec.ImageIndexFile {
+					//nolint: err113
+					return errors.New("forced move failure"), true
+				}
+
+				return nil, false
+			}
 
 			before, err := os.ReadFile(path.Join(root, repo, ispec.ImageIndexFile))
 			So(err, ShouldBeNil)
@@ -5389,6 +5386,12 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 		Convey("Move error after replacing index.json is treated as committed", func() {
 			baseDriver := local.New(true)
 			hookDriver := &stagingHookDriver{Driver: baseDriver}
+
+			root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
+			defer cleanup()
+
+			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
 			hookDriver.moveHook = func(src, dst string) (error, bool) {
 				if filepath.Base(dst) != ispec.ImageIndexFile {
 					return nil, false
@@ -5401,11 +5404,6 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 				//nolint: err113
 				return errors.New("forced post-commit move failure"), true
 			}
-
-			root, imgStore, cleanup := newLocalImageStoreWithDriver(t, hookDriver)
-			defer cleanup()
-
-			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
 
 			var idx ispec.Index
 			before, err := os.ReadFile(path.Join(root, repo, ispec.ImageIndexFile))
@@ -5451,6 +5449,156 @@ func TestPutIndexContent_atomicReplace(t *testing.T) {
 			uploadOrphans, err := filepath.Glob(path.Join(root, repo, storageConstants.BlobUploadDir, "*"))
 			So(err, ShouldBeNil)
 			So(uploadOrphans, ShouldBeEmpty)
+		})
+	})
+}
+
+func TestInitRepo_atomicLayoutFiles(t *testing.T) {
+	Convey("InitRepo stages oci-layout and index.json under .uploads before moving into place", t, func() {
+		const repo = "r1"
+
+		newStore := func(storeDriver storageTypes.Driver) (string, storageTypes.ImageStore) {
+			root := t.TempDir()
+			imgStore := imagestore.NewImageStore(root, root, true, false, zlog.NewTestLogger(),
+				monitoring.NewNopMetricServer(), nil, storeDriver, nil, nil, nil)
+
+			return root, imgStore
+		}
+
+		isUploadPath := func(filePath string) bool {
+			return filepath.Base(filepath.Dir(filePath)) == storageConstants.BlobUploadDir
+		}
+
+		assertNoOrphans := func(root string) {
+			uploadOrphans, err := filepath.Glob(path.Join(root, repo, storageConstants.BlobUploadDir, "*"))
+			So(err, ShouldBeNil)
+			So(uploadOrphans, ShouldBeEmpty)
+		}
+
+		hookIndexStage := func(
+			fn func(filePath string, content []byte) (int, error),
+		) func(string, []byte) (int, error, bool) {
+			return func(filePath string, content []byte) (int, error, bool) {
+				if !isUploadPath(filePath) {
+					return 0, nil, false
+				}
+
+				layoutPath := path.Join(filepath.Dir(filepath.Dir(filePath)), ispec.ImageLayoutFile)
+				if _, err := os.Stat(layoutPath); err != nil {
+					return 0, nil, false
+				}
+
+				n, err := fn(filePath, content)
+
+				return n, err, true
+			}
+		}
+
+		Convey("partial staging ENOSPC for index.json leaves no truncated file and retry succeeds", func() {
+			failStaging := true
+			base := local.New(true)
+			hookDriver := &stagingHookDriver{Driver: base}
+			hookDriver.writeFileHook = hookIndexStage(func(filePath string, content []byte) (int, error) {
+				if !failStaging {
+					return base.WriteFile(filePath, content)
+				}
+
+				n, err := base.WriteFile(filePath, content[:len(content)/2])
+				if err != nil {
+					return n, err
+				}
+
+				return n, syscall.ENOSPC
+			})
+
+			root, imgStore := newStore(hookDriver)
+
+			indexPath := path.Join(root, repo, ispec.ImageIndexFile)
+			So(errors.Is(imgStore.InitRepo(context.Background(), repo), syscall.ENOSPC), ShouldBeTrue)
+
+			_, statErr := os.Stat(indexPath)
+			So(errors.Is(statErr, os.ErrNotExist), ShouldBeTrue)
+			assertNoOrphans(root)
+
+			failStaging = false
+			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
+			after, err := os.ReadFile(indexPath)
+			So(err, ShouldBeNil)
+
+			var idx ispec.Index
+			So(json.Unmarshal(after, &idx), ShouldBeNil)
+			So(idx.SchemaVersion, ShouldEqual, 2)
+		})
+
+		Convey("partial staging ENOSPC for oci-layout leaves no truncated file and retry succeeds", func() {
+			failStaging := true
+			base := local.New(true)
+			hookDriver := &stagingHookDriver{
+				Driver: base,
+				writeFileHook: func(filePath string, content []byte) (int, error, bool) {
+					if !failStaging || !isUploadPath(filePath) {
+						return 0, nil, false
+					}
+
+					n, err := base.WriteFile(filePath, content[:len(content)/2])
+					if err != nil {
+						return n, err, true
+					}
+
+					return n, syscall.ENOSPC, true
+				},
+			}
+
+			root, imgStore := newStore(hookDriver)
+
+			layoutPath := path.Join(root, repo, ispec.ImageLayoutFile)
+			So(errors.Is(imgStore.InitRepo(context.Background(), repo), syscall.ENOSPC), ShouldBeTrue)
+
+			_, statErr := os.Stat(layoutPath)
+			So(errors.Is(statErr, os.ErrNotExist), ShouldBeTrue)
+			_, statErr = os.Stat(path.Join(root, repo, ispec.ImageIndexFile))
+			So(errors.Is(statErr, os.ErrNotExist), ShouldBeTrue)
+			assertNoOrphans(root)
+
+			failStaging = false
+			So(imgStore.InitRepo(context.Background(), repo), ShouldBeNil)
+
+			after, err := os.ReadFile(layoutPath)
+			So(err, ShouldBeNil)
+
+			var layout ispec.ImageLayout
+			So(json.Unmarshal(after, &layout), ShouldBeNil)
+			So(layout.Version, ShouldEqual, ispec.ImageLayoutVersion)
+		})
+
+		Convey("short write and Move failure for index.json leave no file and clean up staging", func() {
+			base := local.New(true)
+			hookDriver := &stagingHookDriver{Driver: base}
+			hookDriver.writeFileHook = hookIndexStage(func(_ string, content []byte) (int, error) {
+				return len(content) - 1, nil
+			})
+
+			root, imgStore := newStore(hookDriver)
+
+			So(errors.Is(imgStore.InitRepo(context.Background(), repo), io.ErrShortWrite), ShouldBeTrue)
+			_, statErr := os.Stat(path.Join(root, repo, ispec.ImageIndexFile))
+			So(errors.Is(statErr, os.ErrNotExist), ShouldBeTrue)
+			assertNoOrphans(root)
+
+			hookDriver.writeFileHook = nil
+			hookDriver.moveHook = func(_, dst string) (error, bool) {
+				if filepath.Base(dst) == ispec.ImageIndexFile {
+					return errors.New("forced move failure"), true //nolint: err113
+				}
+
+				return nil, false
+			}
+
+			So(imgStore.InitRepo(context.Background(), repo), ShouldNotBeNil)
+			_, statErr = os.Stat(path.Join(root, repo, ispec.ImageIndexFile))
+			So(errors.Is(statErr, os.ErrNotExist), ShouldBeTrue)
+			assertNoOrphans(root)
 		})
 	})
 }
