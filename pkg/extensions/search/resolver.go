@@ -80,7 +80,7 @@ func FilterByDigest(digest string) mTypes.FilterFunc {
 
 		// Check in case of an index if the index digest matches the search digest
 		// For Manifests, this is equivalent to imageMeta.Manifests[0]
-		if imageMeta.Digest.String() == lookupDigest {
+		if strings.Contains(imageMeta.Digest.String(), lookupDigest) {
 			return true
 		}
 
