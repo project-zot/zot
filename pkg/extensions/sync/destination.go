@@ -20,6 +20,7 @@ import (
 
 	zerr "zotregistry.dev/zot/v2/errors"
 	"zotregistry.dev/zot/v2/pkg/common"
+	"zotregistry.dev/zot/v2/pkg/compat"
 	"zotregistry.dev/zot/v2/pkg/extensions/monitoring"
 	"zotregistry.dev/zot/v2/pkg/log"
 	"zotregistry.dev/zot/v2/pkg/meta"
@@ -65,7 +66,7 @@ func (registry *DestinationRegistry) CanSkipImage(repo, tag string, digest godig
 	// check image already synced
 	imageStore := registry.storeController.GetImageStore(repo)
 
-	_, localImageManifestDigest, _, err := imageStore.GetImageManifest(repo, tag)
+	content, localImageManifestDigest, mediaType, err := imageStore.GetImageManifest(repo, tag)
 	if err != nil {
 		if errors.Is(err, zerr.ErrRepoNotFound) || errors.Is(err, zerr.ErrManifestNotFound) {
 			return false, nil
@@ -86,7 +87,47 @@ func (registry *DestinationRegistry) CanSkipImage(repo, tag string, digest godig
 		return false, nil
 	}
 
+	if hasDamagedBlobs(imageStore, repo, mediaType, content) {
+		registry.log.Info().Str("repo", repo).Str("reference", tag).
+			Msg("local image has missing or damaged blobs, syncing again")
+
+		return false, nil
+	}
+
 	return true, nil
+}
+
+func hasDamagedBlobs(imageStore storageTypes.ImageStore, repo, mediaType string, content []byte) bool {
+	if !compat.IsImageManifestMediaType(mediaType) {
+		return false
+	}
+
+	var manifest ispec.Manifest
+
+	if err := json.Unmarshal(content, &manifest); err != nil {
+		return false
+	}
+
+	return slices.ContainsFunc(append(manifest.Layers, manifest.Config), func(desc ispec.Descriptor) bool {
+		if storageCommon.IsNonDistributable(desc.MediaType) {
+			return false
+		}
+
+		var size int64
+
+		err := imageStore.WithRepoReadLock(repo, func() error {
+			var err error
+
+			_, size, _, err = imageStore.StatBlob(repo, desc.Digest)
+
+			return err
+		})
+		if err != nil {
+			return errors.Is(err, zerr.ErrBlobNotFound)
+		}
+
+		return size != desc.Size
+	})
 }
 
 func (registry *DestinationRegistry) GetImageReference(repo, reference string) (ref.Ref, error) {
