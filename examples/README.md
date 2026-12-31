@@ -1505,6 +1505,11 @@ Additionally if search extension is enabled, additional parameters are needed:
         }
 ```
 
+The "endpoint" field is optional. Omit it or leave it empty to let the AWS SDK use the default endpoint of
+each service for the configured region. This allows the trust extension to use AWS Secrets Manager while
+metadata is stored in AWS DynamoDB. Set a custom "endpoint" only when the services share one, for example with
+LocalStack.
+
 ### DynamoDB permission scopes
 The following AWS policy is required by zot for caching blobs. Make sure to replace DYNAMODB_TABLE with the name of your table which in our case is the value of "cacheTablename" (ZotBlobTable)
 

@@ -63,8 +63,18 @@ func New(storageConfig config.StorageConfig, log log.Logger) (mTypes.MetaDB, err
 func getDynamoParams(cacheDriverConfig map[string]any, log log.Logger) mdynamodb.DBDriverParameters {
 	allParametersOk := true
 
-	endpoint, ok := toStringIfOk(cacheDriverConfig, "endpoint", "", log)
-	allParametersOk = allParametersOk && ok
+	// Without an endpoint, leave it to the AWS SDK to select the regional
+	// service endpoints. DynamoDB and Secrets Manager must not share a
+	// service-specific endpoint on AWS.
+	var endpoint string
+	if value, present := cacheDriverConfig["endpoint"]; present {
+		if str, isString := value.(string); !isString || str != "" {
+			var ok bool
+
+			endpoint, ok = toStringIfOk(cacheDriverConfig, "endpoint", "", log)
+			allParametersOk = allParametersOk && ok
+		}
+	}
 
 	region, ok := toStringIfOk(cacheDriverConfig, "region", "", log)
 	allParametersOk = allParametersOk && ok
