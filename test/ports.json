@@ -211,6 +211,16 @@
       "end": 2009
     }
   },
+  "blackbox/sync_credentials_reload.bats": {
+    "upstream": {
+      "begin": 20040,
+      "end": 20049
+    },
+    "downstream": {
+      "begin": 20060,
+      "end": 20069
+    }
+  },
   "blackbox/sync_docker.bats": {
     "zot": {
       "begin": 2020,
