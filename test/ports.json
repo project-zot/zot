@@ -589,8 +589,8 @@
   },
   "blackbox/fips140_tls.bats": {
     "zot": {
-      "begin": 11820,
-      "end": 11829
+      "begin": 11830,
+      "end": 11839
     }
   }
 }

@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -41,15 +42,17 @@ type tlsKeyExchangeCase struct {
 	defaultOnGo bool // enabled in Go's default server curve preferences
 }
 
-var tlsKeyExchangeCases = []tlsKeyExchangeCase{
-	{curve: tls.X25519MLKEM768, allowedFIPS: true, defaultOnGo: true},
-	{curve: tls.SecP256r1MLKEM768, allowedFIPS: true, defaultOnGo: true},
-	{curve: tls.SecP384r1MLKEM1024, allowedFIPS: true, defaultOnGo: true},
-	{curve: tls.MLKEM1024, allowedFIPS: true, defaultOnGo: false},
-	{curve: tls.X25519, tls12: true, allowedFIPS: false, defaultOnGo: true},
-	{curve: tls.CurveP256, tls12: true, allowedFIPS: true, defaultOnGo: true},
-	{curve: tls.CurveP384, tls12: true, allowedFIPS: true, defaultOnGo: true},
-	{curve: tls.CurveP521, tls12: true, allowedFIPS: true, defaultOnGo: true},
+func tlsKeyExchangeCases() []tlsKeyExchangeCase {
+	return []tlsKeyExchangeCase{
+		{curve: tls.X25519MLKEM768, allowedFIPS: true, defaultOnGo: true},
+		{curve: tls.SecP256r1MLKEM768, allowedFIPS: true, defaultOnGo: true},
+		{curve: tls.SecP384r1MLKEM1024, allowedFIPS: true, defaultOnGo: true},
+		{curve: tls.MLKEM1024, allowedFIPS: true, defaultOnGo: false},
+		{curve: tls.X25519, tls12: true, allowedFIPS: false, defaultOnGo: true},
+		{curve: tls.CurveP256, tls12: true, allowedFIPS: true, defaultOnGo: true},
+		{curve: tls.CurveP384, tls12: true, allowedFIPS: true, defaultOnGo: true},
+		{curve: tls.CurveP521, tls12: true, allowedFIPS: true, defaultOnGo: true},
+	}
 }
 
 type tlsCipherCase struct {
@@ -59,28 +62,32 @@ type tlsCipherCase struct {
 	allowedFIPS bool
 }
 
-var tls12CipherCases = []tlsCipherCase{
-	{id: tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, ecdsa: true, allowedZot: true, allowedFIPS: true},
-	{id: tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, ecdsa: true, allowedZot: true, allowedFIPS: true},
-	{id: tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, ecdsa: true, allowedZot: true, allowedFIPS: false},
-	{id: tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, ecdsa: true},
-	{id: tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, ecdsa: true},
-	{id: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, allowedZot: true, allowedFIPS: true},
-	{id: tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, allowedZot: true, allowedFIPS: true},
-	{id: tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, allowedZot: true, allowedFIPS: false},
-	{id: tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
-	{id: tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA},
-	{id: tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
-	{id: tls.TLS_RSA_WITH_AES_256_GCM_SHA384},
-	{id: tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+func tls12CipherCases() []tlsCipherCase {
+	return []tlsCipherCase{
+		{id: tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, ecdsa: true, allowedZot: true, allowedFIPS: true},
+		{id: tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, ecdsa: true, allowedZot: true, allowedFIPS: true},
+		{id: tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, ecdsa: true, allowedZot: true, allowedFIPS: false},
+		{id: tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, ecdsa: true},
+		{id: tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA, ecdsa: true},
+		{id: tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, allowedZot: true, allowedFIPS: true},
+		{id: tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, allowedZot: true, allowedFIPS: true},
+		{id: tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, allowedZot: true, allowedFIPS: false},
+		{id: tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
+		{id: tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA},
+		{id: tls.TLS_RSA_WITH_AES_128_GCM_SHA256},
+		{id: tls.TLS_RSA_WITH_AES_256_GCM_SHA384},
+		{id: tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+	}
 }
 
 // TLS 1.3 cipher suites are not configurable in Go, so the client cannot restrict its offer.
 // Instead the negotiated suite is checked against the expected set.
-var tls13CipherSuites = map[uint16]bool{ // value: allowed in FIPS mode
-	tls.TLS_AES_128_GCM_SHA256:       true,
-	tls.TLS_AES_256_GCM_SHA384:       true,
-	tls.TLS_CHACHA20_POLY1305_SHA256: false,
+func tls13CipherSuites() map[uint16]bool {
+	return map[uint16]bool{ // value: allowed in FIPS mode
+		tls.TLS_AES_128_GCM_SHA256:       true,
+		tls.TLS_AES_256_GCM_SHA384:       true,
+		tls.TLS_CHACHA20_POLY1305_SHA256: false,
+	}
 }
 
 func writeTestServerCert(t *testing.T, dir, name string, useECDSA bool) (string, string) {
@@ -147,22 +154,30 @@ func startTLSTestController(t *testing.T, useECDSA bool) string {
 func tlsHandshake(addr string, clientConf *tls.Config) (tls.ConnectionState, error) {
 	clientConf.InsecureSkipVerify = true //nolint:gosec // self-signed test certificate
 
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 5 * time.Second},
+		Config:    clientConf,
+	}
 
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, clientConf)
+	conn, err := dialer.DialContext(context.Background(), "tcp", addr)
 	if err != nil {
 		return tls.ConnectionState{}, err
 	}
 	defer conn.Close()
 
-	return conn.ConnectionState(), nil
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return tls.ConnectionState{}, fmt.Errorf("unexpected connection type %T", conn) //nolint:err113
+	}
+
+	return tlsConn.ConnectionState(), nil
 }
 
 func TestTLSServerKeyExchanges(t *testing.T) {
 	fipsMode := fips140.Enabled()
 	addr := startTLSTestController(t, false)
 
-	for _, testCase := range tlsKeyExchangeCases {
+	for _, testCase := range tlsKeyExchangeCases() {
 		expected := testCase.defaultOnGo && (!fipsMode || testCase.allowedFIPS)
 
 		t.Run("TLS1.3/"+testCase.curve.String(), func(t *testing.T) {
@@ -182,7 +197,7 @@ func TestTLSServerKeyExchanges(t *testing.T) {
 		})
 
 		t.Run("TLS1.2/"+testCase.curve.String(), func(t *testing.T) {
-			state, err := tlsHandshake(addr, &tls.Config{
+			state, err := tlsHandshake(addr, &tls.Config{ //nolint:gosec // intentionally probing TLS 1.2
 				MinVersion:       tls.VersionTLS12,
 				MaxVersion:       tls.VersionTLS12,
 				CurvePreferences: []tls.CurveID{testCase.curve},
@@ -214,14 +229,14 @@ func TestTLSServerCipherSuites(t *testing.T) {
 		true:  startTLSTestController(t, true),
 	}
 
-	for _, testCase := range tls12CipherCases {
+	for _, testCase := range tls12CipherCases() {
 		expected := testCase.allowedZot && (!fipsMode || testCase.allowedFIPS)
 
 		t.Run("TLS1.2/"+tls.CipherSuiteName(testCase.id), func(t *testing.T) {
 			state, err := tlsHandshake(addrs[testCase.ecdsa], &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				MaxVersion:   tls.VersionTLS12,
-				CipherSuites: []uint16{testCase.id},
+				CipherSuites: []uint16{testCase.id}, //nolint:gosec // intentionally probing weak cipher suites
 			})
 			if !expected {
 				require.Error(t, err, "fips=%v", fipsMode)
@@ -239,7 +254,7 @@ func TestTLSServerCipherSuites(t *testing.T) {
 			state, err := tlsHandshake(addrs[useECDSA], &tls.Config{MinVersion: tls.VersionTLS13})
 			require.NoError(t, err)
 
-			allowedFIPS, known := tls13CipherSuites[state.CipherSuite]
+			allowedFIPS, known := tls13CipherSuites()[state.CipherSuite]
 			require.True(t, known, "unexpected TLS 1.3 cipher suite %s", tls.CipherSuiteName(state.CipherSuite))
 
 			if fipsMode {

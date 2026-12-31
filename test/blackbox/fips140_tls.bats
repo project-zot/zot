@@ -408,7 +408,7 @@ func main() {
 		tls.VersionName(state.Version), groupName, tls.CipherSuiteName(state.CipherSuite))
 }
 GOEOF
-    (cd "${BATS_FILE_TMPDIR}" && GOWORK=off GOFLAGS= go build -o "${BATS_FILE_TMPDIR}/tlsprobe" "${src}")
+    (cd "${ROOT_DIR}" && GOWORK=off GOFLAGS= go build -o "${BATS_FILE_TMPDIR}/tlsprobe" "${src}")
 }
 
 function setup_file() {
