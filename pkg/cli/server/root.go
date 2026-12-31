@@ -1008,7 +1008,57 @@ func validateAuthzPolicies(config *config.Config, logger zlog.Logger) error {
 		return fmt.Errorf("%w: %w", zerr.ErrBadConfig, err)
 	}
 
-	return nil
+	return validateAuthzActions(accessControlConfig, logger)
+}
+
+// validateAuthzActions rejects unknown action names: they match no request, so a misspelled action
+// would silently deny access, or leave manifest collision detection off.
+func validateAuthzActions(accessControlConfig *config.AccessControlConfig, logger zlog.Logger) error {
+	knownActions := []string{
+		constants.ReadPermission,
+		constants.CreatePermission,
+		constants.UpdatePermission,
+		constants.DeletePermission,
+		constants.DetectManifestCollisionPermission,
+	}
+
+	validate := func(where string, actions []string) error {
+		for _, action := range actions {
+			if !slices.Contains(knownActions, action) {
+				msg := fmt.Sprintf("unknown action %q in access control %s, must be one of %s",
+					action, where, strings.Join(knownActions, ", "))
+				logger.Error().Err(zerr.ErrBadConfig).Msg(msg)
+
+				return fmt.Errorf("%w: %s", zerr.ErrBadConfig, msg)
+			}
+		}
+
+		return nil
+	}
+
+	for pattern, policyGroup := range accessControlConfig.Repositories {
+		where := fmt.Sprintf("repositories[%q]", pattern)
+
+		for idx, policy := range policyGroup.Policies {
+			if err := validate(fmt.Sprintf("%s.policies[%d].actions", where, idx), policy.Actions); err != nil {
+				return err
+			}
+		}
+
+		if err := validate(where+".defaultPolicy", policyGroup.DefaultPolicy); err != nil {
+			return err
+		}
+
+		if err := validate(where+".anonymousPolicy", policyGroup.AnonymousPolicy); err != nil {
+			return err
+		}
+	}
+
+	if err := validate("adminPolicy.actions", accessControlConfig.AdminPolicy.Actions); err != nil {
+		return err
+	}
+
+	return validate("metrics.anonymousPolicy", accessControlConfig.Metrics.AnonymousPolicy)
 }
 
 //nolint:gocyclo,cyclop,nestif

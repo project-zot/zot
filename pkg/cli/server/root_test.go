@@ -2163,6 +2163,41 @@ extensions:
 		So(err, ShouldNotBeNil)
 	})
 
+	Convey("Test verify access control actions", t, func(c C) {
+		verify := func(accessControl string) error {
+			content := `{"storage":{"rootDirectory":"/tmp/zot"},
+							"http":{"address":"127.0.0.1","port":"8080","realm":"zot",
+							"auth":{"htpasswd":{"path":"test/data/htpasswd"},"failDelay":1},
+							"accessControl":` + accessControl + `}}`
+			tmpfile := MakeTempFileWithContent(t, "zot-test.json", content)
+
+			os.Args = []string{"cli_test", "verify", tmpfile}
+
+			return cli.NewServerRootCmd().Execute()
+		}
+
+		unknownActions := []struct{ accessControl, where string }{
+			{`{"repositories":{"**":{"policies":[{"users":["a"],"actions":["read"]},
+				{"users":["b"],"actions":["read","push"]}]}}}`, `repositories["**"].policies[1].actions`},
+			{`{"repositories":{"**":{"defaultPolicy":["read","push"]}}}`, `repositories["**"].defaultPolicy`},
+			{`{"repositories":{"**":{"anonymousPolicy":["push"]}}}`, `repositories["**"].anonymousPolicy`},
+			{`{"adminPolicy":{"users":["a"],"actions":["push"]}}`, "adminPolicy.actions"},
+			{`{"metrics":{"anonymousPolicy":["push"]}}`, "metrics.anonymousPolicy"},
+		}
+		for _, test := range unknownActions {
+			err := verify(test.accessControl)
+			So(err, ShouldNotBeNil)
+			So(err.Error(), ShouldContainSubstring, `unknown action "push" in access control `+test.where)
+		}
+
+		err := verify(`{"repositories":{"**":{
+			"policies":[{"users":["a"],"actions":["read","create","update","delete"]}],
+			"defaultPolicy":["read","delete","detectManifestCollision"],"anonymousPolicy":["read"]}},
+			"adminPolicy":{"users":["a"],"actions":["read","create","update","delete"]},
+			"metrics":{"users":["a"],"anonymousPolicy":["read"]}}`)
+		So(err, ShouldBeNil)
+	})
+
 	Convey("Test verify sync config default tls value", t, func(c C) {
 		content := `{"storage":{"rootDirectory":"/tmp/zot"},
 							"http":{"address":"127.0.0.1","port":"8080","realm":"zot",

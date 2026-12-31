@@ -1042,6 +1042,8 @@ Behaviour-based action list
 
 - "detectManifestCollision" - delete manifest by digest will throw an error if multiple manifests have the same digest (needs "read" and "delete")
 
+A config with any other action name is rejected.
+
 
 ```json
 "accessControl": {
