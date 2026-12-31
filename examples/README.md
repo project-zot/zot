@@ -1830,6 +1830,14 @@ sync can also read the certificates directly under certDir:
 
 Besides sync-auth.json file, zot also reads and uses docker credentials by default: https://docs.docker.com/reference/cli/docker/login/#description
 
+The credentials file is checked before every sync operation. When it changed on disk, whether
+it was rewritten in place or replaced (as Kubernetes does with files mounted from a ConfigMap
+or Secret), zot reads it again and reconnects to the upstream registries with the new
+credentials, without a restart. A file that is missing or cannot be parsed leaves the
+previously loaded credentials in use until the file changes again. If the registry client
+cannot be rebuilt with the new credentials, zot keeps the previous credentials in use and
+tries again at the next sync operation.
+
 ## Search and CVE scanning (Trivy)
 
 The `search` extension can include a `cve` section so zot downloads the [Trivy](https://github.com/aquasecurity/trivy) vulnerability database and exposes CVE data via the search API (for example GraphQL).
