@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -423,20 +424,33 @@ func supportedOIDCSigningAlgorithms(advertised []string) []string {
 }
 
 func oidcVerifierSigningAlgorithms(advertised []string, keySet *cachedOIDCKeySet) []string {
-	supported := supportedOIDCSigningAlgorithms(advertised)
-	if len(supported) > 0 {
-		return supported
+	if len(advertised) > 0 {
+		return supportedOIDCSigningAlgorithms(advertised)
 	}
 
+	supported := make([]string, 0, len(keySet.keys))
 	seen := make(map[string]struct{}, len(keySet.keys))
+	add := func(algorithm string) {
+		if _, ok := seen[algorithm]; ok {
+			return
+		}
+
+		seen[algorithm] = struct{}{}
+		supported = append(supported, algorithm)
+	}
+
 	for _, key := range keySet.keys {
-		for _, algorithm := range supportedOIDCSigningAlgorithms([]string{key.Algorithm}) {
-			if _, ok := seen[algorithm]; ok {
-				continue
+		if key.Algorithm == "" {
+			switch key.Key.(type) {
+			case *rsa.PublicKey, rsa.PublicKey:
+				add(oidc.RS256)
 			}
 
-			seen[algorithm] = struct{}{}
-			supported = append(supported, algorithm)
+			continue
+		}
+
+		for _, algorithm := range supportedOIDCSigningAlgorithms([]string{key.Algorithm}) {
+			add(algorithm)
 		}
 	}
 
