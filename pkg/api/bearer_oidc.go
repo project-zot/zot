@@ -3,6 +3,9 @@ package api
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
@@ -431,6 +434,9 @@ func oidcVerifierSigningAlgorithms(advertised []string, keySet *cachedOIDCKeySet
 	supported := make([]string, 0, len(keySet.keys))
 	seen := make(map[string]struct{}, len(keySet.keys))
 	add := func(algorithm string) {
+		if algorithm == "" {
+			return
+		}
 		if _, ok := seen[algorithm]; ok {
 			return
 		}
@@ -441,9 +447,15 @@ func oidcVerifierSigningAlgorithms(advertised []string, keySet *cachedOIDCKeySet
 
 	for _, key := range keySet.keys {
 		if key.Algorithm == "" {
-			switch key.Key.(type) {
+			switch publicKey := key.Key.(type) {
 			case *rsa.PublicKey, rsa.PublicKey:
 				add(oidc.RS256)
+			case ed25519.PublicKey:
+				add(oidc.EdDSA)
+			case *ecdsa.PublicKey:
+				add(oidcECDSAAlgorithm(publicKey))
+			case ecdsa.PublicKey:
+				add(oidcECDSAAlgorithm(&publicKey))
 			}
 
 			continue
@@ -455,6 +467,19 @@ func oidcVerifierSigningAlgorithms(advertised []string, keySet *cachedOIDCKeySet
 	}
 
 	return supported
+}
+
+func oidcECDSAAlgorithm(key *ecdsa.PublicKey) string {
+	switch key.Curve {
+	case elliptic.P256():
+		return oidc.ES256
+	case elliptic.P384():
+		return oidc.ES384
+	case elliptic.P521():
+		return oidc.ES512
+	default:
+		return ""
+	}
 }
 
 func (o *oidcProvider) fetchKeySet(ctx context.Context, jwksURL string) (*cachedOIDCKeySet, error) {
