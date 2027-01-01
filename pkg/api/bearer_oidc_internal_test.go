@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -153,6 +155,87 @@ func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesJWKSAlgorithm(t *testing.T) 
 	}
 	if username != server.URL+"/test-user" || len(groups) != 0 {
 		t.Fatalf("unexpected identity: username=%q groups=%v", username, groups)
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesUnannotatedKeyTypes(t *testing.T) {
+	t.Parallel()
+
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		method     jwt.SigningMethod
+		publicKey  crypto.PublicKey
+		privateKey crypto.PrivateKey
+	}{
+		{name: "EdDSA", method: jwt.SigningMethodEdDSA, publicKey: edPublicKey, privateKey: edPrivateKey},
+		{name: "ES256", method: jwt.SigningMethodES256, publicKey: &p256Key.PublicKey, privateKey: p256Key},
+		{name: "ES384", method: jwt.SigningMethodES384, publicKey: &p384Key.PublicKey, privateKey: p384Key},
+		{name: "ES512", method: jwt.SigningMethodES512, publicKey: &p521Key.PublicKey, privateKey: p521Key},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				if r.URL.Path == "/jwks" {
+					_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+						Key: testCase.publicKey, KeyID: "test-key", Use: "sig",
+					}}})
+
+					return
+				}
+
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+				})
+			}))
+			defer server.Close()
+
+			token := jwt.NewWithClaims(testCase.method, jwt.MapClaims{
+				"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			})
+			token.Header["kid"] = "test-key"
+			signed, err := token.SignedString(testCase.privateKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+				{Issuer: server.URL, Audiences: []string{"zot"}},
+			}, log.NewTestLogger())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			username, _, ok, err := authorizer.AuthenticateRequest(context.Background(), "Bearer "+signed)
+			if err != nil || !ok {
+				t.Fatalf("expected unannotated %s key token to authenticate: ok=%v err=%v", testCase.name, ok, err)
+			}
+			if username != server.URL+"/test-user" {
+				t.Fatalf("unexpected identity: %q", username)
+			}
+		})
 	}
 }
 
