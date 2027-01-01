@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,10 +58,13 @@ type oidcProvider struct {
 	// The *oidc.IDTokenVerifier is created lazily to avoid network calls during initialization.
 	// We really don't want to block startup if the OIDC issuer is temporarily unreachable.
 	// Also, we periodically refresh the provider to pick up any changes in the issuer's configuration.
-	verifier         *oidc.IDTokenVerifier
-	verifierMu       sync.RWMutex
-	verifierDeadline time.Time
-	refreshDone      chan struct{}
+	verifier                      *oidc.IDTokenVerifier
+	verifierMu                    sync.RWMutex
+	verifierDeadline              time.Time
+	refreshDone                   chan struct{}
+	keySet                        *refreshedOIDCKeySet
+	verifierAlgorithms            []string
+	discoveryAdvertisedAlgorithms bool
 }
 
 // refreshedOIDCKeySet holds an issuer's signing keys. The last successful fetch is the only key set
@@ -117,8 +121,21 @@ func (keySet *refreshedOIDCKeySet) VerifySignature(ctx context.Context, token st
 		return payload, nil
 	}
 
-	// Concurrent callers share one fetch. It outlives a caller that gives up, and the provider's
-	// HTTP client timeout bounds it.
+	refreshed, refreshErr := keySet.refresh(ctx)
+	if refreshErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		return nil, fmt.Errorf("%w; failed to refresh signing keys: %w", err, refreshErr)
+	}
+
+	return refreshed.VerifySignature(ctx, token)
+}
+
+// refresh fetches signing keys again, sharing the in-flight request between concurrent callers.
+// It outlives a caller that gives up, and the provider's HTTP client timeout bounds it.
+func (keySet *refreshedOIDCKeySet) refresh(ctx context.Context) (*cachedOIDCKeySet, error) {
 	fetched := keySet.fetches.DoChan("", func() (any, error) {
 		keys, err := keySet.fetch(context.WithoutCancel(ctx), keySet.jwksURL)
 		if err != nil {
@@ -137,15 +154,14 @@ func (keySet *refreshedOIDCKeySet) VerifySignature(ctx context.Context, token st
 		return nil, ctx.Err()
 	case result := <-fetched:
 		if result.Err != nil {
-			return nil, fmt.Errorf("%w; failed to refresh signing keys: %w", err, result.Err)
+			return nil, result.Err
 		}
 	}
 
 	keySet.mu.RLock()
-	current = keySet.current
-	keySet.mu.RUnlock()
+	defer keySet.mu.RUnlock()
 
-	return current.VerifySignature(ctx, token)
+	return keySet.current, nil
 }
 
 // NewOIDCBearerAuthorizer creates a new OIDC bearer token authorizer.
@@ -305,6 +321,12 @@ func (a *oidcProvider) authenticate(ctx context.Context, header string) (*cel.Cl
 	// Verify the token
 	idToken, err := verifier.Verify(ctx, tokenString)
 	if err != nil {
+		if refreshedVerifier := a.verifierForTokenAlgorithm(ctx, tokenString); refreshedVerifier != nil {
+			verifier = refreshedVerifier
+			idToken, err = verifier.Verify(ctx, tokenString)
+		}
+	}
+	if err != nil {
 		a.log.Debug().Err(err).Msg("the OIDC token verification failed")
 
 		return nil, fmt.Errorf("%w: %w", zerr.ErrInvalidBearerToken, err)
@@ -327,6 +349,75 @@ func (a *oidcProvider) authenticate(ctx context.Context, header string) (*cel.Cl
 	a.log.Debug().Str("username", res.Username).Strs("groups", res.Groups).Msg("the OIDC token was authenticated")
 
 	return res, nil
+}
+
+func oidcTokenSigningAlgorithm(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ""
+	}
+
+	var header struct {
+		Algorithm string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil {
+		return ""
+	}
+
+	return header.Algorithm
+}
+
+func (o *oidcProvider) verifierForTokenAlgorithm(ctx context.Context, token string) *oidc.IDTokenVerifier {
+	algorithm := oidcTokenSigningAlgorithm(token)
+	if len(supportedOIDCSigningAlgorithms([]string{algorithm})) == 0 {
+		return nil
+	}
+
+	o.verifierMu.RLock()
+	keySet := o.keySet
+	advertised := o.discoveryAdvertisedAlgorithms
+	algorithms := o.verifierAlgorithms
+	o.verifierMu.RUnlock()
+
+	if keySet == nil || advertised || slices.Contains(algorithms, algorithm) {
+		return nil
+	}
+
+	refreshedKeys, err := keySet.refresh(ctx)
+	if err != nil {
+		o.log.Debug().Err(err).Msg("failed to refresh OIDC signing keys for token algorithm")
+
+		return nil
+	}
+
+	refreshedAlgorithms := oidcVerifierSigningAlgorithms(nil, refreshedKeys)
+	if !slices.Contains(refreshedAlgorithms, algorithm) {
+		return nil
+	}
+
+	verifier := oidc.NewVerifier(o.issuer, keySet, &oidc.Config{
+		ClientID:             "", // We'll check audiences manually
+		SkipIssuerCheck:      o.skipIssuerCheck,
+		SkipClientIDCheck:    true, // Check audiences manually to support multiple
+		SkipExpiryCheck:      false,
+		Now:                  time.Now,
+		SupportedSigningAlgs: refreshedAlgorithms,
+	})
+
+	o.verifierMu.Lock()
+	if o.keySet == keySet {
+		o.verifier = verifier
+		o.verifierAlgorithms = refreshedAlgorithms
+	}
+	current := o.verifier
+	o.verifierMu.Unlock()
+
+	return current
 }
 
 // getVerifier retrieves or refreshes the oidc.IDTokenVerifier as needed.
@@ -370,7 +461,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err != nil {
 		o.log.Err(err).Str("issuer", o.issuer).Msg("failed to refresh OIDC provider")
 
-		o.finishVerifierRefresh(done, nil)
+		o.finishVerifierRefresh(done, nil, nil, nil, nil)
 
 		return
 	}
@@ -379,7 +470,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err := provider.Claims(&current); err != nil {
 		o.log.Err(err).Msg("failed to read OIDC provider metadata")
 
-		o.finishVerifierRefresh(done, nil)
+		o.finishVerifierRefresh(done, nil, nil, nil, nil)
 
 		return
 	}
@@ -388,7 +479,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err != nil {
 		o.log.Err(err).Str("issuer", o.issuer).Msg("failed to refresh OIDC provider signing keys")
 
-		o.finishVerifierRefresh(done, nil)
+		o.finishVerifierRefresh(done, nil, nil, nil, nil)
 
 		return
 	}
@@ -398,16 +489,17 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 		current: currentKeySet,
 	}
 
+	algorithms := oidcVerifierSigningAlgorithms(current.Algorithms, currentKeySet)
 	verifier := oidc.NewVerifier(o.issuer, keySet, &oidc.Config{
 		ClientID:             "", // We'll check audiences manually
 		SkipIssuerCheck:      o.skipIssuerCheck,
 		SkipClientIDCheck:    true, // Check audiences manually to support multiple
 		SkipExpiryCheck:      false,
 		Now:                  time.Now,
-		SupportedSigningAlgs: oidcVerifierSigningAlgorithms(current.Algorithms, currentKeySet),
+		SupportedSigningAlgs: algorithms,
 	})
 
-	o.finishVerifierRefresh(done, verifier)
+	o.finishVerifierRefresh(done, verifier, keySet, current.Algorithms, algorithms)
 }
 
 func supportedOIDCSigningAlgorithms(advertised []string) []string {
@@ -542,10 +634,19 @@ func (o *oidcProvider) fetchKeySet(ctx context.Context, jwksURL string) (*cached
 	return keySet, nil
 }
 
-func (o *oidcProvider) finishVerifierRefresh(done chan struct{}, verifier *oidc.IDTokenVerifier) {
+func (o *oidcProvider) finishVerifierRefresh(
+	done chan struct{},
+	verifier *oidc.IDTokenVerifier,
+	keySet *refreshedOIDCKeySet,
+	advertised []string,
+	algorithms []string,
+) {
 	o.verifierMu.Lock()
 	if verifier != nil {
 		o.verifier = verifier
+		o.keySet = keySet
+		o.verifierAlgorithms = algorithms
+		o.discoveryAdvertisedAlgorithms = len(advertised) > 0
 	}
 	o.refreshDone = nil
 	o.verifierDeadline = time.Now().Add(oidcProviderRefreshInterval)
