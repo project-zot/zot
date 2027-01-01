@@ -414,6 +414,84 @@ func TestErrClassCatalogIntegration(t *testing.T) {
 				So(repos, ShouldResemble, []string{"c/repo"})
 			})
 
+			if backend.Name == "S3" {
+				Convey("Unbounded S3 catalog walk uses the flat stream without per-directory List calls", t, func() {
+					imgStore, hooks := storageerrclass.NewStore(t, backend)
+					So(imgStore.Name(), ShouldEqual, storageConstants.S3StorageDriverName)
+					writeErrClassRepos(storage.StoreController{DefaultStore: imgStore})
+
+					// Single-page deletion: both of b's marker objects fit in the initial
+					// ListObjectsV2 page, so b remains visible in that pass and is absent next pass.
+					hooks.DeleteOnVisit = path.Join(imgStore.RootDir(), "b")
+
+					repos, more, err := imgStore.GetNextRepositories("", -1, acceptAll)
+					So(err, ShouldBeNil)
+					So(more, ShouldBeFalse)
+					So(repos, ShouldContain, "a/repo")
+					So(repos, ShouldContain, "b")
+					So(repos, ShouldContain, "c/repo")
+
+					hooks.DeleteOnVisit = ""
+
+					settled, settledMore, settledErr := imgStore.GetNextRepositories("", -1, acceptAll)
+					So(settledErr, ShouldBeNil)
+					So(settledMore, ShouldBeFalse)
+					So(settled, ShouldContain, "a/repo")
+					So(settled, ShouldContain, "c/repo")
+					So(settled, ShouldNotContain, "b")
+				})
+
+				for _, errCase := range injectedClasses {
+					Convey("Unbounded S3 catalog bypasses "+errCase.name+" per-directory List faults", t, func() {
+						imgStore, hooks := storageerrclass.NewStore(t, backend)
+						writeErrClassRepos(storage.StoreController{DefaultStore: imgStore})
+
+						hooks.AddFault(storageerrclass.Fault{
+							Op: storageerrclass.OpList, Path: path.Join(imgStore.RootDir(), "b"), Err: errCase.mark(errInjected),
+						})
+
+						repos, more, err := imgStore.GetNextRepositories("", -1, acceptAll)
+						So(err, ShouldBeNil)
+						So(more, ShouldBeFalse)
+						So(repos, ShouldContain, "a/repo")
+						So(repos, ShouldContain, "b")
+						So(repos, ShouldContain, "c/repo")
+					})
+
+					Convey("Unbounded S3 catalog fails closed on "+errCase.name+" root Walk failure", t, func() {
+						imgStore, hooks := storageerrclass.NewStore(t, backend)
+						writeErrClassRepos(storage.StoreController{DefaultStore: imgStore})
+
+						hooks.AddFault(storageerrclass.Fault{
+							Op: storageerrclass.OpWalk, Path: imgStore.RootDir(), Err: errCase.mark(errInjected),
+						})
+
+						repos, more, err := imgStore.GetNextRepositories("", -1, acceptAll)
+						So(errors.Is(err, errCase.class), ShouldBeTrue)
+						So(more, ShouldBeFalse)
+						So(repos, ShouldBeEmpty)
+					})
+				}
+
+				Convey("Unbounded S3 catalog does not probe Stat on last cursor", t, func() {
+					imgStore, hooks := storageerrclass.NewStore(t, backend)
+					writeErrClassRepos(storage.StoreController{DefaultStore: imgStore})
+
+					hooks.AddFault(storageerrclass.Fault{
+						Op: storageerrclass.OpStat, Path: path.Join(imgStore.RootDir(), "b"),
+						Err: errclass.MarkTransient(errInjected), Times: 1,
+					})
+
+					repos, more, err := imgStore.GetNextRepositories("b", -1, acceptAll)
+					So(err, ShouldBeNil)
+					So(more, ShouldBeFalse)
+					So(repos, ShouldResemble, []string{"c/repo"})
+
+					_, statErr := hooks.Stat(path.Join(imgStore.RootDir(), "b"))
+					So(errors.Is(statErr, zerr.ErrStorageTransient), ShouldBeTrue)
+				})
+			}
+
 			if backend.SupportsRealPermanent && !skipIfRoot() {
 				Convey("An unreadable repository directory (real Permanent) fails the catalog walk", t, func() {
 					imgStore, _ := storageerrclass.NewStore(t, backend)

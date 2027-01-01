@@ -349,6 +349,17 @@ func buildGCS(t *testing.T) (storageTypes.Driver, string) {
 	return gcs.New(gcsDriver), rootDir
 }
 
+// hookS3RepoWalker preserves *s3.Driver's optional storageTypes.RepoWalker
+// capability across HookDriver, routing WalkRepos through HookDriver.Walk so
+// OpWalk faults and DeleteOnVisit still run on S3.
+type hookS3RepoWalker struct {
+	*HookDriver
+}
+
+func (d *hookS3RepoWalker) WalkRepos(rootDir string, emit func(repo string) error) error {
+	return s3.WalkRepos(rootDir, d.Walk, emit)
+}
+
 // NewStore builds an image store on the backend, wrapped in a HookDriver. The root
 // directory is deleted when the test ends.
 func NewStore(t *testing.T, backend Backend) (storageTypes.ImageStore, *HookDriver) {
@@ -359,8 +370,14 @@ func NewStore(t *testing.T, backend Backend) (storageTypes.ImageStore, *HookDriv
 	t.Cleanup(func() { _ = base.Delete(rootDir) })
 
 	hooks := &HookDriver{Driver: base}
+
+	var storeDriver storageTypes.Driver = hooks
+	if _, ok := base.(*s3.Driver); ok {
+		storeDriver = &hookS3RepoWalker{HookDriver: hooks}
+	}
+
 	imgStore := imagestore.NewImageStore(rootDir, t.TempDir(), false, false, zlog.NewTestLogger(),
-		monitoring.NewNopMetricServer(), nil, hooks, nil, nil, nil)
+		monitoring.NewNopMetricServer(), nil, storeDriver, nil, nil, nil)
 
 	return imgStore, hooks
 }
