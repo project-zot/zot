@@ -158,6 +158,107 @@ func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesJWKSAlgorithm(t *testing.T) 
 	}
 }
 
+func TestOIDCVerifierSigningAlgorithmsFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		advertised []string
+		keys       []jose.JSONWebKey
+		want       []string
+	}{
+		{
+			name: "empty keyset",
+			want: []string{},
+		},
+		{
+			name: "keyset with only unsupported algorithms",
+			keys: []jose.JSONWebKey{{Algorithm: "HS256"}},
+			want: []string{},
+		},
+		{
+			name: "deduplicates JWKS algorithms",
+			keys: []jose.JSONWebKey{
+				{Algorithm: string(jose.EdDSA)},
+				{Algorithm: string(jose.EdDSA)},
+			},
+			want: []string{oidc.EdDSA},
+		},
+		{
+			name:       "explicit empty advertised list uses JWKS",
+			advertised: []string{},
+			keys:       []jose.JSONWebKey{{Algorithm: string(jose.EdDSA)}},
+			want:       []string{oidc.EdDSA},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := oidcVerifierSigningAlgorithms(testCase.advertised, &cachedOIDCKeySet{keys: testCase.keys})
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("unexpected signing algorithms: got %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsRejectsUnsupportedJWKSAlgorithms(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			secret := base64.RawURLEncoding.EncodeToString([]byte("secret"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{
+					{"kty": "oct", "kid": "hs-key", "alg": "HS256", "k": secret},
+					{"kty": "oct", "kid": "none-key", "alg": "none", "k": secret},
+				},
+			})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	hsToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	hsToken.Header["kid"] = "hs-key"
+	hsSigned, err := hsToken.SignedString([]byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noneToken := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
+	noneToken.Header["kid"] = "none-key"
+	noneSigned, err := noneToken.SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, signed := range map[string]string{"HS256": hsSigned, "none": noneSigned} {
+		if _, err := authorizer.Authenticate(context.Background(), "Bearer "+signed); err == nil {
+			t.Fatalf("expected %s token to be rejected", name)
+		}
+	}
+}
+
 func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesUnannotatedKeyTypes(t *testing.T) {
 	t.Parallel()
 
