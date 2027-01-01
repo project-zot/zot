@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	godigest "github.com/opencontainers/go-digest"
 	"github.com/regclient/regclient/types/manifest"
@@ -43,8 +44,16 @@ same subject do not share results.
 */
 type BaseOnDemand struct {
 	services []Service
-	// background retry scheduling dedup: map[request]struct{}
+	// background scheduling dedup: a queued sync holds its request's slot with struct{}{}, a
+	// retry routine with its *retryWatch, so that each gives up only the slot it holds
 	requestStore *sync.Map
+	// retryWatches maps the flight key of each running background retry routine to its
+	// *retryWatch, so a flight that syncs the image meanwhile can stop the routine.
+	retryWatches sync.Map
+	// flightReleased, if set, runs once a flight has released its key (tests only).
+	flightReleased func(key string, err error)
+	// retryExiting, if set, runs as a retry routine starts exiting, before its cleanup (tests only).
+	retryExiting func(key string)
 	flight       singleflight.Group
 	// staging maps an image flight key to a slot closed once its streaming leader has staged (or
 	// given up), so requests that arrived meanwhile can join the stream. Guarded by stagingMu.
@@ -355,7 +364,7 @@ func (onDemand *BaseOnDemand) streamOrSyncImage(ctx context.Context, repo, refer
 
 		releaseStaging()
 
-		err := onDemand.syncImage(ctx, repo, reference, -1, "", true)
+		err := onDemand.syncImage(ctx, repo, reference, -1, "", onDemand.retryImageInBackground(ctx, repo, reference))
 		onDemand.logImageSyncErr(repo, reference, err)
 
 		return err
@@ -369,7 +378,8 @@ func (onDemand *BaseOnDemand) streamOrSyncImage(ctx context.Context, repo, refer
 
 	// Pinned to the registry and digest just served, so the streams get exactly that manifest's
 	// blobs even if the tag moves upstream or another registry also matches repo.
-	err := onDemand.syncImage(ctx, repo, reference, selectedIdx, staged.referenceManifest.GetDescriptor().Digest, true)
+	err := onDemand.syncImage(ctx, repo, reference, selectedIdx, staged.referenceManifest.GetDescriptor().Digest,
+		onDemand.retryImageInBackground(ctx, repo, reference))
 	onDemand.logImageSyncErr(repo, reference, err)
 
 	// Unstage before the flight ends, so the next flight starts clean. On success this runs every
@@ -501,7 +511,9 @@ func (onDemand *BaseOnDemand) QueueImage(ctx context.Context, repo, reference st
 		isBackground: true,
 	}
 
-	if _, requested := onDemand.requestStore.LoadOrStore(req, struct{}{}); requested {
+	queued := struct{}{}
+
+	if _, requested := onDemand.requestStore.LoadOrStore(req, queued); requested {
 		return
 	}
 
@@ -510,7 +522,8 @@ func (onDemand *BaseOnDemand) QueueImage(ctx context.Context, repo, reference st
 
 	go func() {
 		defer func() {
-			onDemand.requestStore.Delete(req)
+			// only its own slot: a retry routine for the same request may hold it by now
+			onDemand.requestStore.CompareAndDelete(req, queued)
 		}()
 
 		err := onDemand.doOnDemandFlight(key, repo, reference,
@@ -539,7 +552,7 @@ func (onDemand *BaseOnDemand) SyncImage(ctx context.Context, repo, reference str
 	err := onDemand.doOnDemandFlight(onDemandKey(onDemandKindImage, repo, reference), repo, reference,
 		"image already demanded, on-demand sync result was shared",
 		func() error {
-			err := onDemand.syncImage(ctx, repo, reference, -1, "", true)
+			err := onDemand.syncImage(ctx, repo, reference, -1, "", onDemand.retryImageInBackground(ctx, repo, reference))
 			onDemand.logImageSyncErr(repo, reference, err)
 
 			return err
@@ -563,7 +576,8 @@ func (onDemand *BaseOnDemand) SyncReferrers(ctx context.Context, repo string,
 		repo, subjectDigestStr,
 		"referrers for image already demanded, on-demand sync result was shared",
 		func() error {
-			err := onDemand.syncReferrers(ctx, repo, subjectDigestStr, referenceTypes, true)
+			err := onDemand.syncReferrers(ctx, repo, subjectDigestStr, referenceTypes,
+				onDemand.retryReferrersInBackground(ctx, repo, subjectDigestStr, referenceTypes))
 
 			if err != nil && !isSoftOnDemandSyncErr(err) {
 				onDemand.log.Error().Err(err).Str("repo", repo).Str("reference", subjectDigestStr).
@@ -579,48 +593,159 @@ func (onDemand *BaseOnDemand) SyncReferrers(ctx context.Context, repo string,
 func (onDemand *BaseOnDemand) doOnDemandFlight(key, repo, reference, sharedMsg string,
 	syncFn func() error,
 ) error {
+	/* A request that joined a background retry attempt which left out registries whose retry budget
+	is spent, and failed, leads a flight of its own over every registry instead of taking that
+	failure: a registry left out may answer now. So does one that joined an attempt that found the
+	image synced meanwhile and tried nothing. It may join the routine's next attempt meanwhile, but
+	the routine waits out its delay between attempts, so the request soon leads. */
+	for {
+		joinedPartial, err := onDemand.flightDo(key, repo, reference, sharedMsg, false, syncFn)
+		if !joinedPartial {
+			return err
+		}
+
+		onDemand.log.Info().Str("repo", repo).Str("reference", reference).Err(err).
+			Msg("shared background retry did not try every registry, syncing over every registry")
+	}
+}
+
+// flightDo runs syncFn as key's flight, or waits for the one running, and returns its result.
+// partial tells the flight's waiters that syncFn tries only some of the registries: the first
+// result is true for a waiter of such a flight that failed, or of one that tried none
+// (errRetrySuperseded).
+func (onDemand *BaseOnDemand) flightDo(key, repo, reference, sharedMsg string, partial bool,
+	syncFn func() error,
+) (bool, error) {
 	// leader is set only in the closure that actually runs; waiters never execute it.
 	leader := false
 
-	_, err, shared := onDemand.flight.Do(key, func() (any, error) {
+	value, err, shared := onDemand.flight.Do(key, func() (any, error) {
 		leader = true
 
-		return nil, syncFn()
+		err := syncFn()
+
+		/* Only the leader signals: its waiters share its result. A routine retrying this key stops
+		even if the success comes while it waits out its delay, when no flight of its own runs.
+		Signalled, and the routine's watch and scheduling slot given up, while the flight still holds
+		the key: once it is released, a later flight may fail, as for a tag that has moved upstream
+		since. That failure must find the slot free to schedule a routine of its own, rather than
+		taken by the old routine until it gets to exit, and its new watch must not be ended by this
+		older success. */
+		if err == nil {
+			if watch, ok := onDemand.retryWatches.Load(key); ok {
+				onDemand.retireRetryWatch(key, watch.(*retryWatch)) //nolint:forcetypeassert // only *retryWatch is stored
+			}
+		}
+
+		return partial, err
 	})
+
+	if onDemand.flightReleased != nil {
+		onDemand.flightReleased(key, err)
+	}
 
 	// singleflight sets shared for every participant when dups > 0, including the leader.
 	if shared && !leader {
 		onDemand.log.Info().Str("repo", repo).Str("reference", reference).Msg(sharedMsg)
 	}
 
-	return err
+	joinedPartial, _ := value.(bool)
+
+	return !leader && err != nil && (joinedPartial || errors.Is(err, errRetrySuperseded)), err
 }
 
+// retryWatch tells a background retry routine that a flight for its key synced the image. It is
+// also the value of the routine's slot in requestStore, under req.
+type retryWatch struct {
+	req    request
+	synced chan struct{}
+	once   sync.Once
+}
+
+func newRetryWatch(req request) *retryWatch {
+	return &retryWatch{req: req, synced: make(chan struct{})}
+}
+
+// errRetrySuperseded is a background retry attempt that, as flight leader, found the image synced
+// since its routine last looked, and tried no registry.
+var errRetrySuperseded = errors.New("background retry superseded: the image was synced meanwhile")
+
+// retireRetryWatch tells watch's routine that key's image synced, and gives up its watch and its
+// scheduling slot.
+func (onDemand *BaseOnDemand) retireRetryWatch(key string, watch *retryWatch) {
+	watch.markSynced()
+	onDemand.releaseRetryWatch(key, watch)
+}
+
+// releaseRetryWatch removes watch, and its slot, unless a newer routine for key holds them by now.
+func (onDemand *BaseOnDemand) releaseRetryWatch(key string, watch *retryWatch) {
+	// the watch first, so that a routine started once the slot is free registers a fresh one
+	onDemand.retryWatches.CompareAndDelete(key, watch)
+	onDemand.requestStore.CompareAndDelete(watch.req, watch)
+}
+
+func (watch *retryWatch) markSynced() {
+	watch.once.Do(func() { close(watch.synced) })
+}
+
+func (watch *retryWatch) isSynced() bool {
+	select {
+	case <-watch.synced:
+		return true
+	default:
+		return false
+	}
+}
+
+// onServiceFailure is told of each registry whose sync failed with an error worth retrying (see
+// isSkippableSyncImageErr).
+type onServiceFailure func(service Service, err error)
+
+// syncReferrers tries the referrers of repo@subjectDigestStr on each service until one succeeds,
+// telling onFailure, if set, of each failure worth retrying.
 func (onDemand *BaseOnDemand) syncReferrers(ctx context.Context, repo, subjectDigestStr string,
-	referenceTypes []string, scheduleBackground bool,
+	referenceTypes []string, onFailure onServiceFailure,
+) error {
+	return onDemand.syncReferrersOn(ctx, onDemand.services, repo, subjectDigestStr, referenceTypes, onFailure)
+}
+
+// syncReferrersOn is syncReferrers over services only.
+func (onDemand *BaseOnDemand) syncReferrersOn(ctx context.Context, services []Service, repo, subjectDigestStr string,
+	referenceTypes []string, onFailure onServiceFailure,
 ) error {
 	return onDemand.runOnDemandServices(ctx, repo, subjectDigestStr, "starting on-demand referrer sync",
-		onDemand.services,
+		services,
 		func(syncCtx context.Context, service Service) error {
 			err := service.SyncReferrers(syncCtx, repo, subjectDigestStr, referenceTypes)
-			if scheduleBackground && err != nil && !isSkippableSyncImageErr(err) {
-				onDemand.maybeRetryInBackground(ctx, onDemandKindReferrers, repo, subjectDigestStr,
-					"referrers for image already demanded, on-demand sync result was shared",
-					service, err,
-					func(retryCtx context.Context) error {
-						return onDemand.syncReferrers(retryCtx, repo, subjectDigestStr, referenceTypes, false)
-					})
+			if onFailure != nil && err != nil && !isSkippableSyncImageErr(err) {
+				onFailure(service, err)
 			}
 
 			return err
 		})
 }
 
-// syncImage tries repo:reference on each matching service until one succeeds. pinnedIdx >= 0
-// restricts it to that service and pinnedDigest, if set, pins the remote fetch to that digest and
-// feeds the staged streams (see StreamSyncer); both are set only by a streaming flight's leader.
+// retryReferrersInBackground is the onFailure of a foreground referrers sync: it starts the
+// background retry routine for the referrers of repo@subjectDigestStr.
+func (onDemand *BaseOnDemand) retryReferrersInBackground(ctx context.Context, repo, subjectDigestStr string,
+	referenceTypes []string,
+) onServiceFailure {
+	return func(service Service, err error) {
+		onDemand.maybeRetryInBackground(ctx, onDemandKindReferrers, repo, subjectDigestStr,
+			"referrers for image already demanded, on-demand sync result was shared",
+			service, err,
+			func(retryCtx context.Context, services []Service, onFailure onServiceFailure) error {
+				return onDemand.syncReferrersOn(retryCtx, services, repo, subjectDigestStr, referenceTypes, onFailure)
+			})
+	}
+}
+
+// syncImage tries repo:reference on each matching service until one succeeds, telling onFailure,
+// if set, of each failure worth retrying. pinnedIdx >= 0 restricts it to that service and
+// pinnedDigest, if set, pins the remote fetch to that digest and feeds the staged streams (see
+// StreamSyncer); both are set only by a streaming flight's leader.
 func (onDemand *BaseOnDemand) syncImage(ctx context.Context, repo, reference string,
-	pinnedIdx int, pinnedDigest godigest.Digest, scheduleBackground bool,
+	pinnedIdx int, pinnedDigest godigest.Digest, onFailure onServiceFailure,
 ) error {
 	// A pinned sync only runs on the service that served the streamed manifest.
 	services := onDemand.services
@@ -628,23 +753,39 @@ func (onDemand *BaseOnDemand) syncImage(ctx context.Context, repo, reference str
 		services = onDemand.services[pinnedIdx : pinnedIdx+1]
 	}
 
+	return onDemand.syncImageOn(ctx, services, repo, reference, pinnedDigest, onFailure)
+}
+
+// syncImageOn is syncImage over services only.
+func (onDemand *BaseOnDemand) syncImageOn(ctx context.Context, services []Service, repo, reference string,
+	pinnedDigest godigest.Digest, onFailure onServiceFailure,
+) error {
 	return onDemand.runOnDemandServices(ctx, repo, reference, "starting on-demand image sync",
 		services,
 		func(syncCtx context.Context, service Service) error {
 			err := syncImageOnService(syncCtx, service, repo, reference, pinnedDigest)
-			if scheduleBackground && err != nil && !isSkippableSyncImageErr(err) {
-				onDemand.maybeRetryInBackground(ctx, onDemandKindImage, repo, reference,
-					"image already demanded, on-demand sync result was shared",
-					service, err,
-					func(retryCtx context.Context) error {
-						// Unpinned: by the time a retry leads, the streams are gone, so it is a
-						// plain sync over every matching registry.
-						return onDemand.syncImage(retryCtx, repo, reference, -1, "", false)
-					})
+			if onFailure != nil && err != nil && !isSkippableSyncImageErr(err) {
+				onFailure(service, err)
 			}
 
 			return err
 		})
+}
+
+// retryImageInBackground is the onFailure of a foreground image sync: it starts the background
+// retry routine for repo:reference.
+func (onDemand *BaseOnDemand) retryImageInBackground(ctx context.Context, repo, reference string,
+) onServiceFailure {
+	return func(service Service, err error) {
+		onDemand.maybeRetryInBackground(ctx, onDemandKindImage, repo, reference,
+			"image already demanded, on-demand sync result was shared",
+			service, err,
+			func(retryCtx context.Context, services []Service, onFailure onServiceFailure) error {
+				// Unpinned: by the time a retry leads, the streams are gone, so it is a plain sync
+				// over the registries the routine still retries.
+				return onDemand.syncImageOn(retryCtx, services, repo, reference, "", onFailure)
+			})
+	}
 }
 
 // syncImageOnService syncs repo:reference on service. With pinnedDigest set, a StreamSyncer
@@ -776,10 +917,10 @@ func (onDemand *BaseOnDemand) runOnDemandServices(ctx context.Context, repo, ref
 	return preferredErr
 }
 
-// maybeRetryInBackground schedules at most one background retry for kind+repo+reference.
-// The retry re-enters the same singleflight so a later matching request waits on it.
+// maybeRetryInBackground schedules at most one background retry routine for kind+repo+reference.
+// Each attempt re-enters the same singleflight so a later matching request waits on it.
 func (onDemand *BaseOnDemand) maybeRetryInBackground(ctx context.Context, kind, repo, reference, sharedMsg string,
-	service Service, retryErr error, backgroundFullSync func(context.Context) error,
+	service Service, retryErr error, backgroundFullSync backgroundSyncFn,
 ) {
 	if !service.CanRetryOnError() {
 		return
@@ -792,15 +933,25 @@ func (onDemand *BaseOnDemand) maybeRetryInBackground(ctx context.Context, kind, 
 		isBackground: true,
 	}
 
-	if _, requested := onDemand.requestStore.LoadOrStore(req, struct{}{}); requested {
+	watch := newRetryWatch(req)
+
+	if _, requested := onDemand.requestStore.LoadOrStore(req, watch); requested {
 		return
 	}
 
 	key := onDemandKey(kind, repo, reference)
 
+	// Watched from now: the flight that failed here may still sync the image on another registry.
+	onDemand.retryWatches.Store(key, watch)
+
 	go func() {
 		defer func() {
-			onDemand.requestStore.Delete(req)
+			if onDemand.retryExiting != nil {
+				onDemand.retryExiting(key)
+			}
+
+			// a no-op if a success retired them already: a newer routine may hold them by now
+			onDemand.releaseRetryWatch(key, watch)
 			onDemand.log.Info().Str("repo", repo).Str("reference", reference).
 				Msg("sync routine for image exited")
 		}()
@@ -808,30 +959,139 @@ func (onDemand *BaseOnDemand) maybeRetryInBackground(ctx context.Context, kind, 
 		onDemand.log.Info().Str("repo", repo).Str("reference", reference).Str("err", retryErr.Error()).
 			Msg("sync routine: starting routine to retry copy image due to error")
 
-		// Loop until we are the flight leader (or a concurrent request already succeeded):
-		// a Do started while the failed call still holds the key shares that failure and
-		// would otherwise skip the retry while still holding requestStore.
-		for {
-			leader := false
+		/* The remote client's own retries are mostly spent by the request that failed, so the
+		routine retries on its own: an upstream that is down for longer than one attempt still gets
+		the image synced once it is back. Each registry takes part in at most its maxRetries
+		attempts, retryDelay apart: the budgets are kept per registry, not taken from the one whose
+		failure started the routine, and a registry whose budget is spent is left out of the
+		attempts after. The foreground sync still tries every registry. */
+		attempts := map[Service]int{}
+		services := retriedServices(onDemand.services, attempts)
 
-			err := onDemand.doOnDemandFlight(key, repo, reference, sharedMsg, func() error {
-				leader = true
+		for attempt := 1; len(services) > 0; attempt++ {
+			if watch.isSynced() {
+				return
+			}
 
-				return backgroundFullSync(context.WithoutCancel(ctx))
-			})
-			if leader {
-				if err != nil {
-					onDemand.log.Error().Str("errorType", common.TypeOf(err)).
-						Str("repo", repo).Str("reference", reference).
-						Err(err).Msg("sync routine: error while copying image")
-				}
+			failed, err := onDemand.retryOnDemandFlight(ctx, key, repo, reference, sharedMsg, services, watch,
+				backgroundFullSync)
+			if err == nil || watch.isSynced() {
+				return
+			}
+
+			/* Retried while a registry that failed in a way that may change has attempts left. The
+			error returned is ranked for the client, and prefers a registry's not found over another's
+			unreachable upstream: stopping on it would leave the image unsynced once that upstream is
+			back. */
+			next, delay, retry := retryPlan(services, failed, attempts)
+			if !retry {
+				onDemand.log.Error().Str("errorType", common.TypeOf(err)).
+					Str("repo", repo).Str("reference", reference).Int("attempt", attempt).
+					Err(err).Msg("sync routine: error while copying image")
 
 				return
 			}
 
-			if err == nil {
+			onDemand.log.Info().Str("repo", repo).Str("reference", reference).Int("attempt", attempt).
+				Err(err).Dur("retryIn", delay).Msg("sync routine: retrying copy image")
+
+			timer := time.NewTimer(delay)
+
+			select {
+			case <-timer.C:
+			case <-watch.synced:
+				timer.Stop()
+
 				return
 			}
+
+			services = next
 		}
 	}()
+}
+
+// backgroundSyncFn runs one background retry attempt of an image or referrers sync over
+// services, telling onFailure of each failure worth retrying.
+type backgroundSyncFn func(ctx context.Context, services []Service, onFailure onServiceFailure) error
+
+// retriedServices returns those of services with background attempts left: fewer of them so far,
+// in attempts, than their maxRetries.
+func retriedServices(services []Service, attempts map[Service]int) []Service {
+	retried := make([]Service, 0, len(services))
+
+	for _, service := range services {
+		if maxRetries, _ := service.GetRetryOptions(); attempts[service] < maxRetries {
+			retried = append(retried, service)
+		}
+	}
+
+	return retried
+}
+
+/*
+retryPlan counts an attempt against each of services, the registries it tried, and returns those
+the next attempt tries: the ones of failed, the registries that failed it in a way worth retrying,
+with attempts left. The others answered with something that will not change, so they are neither
+asked again nor let their retryDelay hold up the rest. It also returns how long to wait: the longest
+retryDelay among the next ones, so that none is retried sooner than it is configured for.
+*/
+func retryPlan(services, failed []Service, attempts map[Service]int) ([]Service, time.Duration, bool) {
+	for _, service := range services {
+		attempts[service]++
+	}
+
+	next := retriedServices(failed, attempts)
+
+	var delay time.Duration
+
+	for _, service := range next {
+		_, retryDelay := service.GetRetryOptions()
+		delay = max(delay, retryDelay)
+	}
+
+	return next, delay, len(next) > 0
+}
+
+// retryOnDemandFlight runs one background retry attempt as the flight leader, and returns its
+// result, or nil if a concurrent request already synced the image, with the registries that
+// failed it in a way worth retrying (see isSkippableSyncImageErr).
+func (onDemand *BaseOnDemand) retryOnDemandFlight(ctx context.Context, key, repo, reference, sharedMsg string,
+	services []Service, watch *retryWatch, backgroundFullSync backgroundSyncFn,
+) ([]Service, error) {
+	// Loop until we are the flight leader (or a concurrent request already succeeded):
+	// a Do started while the failed call still holds the key shares that failure and
+	// would otherwise skip the retry while still holding requestStore.
+	for {
+		leader := false
+
+		var failed []Service
+
+		// partial: a request that joins it, and sees it fail, tries the registries left out
+		partial := len(services) < len(onDemand.services)
+
+		_, err := onDemand.flightDo(key, repo, reference, sharedMsg, partial, func() error {
+			leader = true
+
+			/* Rechecked as leader, holding the key: after this routine shared a failed flight, another
+			may have synced the image before this one started, and syncing again could wait out an
+			upstream's timeout for nothing. Not a success, which would end the watch of a routine a
+			later failure started meanwhile; its waiters lead flights of their own. */
+			if watch.isSynced() {
+				return errRetrySuperseded
+			}
+
+			return backgroundFullSync(context.WithoutCancel(ctx), services, func(service Service, _ error) {
+				if service.CanRetryOnError() {
+					failed = append(failed, service)
+				}
+			})
+		})
+		if leader && errors.Is(err, errRetrySuperseded) {
+			return nil, nil
+		}
+
+		if leader || err == nil {
+			return failed, err
+		}
+	}
 }

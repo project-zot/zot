@@ -924,7 +924,7 @@ func TestService(t *testing.T) {
 
 			runConcurrentDedup(t, &onDemand.flight, onDemandKey(onDemandKindImage, "dedup-repo", "dedup-tag"), &syncCalls, nil,
 				func(ctx context.Context) error {
-					return onDemand.syncImage(ctx, "dedup-repo", "dedup-tag", -1, "", false)
+					return onDemand.syncImage(ctx, "dedup-repo", "dedup-tag", -1, "", nil)
 				})
 		})
 
@@ -935,7 +935,7 @@ func TestService(t *testing.T) {
 			runConcurrentDedup(t, &onDemand.flight,
 				onDemandKey(onDemandKindReferrers, "dedup-referrer-repo", "sha256:dedup"), &syncCalls, nil,
 				func(ctx context.Context) error {
-					return onDemand.syncReferrers(ctx, "dedup-referrer-repo", "sha256:dedup", nil, false)
+					return onDemand.syncReferrers(ctx, "dedup-referrer-repo", "sha256:dedup", nil, nil)
 				})
 		})
 
@@ -947,7 +947,7 @@ func TestService(t *testing.T) {
 			runConcurrentDedup(t, &onDemand.flight, onDemandKey(onDemandKindImage, "dedup-repo-err", "dedup-tag"),
 				&syncCalls, wantErr,
 				func(ctx context.Context) error {
-					return onDemand.syncImage(ctx, "dedup-repo-err", "dedup-tag", -1, "", false)
+					return onDemand.syncImage(ctx, "dedup-repo-err", "dedup-tag", -1, "", nil)
 				})
 		})
 
@@ -959,7 +959,7 @@ func TestService(t *testing.T) {
 			runConcurrentDedup(t, &onDemand.flight,
 				onDemandKey(onDemandKindReferrers, "dedup-referrer-repo-err", "sha256:dedup"), &syncCalls, wantErr,
 				func(ctx context.Context) error {
-					return onDemand.syncReferrers(ctx, "dedup-referrer-repo-err", "sha256:dedup", nil, false)
+					return onDemand.syncReferrers(ctx, "dedup-referrer-repo-err", "sha256:dedup", nil, nil)
 				})
 		})
 	})
@@ -3090,6 +3090,8 @@ func (s *mockCheckService) ResetCatalog() {}
 
 func (s *mockCheckService) CanRetryOnError() bool { return false }
 
+func (s *mockCheckService) GetRetryOptions() (int, time.Duration) { return 0, 0 }
+
 func (s *mockCheckService) GetSyncTimeout() time.Duration { return time.Minute }
 
 func (s *mockCheckService) ShouldCheckUpstream(repo, reference string) bool {
@@ -4018,6 +4020,8 @@ func (s *fakeStreamService) SyncReferrers(_ context.Context, _ string, _ string,
 func (s *fakeStreamService) ResetCatalog() {}
 
 func (s *fakeStreamService) CanRetryOnError() bool { return false }
+
+func (s *fakeStreamService) GetRetryOptions() (int, time.Duration) { return 0, 0 }
 
 func (s *fakeStreamService) GetSyncTimeout() time.Duration { return time.Minute }
 
