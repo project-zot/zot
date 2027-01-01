@@ -138,7 +138,20 @@ func TestErrClassRepositoryWalkIntegration(t *testing.T) {
 					So(err, ShouldBeNil)
 					So(repos, ShouldContain, "a/repo")
 					So(repos, ShouldContain, "c/repo")
-					So(repos, ShouldNotContain, "b")
+
+					if backend.SingleWalkRepos {
+						// S3's ListObjectsV2 page already captured b's marker files before
+						// DeleteOnVisit ran; the subsequent walk observes b deleted.
+						So(repos, ShouldContain, "b")
+
+						settled, settledErr := imgStore.GetRepositories()
+						So(settledErr, ShouldBeNil)
+						So(settled, ShouldContain, "a/repo")
+						So(settled, ShouldContain, "c/repo")
+						So(settled, ShouldNotContain, "b")
+					} else {
+						So(repos, ShouldNotContain, "b")
+					}
 				})
 
 				Convey("a GetNextRepository sweep (GC/scrub generators) is not marked done early", func() {
@@ -209,7 +222,38 @@ func TestErrClassRepositoryWalkIntegration(t *testing.T) {
 						Op: storageerrclass.OpList, Path: path.Join(imgStore.RootDir(), "b"), Err: errCase.mark(errInjected),
 					}
 
-					assertInventoryFailsClosed(t, imgStore, hooks, storeController, candidate, errCase.class)
+					if backend.SingleWalkRepos {
+						// Single-walk GetRepositories does not issue per-directory List(b)
+						// calls (root Walk outage coverage runs in the next Convey below),
+						// while GetNextRepository still validates via List and fails closed.
+						hooks.AddFault(candidate)
+
+						repos, err := imgStore.GetRepositories()
+						So(err, ShouldBeNil)
+						So(repos, ShouldHaveLength, len(errClassRepos))
+
+						metaDB, err := boltdb.New(newBoltDriver(t), zlog.NewTestLogger())
+						So(err, ShouldBeNil)
+						So(meta.ParseStorage(metaDB, storeController, zlog.NewTestLogger()), ShouldBeNil)
+
+						processed := map[string]struct{}{}
+						done, err := sweepRepositories(imgStore, processed, nil)
+						So(errors.Is(err, errCase.class), ShouldBeTrue)
+						So(done, ShouldBeFalse)
+						So(processed, ShouldNotContainKey, "b")
+
+						hooks.ClearFaults()
+
+						done, err = sweepRepositories(imgStore, processed, nil)
+						So(err, ShouldBeNil)
+						So(done, ShouldBeTrue)
+
+						for _, repo := range errClassRepos {
+							So(processed, ShouldContainKey, repo)
+						}
+					} else {
+						assertInventoryFailsClosed(t, imgStore, hooks, storeController, candidate, errCase.class)
+					}
 				})
 
 				if backend.IsLocal() {
