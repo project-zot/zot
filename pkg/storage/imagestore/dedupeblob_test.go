@@ -116,20 +116,27 @@ func TestDedupeBlobRepairsSharedContent(t *testing.T) {
 	Convey("Pushing a blob again over wrong shared content repairs every copy of it", t, func() {
 		// a truncated inode, and one truncated to nothing
 		for _, corruptSize := range []int64{3, 0} {
-			Convey(fmt.Sprintf("shared content cut to %d bytes", corruptSize), func() {
-				testRepairSharedContent(t, corruptSize)
-			})
+			// a failed attempt is retried, whether it failed on the first relink or after one
+			for _, relinkedBeforeFailure := range []int{0, 1} {
+				Convey(fmt.Sprintf("shared content cut to %d bytes, failing after %d relinks",
+					corruptSize, relinkedBeforeFailure), func() {
+					testRepairSharedContent(t, corruptSize, relinkedBeforeFailure)
+				})
+			}
 		}
 	})
 }
 
-// testRepairSharedContent pushes a blob again after cutting the inode two repos share to
-// corruptSize bytes, and checks that both copies are repaired.
-func testRepairSharedContent(t *testing.T, corruptSize int64) {
+// testRepairSharedContent pushes a blob again after cutting the inode three repos share to
+// corruptSize bytes, one of them through a link the cache does not record, and checks that every
+// copy is repaired without the shared inode being rewritten under a reader. The first push fails
+// after relinkedBeforeFailure relinks, and must leave every copy as it found it for the retry.
+func testRepairSharedContent(t *testing.T, corruptSize int64, relinkedBeforeFailure int) {
 	t.Helper()
 
 	dir := t.TempDir()
 	log := zlog.NewTestLogger()
+	moveDriver := &failingMoveDriver{Driver: local.New(true)}
 
 	cacheDriver, err := storage.Create("boltdb", cache.BoltDBDriverParameters{
 		RootDir:     dir,
@@ -139,7 +146,7 @@ func testRepairSharedContent(t *testing.T, corruptSize int64) {
 	So(err, ShouldBeNil)
 
 	imgStore := imagestore.NewImageStore(dir, dir, true, true, log, monitoring.NewNopMetricServer(), nil,
-		local.New(true), cacheDriver, nil, nil)
+		moveDriver, cacheDriver, nil, nil)
 
 	storeController := storage.StoreController{DefaultStore: imgStore}
 
@@ -151,22 +158,69 @@ func testRepairSharedContent(t *testing.T, corruptSize int64) {
 	digest := godigest.FromBytes(layer)
 	origin := imgStore.BlobPath("repo-a", digest)
 	copyB := imgStore.BlobPath("repo-b", digest)
+	payload := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 
-	// both copies are links to one inode, so truncating it corrupts both
+	// a copy the cache does not record: only the repair's scan of every repo finds it
+	So(imgStore.InitRepo(context.Background(), "repo-c"), ShouldBeNil)
+
+	copyC := imgStore.BlobPath("repo-c", digest)
+	So(os.MkdirAll(path.Dir(copyC), 0o755), ShouldBeNil)
+	So(os.Link(payload, copyC), ShouldBeNil)
+
+	// every copy is a link to one inode, so truncating it corrupts them all
 	So(os.Truncate(origin, corruptSize), ShouldBeNil)
 
-	data, err := os.ReadFile(copyB)
+	corrupt, err := os.ReadFile(copyB)
+	So(err, ShouldBeNil)
+	So(corrupt, ShouldHaveLength, corruptSize)
+
+	// a reader of repo-b's copy, open across the repair, as a pull streaming it would be
+	reader, err := os.Open(copyB)
+	So(err, ShouldBeNil)
+
+	defer reader.Close()
+
+	// a relink fails: the payload must stay wrong, so that the retry repairs again, and a copy
+	// relinked before the failure must be back on the payload's inode, or the retry, which relinks
+	// only copies still on it, would leave that copy outside the payload's hardlink count
+	moveDriver.skip, moveDriver.failures = relinkedBeforeFailure, 1
+
+	_, _, err = imgStore.FullBlobUpload(context.Background(), "repo-b", bytes.NewReader(layer), digest)
+	So(err, ShouldNotBeNil)
+
+	data, err := os.ReadFile(payload)
 	So(err, ShouldBeNil)
 	So(data, ShouldHaveLength, corruptSize)
+
+	oldPayloadInfo, err := os.Stat(payload)
+	So(err, ShouldBeNil)
+
+	for _, blobPath := range []string{origin, copyB, copyC} {
+		info, err := os.Stat(blobPath)
+		So(err, ShouldBeNil)
+		So(os.SameFile(info, oldPayloadInfo), ShouldBeTrue)
+	}
 
 	_, _, err = imgStore.FullBlobUpload(context.Background(), "repo-b", bytes.NewReader(layer), digest)
 	So(err, ShouldBeNil)
 
-	// a rename would have repaired only repo-b's path; the origin and its links stay wrong
-	for _, blobPath := range []string{origin, copyB} {
+	// the inode was replaced, not rewritten: the open reader still sees all of the old content
+	data, err = io.ReadAll(reader)
+	So(err, ShouldBeNil)
+	So(data, ShouldResemble, corrupt)
+
+	payloadInfo, err := os.Stat(payload)
+	So(err, ShouldBeNil)
+
+	for _, blobPath := range []string{origin, copyB, copyC} {
 		data, err := os.ReadFile(blobPath)
 		So(err, ShouldBeNil)
 		So(data, ShouldResemble, layer)
+
+		// every copy is a link of the new payload, so its hardlink count still counts them
+		info, err := os.Stat(blobPath)
+		So(err, ShouldBeNil)
+		So(os.SameFile(info, payloadInfo), ShouldBeTrue)
 	}
 }
 
@@ -331,7 +385,8 @@ func TestDedupeBlobNeverRepairsFromAChangedUpload(t *testing.T) {
 				_, _, err = imgStore.FullBlobUpload(ctx, "repo-origin", bytes.NewReader(content), digest)
 				So(err, ShouldBeNil)
 
-				origin := imgStore.BlobPath("repo-origin", digest)
+				// the payload every copy shares, in the global blobstore on either backend
+				origin := imgStore.BlobPath(storageConstants.GlobalBlobsRepo, digest)
 
 				// what a chunk upload racing the finalization leaves: the verified bytes, then more
 				So(imgStore.InitRepo(ctx, "repo-push"), ShouldBeNil)

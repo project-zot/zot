@@ -1308,6 +1308,88 @@ func TestDedupeGeneratorErrors(t *testing.T) {
 	})
 }
 
+func TestDedupeTaskGeneratorFailedRunIsRetried(t *testing.T) {
+	testLog := log.NewTestLogger()
+
+	Convey("A run with a failed task calls OnRunFailed, and a new pass can still complete", t, func() {
+		digest := godigest.FromString("blob-failing-once")
+
+		var failing atomic.Bool
+
+		failing.Store(true)
+
+		imgStore := &mocks.MockedImageStore{
+			GetRepositoriesFn: func() ([]string, error) {
+				return []string{"repo1"}, nil
+			},
+			GetAllBlobsFn: func(repo string) ([]godigest.Digest, error) {
+				return []godigest.Digest{digest}, nil
+			},
+			BlobPathFn: func(repo string, blobDigest godigest.Digest) string {
+				return fmt.Sprintf("/%s/blobs/%s/%s", repo, blobDigest.Algorithm(), blobDigest.Encoded())
+			},
+			RunDedupeForDigestFn: func(ctx context.Context, digest godigest.Digest, dedupe bool,
+				duplicateBlobs []string,
+			) error {
+				if failing.Load() {
+					return ErrTestError
+				}
+
+				return nil
+			},
+		}
+
+		completed := make(chan struct{}, 2)
+		failed := make(chan struct{}, 2)
+
+		generator := &common.DedupeTaskGenerator{
+			ImgStore:      imgStore,
+			Dedupe:        true,
+			Log:           testLog,
+			OnRunComplete: func() { completed <- struct{}{} },
+			OnRunFailed:   func() { failed <- struct{}{} },
+		}
+
+		runPass := func() {
+			task, err := generator.Next()
+			So(err, ShouldBeNil)
+			So(task, ShouldNotBeNil)
+
+			// the scheduler reaches the end of the pass before the task has run
+			last, err := generator.Next()
+			So(err, ShouldBeNil)
+			So(last, ShouldBeNil)
+			So(generator.IsDone(), ShouldBeTrue)
+			generator.Reset()
+
+			_ = task.DoWork(context.Background())
+		}
+
+		// the first pass fails: OnRunFailed, not OnRunComplete
+		runPass()
+
+		select {
+		case <-failed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for OnRunFailed")
+		}
+
+		So(completed, ShouldHaveLength, 0)
+
+		// the scheduler runs the generator again (RunGeneratorNow): a new run, which completes
+		failing.Store(false)
+		runPass()
+
+		select {
+		case <-completed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for OnRunComplete after the retry")
+		}
+
+		So(failed, ShouldHaveLength, 0)
+	})
+}
+
 func TestDedupeTaskGeneratorRestoreComplete(t *testing.T) {
 	testLog := log.NewTestLogger()
 

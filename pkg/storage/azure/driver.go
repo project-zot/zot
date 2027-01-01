@@ -3,6 +3,7 @@ package azure
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -72,9 +73,15 @@ func (driver *Driver) ReadFile(path string) ([]byte, error) {
 }
 
 func (driver *Driver) Delete(path string) error {
+	return driver.DeleteContext(context.Background(), path)
+}
+
+// DeleteContext is Delete bounded by ctx, for callers that must not have a delete (or the
+// SDK's retries of one) land after a deadline.
+func (driver *Driver) DeleteContext(ctx context.Context, path string) error {
 	// Upstream returns PathNotFound (never zot ErrStorageMissing). formatErr may also
 	// synthesize PathNotFound from typed/string not-found fallbacks, then MarkMissing.
-	err := driver.store.Delete(context.Background(), path)
+	err := driver.store.Delete(ctx, path)
 	if err == nil {
 		return nil
 	}
@@ -193,8 +200,77 @@ func (driver *Driver) List(fullpath string) ([]string, error) {
 	return list, nil
 }
 
+/*
+Move moves sourcePath over destPath. Azure's Copy Blob only replaces an existing destination of
+the source's blob type, and the types differ by how a blob was written: placeholders are
+BlockBlobs (Link is PutContent), while WriteFile and Writer create AppendBlobs. Moving staged or
+uploaded content onto a placeholder, as a dedupe-off restore or a hand-off does, would then always
+fail. A destination of another type is deleted first, then the move retried, but only when it is
+zero-length: a placeholder holds no content to lose, while a destination with content is left as
+it is and the error returned. Between the delete and the move the destination is missing; the
+callers hold the zot lock that covers it, so only other instances can see that. Should the retry
+fail and leave it missing, the placeholder is put back: a copy gone from its repo would be skipped
+by a later restore pass, which lists only the copies there, and the repo's image would stay
+unpullable while the content it needs still exists.
+*/
 func (driver *Driver) Move(sourcePath string, destPath string) error {
-	return driver.formatErr(driver.store.Move(context.Background(), sourcePath, destPath), sourcePath)
+	ctx := context.Background()
+
+	err := driver.moveOnce(ctx, sourcePath, destPath)
+	if err != nil && bloberror.HasCode(err, bloberror.InvalidBlobType) {
+		if destInfo, statErr := driver.store.Stat(ctx, destPath); statErr == nil && !destInfo.IsDir() &&
+			destInfo.Size() == 0 {
+			if delErr := driver.store.Delete(ctx, destPath); delErr != nil {
+				if _, ok := errors.AsType[storagedriver.PathNotFoundError](delErr); !ok {
+					return driver.formatErr(delErr, destPath)
+				}
+			}
+
+			err = driver.moveOnce(ctx, sourcePath, destPath)
+			if err != nil {
+				driver.restorePlaceholder(ctx, destPath)
+			}
+		}
+	}
+
+	return driver.formatErr(err, sourcePath)
+}
+
+// errMoveAborted is a move that returned with its copy aborted: the destination is empty.
+var errMoveAborted = errors.New("azure move returned with its copy aborted")
+
+/*
+moveOnce moves sourcePath over destPath, and fails a move that returned without copying. The
+upstream driver deletes the source last, once its copy is complete, but with maxretries -1 it
+aborts a copy still pending and returns no error, the source left in place and the destination an
+empty blob: callers would take content for published that nothing can read. A source still there
+after the move is that case. A source that cannot be checked is taken for moved, as the move said:
+failing it would have the caller retry a move whose source is gone.
+*/
+func (driver *Driver) moveOnce(ctx context.Context, sourcePath, destPath string) error {
+	if err := driver.store.Move(ctx, sourcePath, destPath); err != nil {
+		return err
+	}
+
+	if _, err := driver.store.Stat(ctx, sourcePath); err == nil {
+		return fmt.Errorf("%w: %s to %s", errMoveAborted, sourcePath, destPath)
+	}
+
+	return nil
+}
+
+// restorePlaceholder puts the zero-length placeholder Move deleted back at destPath, after a retried
+// move failed, unless destPath is there again: Azure's Move can fail after the copy completed, when
+// it deletes the source, and the destination then holds the content. Recreating it is best effort,
+// since the move's own error is what the caller gets.
+func (driver *Driver) restorePlaceholder(ctx context.Context, destPath string) {
+	if _, err := driver.store.Stat(ctx, destPath); err == nil {
+		return
+	} else if _, ok := errors.AsType[storagedriver.PathNotFoundError](err); !ok {
+		return
+	}
+
+	_ = driver.store.PutContent(ctx, destPath, []byte{})
 }
 
 func (driver *Driver) SameFile(path1, path2 string) bool {
