@@ -299,6 +299,8 @@ An empty `keepUntagged: {}` does not retain all untagged manifests; it is equiva
 
 If ANY of these rules are met by a tag or untagged manifest, then it will be retained, in other words there is an OR logic between them
 
+Cosign tags (`sha256-<digest>.sig`, `.sbom` and `.att`) are not matched against `keepTags` and do not count towards its limits. They are kept with the image they belong to, and are removed after it when `deleteReferrers` is true.
+
 repositories uses glob patterns
 tag patterns uses regex
 

@@ -38,6 +38,7 @@ import (
 const (
 	cosignSignatureTagSuffix = "sig"
 	SBOMTagSuffix            = "sbom"
+	attestationTagSuffix     = "att"
 )
 
 type Options struct {
@@ -979,7 +980,7 @@ func (gc GarbageCollect) removeReferrer(repo string, index *ispec.Index, manifes
 		}
 	}
 
-	// Legacy cosign tags (sha256-<digest>.sig / .sbom). Skip when the subject path above
+	// Legacy cosign tags (sha256-<digest>.sig / .sbom / .att). Skip when the subject path above
 	// already removed this descriptor — otherwise a second tag delete returns
 	// ErrManifestNotFound and aborts GC after a partial metaDB update.
 	if gced {
@@ -1001,7 +1002,13 @@ func (gc GarbageCollect) removeReferrer(repo string, index *ispec.Index, manifes
 			referenced := isManifestReferencedInIndex(index, subjectDigest)
 
 			if !referenced {
-				gced, err = gc.removeManifestIfOlderThan(repo, index, manifestDesc, storage.CosignType,
+				// MetaDB stores only .sig as a signature, the others are regular tags there.
+				signatureType := ""
+				if zcommon.IsCosignSignature(tag) {
+					signatureType = storage.CosignType
+				}
+
+				gced, err = gc.removeManifestIfOlderThan(repo, index, manifestDesc, signatureType,
 					subjectDigest, gc.opts.Delay)
 				if err != nil {
 					return false, err
@@ -1070,9 +1077,9 @@ func (gc GarbageCollect) removeTagsPerRetentionPolicy(ctx context.Context, repo 
 			return ctx.Err()
 		}
 
-		// check tag
+		// check tag, cosign tags follow their image and are handled by deleteReferrers
 		tag, ok := getDescriptorTag(desc)
-		if ok && !slices.Contains(retainTags, tag) {
+		if ok && !zcommon.IsCosignTag(tag) && !slices.Contains(retainTags, tag) {
 			// remove tags which should not be retained
 			_, err := gc.removeManifest(repo, index, desc, tag, "", "")
 			if err != nil && !errors.Is(err, zerr.ErrManifestNotFound) {
@@ -1515,7 +1522,7 @@ func isBlobOlderThan(imgStore types.ImageStore, repo string,
 	return true, nil
 }
 
-// getSubjectFromCosignTag parses a legacy cosign tag ("sha256-<digest>.sig"/".sbom") back into
+// getSubjectFromCosignTag parses a legacy cosign tag ("sha256-<digest>.sig"/".sbom"/".att") back into
 // the subject digest it refers to. IsCosignTag only matches "sha256-<64 hex>" tags, so for its
 // callers the result is always well formed; Validate() is kept as a cheap guard in case this is
 // ever called on a tag that did not pass IsCosignTag.
@@ -1523,6 +1530,7 @@ func getSubjectFromCosignTag(tag string) godigest.Digest {
 	alg, encoded, _ := strings.Cut(tag, "-")
 	encoded = strings.TrimSuffix(encoded, "."+cosignSignatureTagSuffix)
 	encoded = strings.TrimSuffix(encoded, "."+SBOMTagSuffix)
+	encoded = strings.TrimSuffix(encoded, "."+attestationTagSuffix)
 
 	return godigest.NewDigestFromEncoded(godigest.Algorithm(alg), encoded)
 }
