@@ -1151,6 +1151,159 @@ func TestOIDCRetriesAfterConcurrentVerifierRotation(t *testing.T) {
 	}
 }
 
+func TestOIDCTokenSigningAlgorithmInvalidHeaders(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"two segments":   "a.b",
+		"invalid base64": "%%.e30.sig",
+		"invalid json":   base64.RawURLEncoding.EncodeToString([]byte("not-json")) + ".e30.sig",
+	}
+	for name, token := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := oidcTokenSigningAlgorithm(token); got != "" {
+				t.Fatalf("expected no algorithm, got %q", got)
+			}
+		})
+	}
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA"}`))
+	if got := oidcTokenSigningAlgorithm(header + ".e30.sig"); got != oidc.EdDSA {
+		t.Fatalf("unexpected algorithm: %q", got)
+	}
+}
+
+func TestOIDCOnDemandAlgorithmRefreshFailureRejectsToken(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jwksDown atomic.Bool
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			if jwksDown.Load() {
+				http.Error(w, "JWKS unavailable", http.StatusServiceUnavailable)
+
+				return
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &rsaKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	rsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	rsaToken.Header["kid"] = "rsa-key"
+	rsaSigned, err := rsaToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+rsaSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	jwksDown.Store(true)
+	edToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	edToken.Header["kid"] = "ed-key"
+	edSigned, err := edToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+edSigned); err == nil {
+		t.Fatal("expected token to be rejected when algorithm refresh fails")
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and failed refresh JWKS requests, got %d", keyRequests.Load())
+	}
+}
+
+func TestOIDCOnDemandAlgorithmNotInRefreshedKeysRejectsToken(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &rsaKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	rsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	rsaToken.Header["kid"] = "rsa-key"
+	rsaSigned, err := rsaToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+rsaSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	psToken := jwt.NewWithClaims(jwt.SigningMethodPS512, claims)
+	psToken.Header["kid"] = "rsa-key"
+	psSigned, err := psToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+psSigned); err == nil {
+		t.Fatal("expected token to be rejected when refreshed JWKS lacks its algorithm")
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and refresh JWKS requests, got %d", keyRequests.Load())
+	}
+}
+
 func TestOIDCKeySetFetchFailures(t *testing.T) {
 	t.Parallel()
 
