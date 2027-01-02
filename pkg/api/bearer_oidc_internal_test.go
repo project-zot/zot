@@ -3,6 +3,9 @@ package api
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -100,6 +103,432 @@ func newOIDCOutageTestServer(t *testing.T, tokenIssuer string) (*httptest.Server
 	}
 
 	return server, "Bearer " + signed, down, keyRequests
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesJWKSAlgorithm(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: publicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+			}}})
+
+			return
+		}
+
+		// Deliberately omit id_token_signing_alg_values_supported, like issuers that only
+		// publish the algorithm on their JWK.
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "ed-key"
+	signed, err := token.SignedString(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	username, groups, ok, err := authorizer.AuthenticateRequest(context.Background(), "Bearer "+signed)
+	if err != nil || !ok {
+		t.Fatalf("expected EdDSA token to authenticate when discovery omits algorithms: ok=%v err=%v", ok, err)
+	}
+	if username != server.URL+"/test-user" || len(groups) != 0 {
+		t.Fatalf("unexpected identity: username=%q groups=%v", username, groups)
+	}
+}
+
+func TestOIDCVerifierSigningAlgorithmsFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		advertised []string
+		keys       []jose.JSONWebKey
+		want       []string
+	}{
+		{
+			name: "empty keyset",
+			want: []string{},
+		},
+		{
+			name: "keyset with only unsupported algorithms",
+			keys: []jose.JSONWebKey{{Algorithm: "HS256"}},
+			want: []string{},
+		},
+		{
+			name: "deduplicates JWKS algorithms",
+			keys: []jose.JSONWebKey{
+				{Algorithm: string(jose.EdDSA)},
+				{Algorithm: string(jose.EdDSA)},
+			},
+			want: []string{oidc.EdDSA},
+		},
+		{
+			name:       "explicit empty advertised list uses JWKS",
+			advertised: []string{},
+			keys:       []jose.JSONWebKey{{Algorithm: string(jose.EdDSA)}},
+			want:       []string{oidc.EdDSA},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := oidcVerifierSigningAlgorithms(testCase.advertised, &cachedOIDCKeySet{keys: testCase.keys})
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("unexpected signing algorithms: got %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsRejectsUnsupportedJWKSAlgorithms(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			secret := base64.RawURLEncoding.EncodeToString([]byte("secret"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{
+					{"kty": "oct", "kid": "hs-key", "alg": "HS256", "k": secret},
+					{"kty": "oct", "kid": "none-key", "alg": "none", "k": secret},
+				},
+			})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	hsToken := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	hsToken.Header["kid"] = "hs-key"
+	hsSigned, err := hsToken.SignedString([]byte("secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noneToken := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
+	noneToken.Header["kid"] = "none-key"
+	noneSigned, err := noneToken.SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, signed := range map[string]string{"HS256": hsSigned, "none": noneSigned} {
+		if _, err := authorizer.Authenticate(context.Background(), "Bearer "+signed); err == nil {
+			t.Fatalf("expected %s token to be rejected", name)
+		}
+	}
+}
+
+func TestOIDCVerifierSigningAlgorithmsUnannotatedKeyForms(t *testing.T) {
+	t.Parallel()
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		key  crypto.PublicKey
+		want []string
+	}{
+		{name: "ECDSA value", key: p256Key.PublicKey, want: []string{oidc.ES256}},
+		{name: "unsupported curve", key: &ecdsa.PublicKey{Curve: elliptic.P224()}, want: []string{}},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			keySet := &cachedOIDCKeySet{keys: []jose.JSONWebKey{{Key: testCase.key}}}
+			got := oidcVerifierSigningAlgorithms(nil, keySet)
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("unexpected signing algorithms: got %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesUnannotatedKeyTypes(t *testing.T) {
+	t.Parallel()
+
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		method     jwt.SigningMethod
+		publicKey  crypto.PublicKey
+		privateKey crypto.PrivateKey
+	}{
+		{name: "EdDSA", method: jwt.SigningMethodEdDSA, publicKey: edPublicKey, privateKey: edPrivateKey},
+		{name: "ES256", method: jwt.SigningMethodES256, publicKey: &p256Key.PublicKey, privateKey: p256Key},
+		{name: "ES384", method: jwt.SigningMethodES384, publicKey: &p384Key.PublicKey, privateKey: p384Key},
+		{name: "ES512", method: jwt.SigningMethodES512, publicKey: &p521Key.PublicKey, privateKey: p521Key},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				if r.URL.Path == "/jwks" {
+					_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+						Key: testCase.publicKey, KeyID: "test-key", Use: "sig",
+					}}})
+
+					return
+				}
+
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+				})
+			}))
+			defer server.Close()
+
+			token := jwt.NewWithClaims(testCase.method, jwt.MapClaims{
+				"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			})
+			token.Header["kid"] = "test-key"
+			signed, err := token.SignedString(testCase.privateKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+				{Issuer: server.URL, Audiences: []string{"zot"}},
+			}, log.NewTestLogger())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			username, _, ok, err := authorizer.AuthenticateRequest(context.Background(), "Bearer "+signed)
+			if err != nil || !ok {
+				t.Fatalf("expected unannotated %s key token to authenticate: ok=%v err=%v", testCase.name, ok, err)
+			}
+			if username != server.URL+"/test-user" {
+				t.Fatalf("unexpected identity: %q", username)
+			}
+		})
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsPreservesRS256ForUnannotatedRSAKey(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
+				{Key: &rsaKey.PublicKey, KeyID: "rsa-key", Use: "sig"},
+				{Key: edPublicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig"},
+			}})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	rsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	rsaToken.Header["kid"] = "rsa-key"
+	rsaSigned, err := rsaToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	edToken.Header["kid"] = "ed-key"
+	edSigned, err := edToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, signed := range map[string]string{"RS256": rsaSigned, "EdDSA": edSigned} {
+		username, _, ok, err := authorizer.AuthenticateRequest(context.Background(), "Bearer "+signed)
+		if err != nil || !ok {
+			t.Fatalf("expected %s token to authenticate when discovery omits algorithms: ok=%v err=%v", name, ok, err)
+		}
+		if username != server.URL+"/test-user" {
+			t.Fatalf("unexpected identity for %s token: %q", name, username)
+		}
+	}
+}
+
+func TestOIDCProviderWithoutAdvertisedAlgorithmsRejectsEncryptionOnlyJWK(t *testing.T) {
+	t.Parallel()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &key.PublicKey, KeyID: "enc-key", Use: "enc",
+			}}})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "enc-key"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+signed); err == nil {
+		t.Fatal("expected encryption-only JWK to be rejected")
+	}
+}
+
+func TestOIDCProviderWithUnsupportedAdvertisedAlgorithmDoesNotUseJWKS(t *testing.T) {
+	t.Parallel()
+
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: publicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+			}}})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                "http://" + r.Host,
+			"jwks_uri":                              "http://" + r.Host + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"HS256"},
+		})
+	}))
+	defer server.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "ed-key"
+	signed, err := token.SignedString(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+signed); err == nil {
+		t.Fatal("expected advertised unsupported algorithm list to prevent JWKS fallback")
+	}
 }
 
 func TestOIDCCachedKeySetSelectsKeyID(t *testing.T) {
@@ -462,6 +891,416 @@ func TestOIDCOnDemandKeyRotationUsesProviderHTTPClient(t *testing.T) {
 	}
 	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+newSigned); err != nil {
 		t.Fatalf("the key fetched on demand must keep validating tokens while discovery fails: %v", err)
+	}
+}
+
+func TestOIDCOnDemandKeyRotationAcrossAlgorithms(t *testing.T) {
+	t.Parallel()
+
+	oldKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotated atomic.Bool
+	var discoveryDown atomic.Bool
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/jwks" && discoveryDown.Load() {
+			http.Error(w, "discovery unavailable", http.StatusServiceUnavailable)
+
+			return
+		}
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			keys := []jose.JSONWebKey{{
+				Key: &oldKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}
+			if rotated.Load() {
+				keys = []jose.JSONWebKey{{
+					Key: edPublicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: keys})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	oldToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	oldToken.Header["kid"] = "rsa-key"
+	oldSigned, err := oldToken.SignedString(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+oldSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	rotated.Store(true)
+	discoveryDown.Store(true)
+	newToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	newToken.Header["kid"] = "ed-key"
+	newSigned, err := newToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+newSigned); err != nil {
+		t.Fatalf("a token signed with the rotated algorithm family must authenticate: %v", err)
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and on-demand JWKS requests, got %d", keyRequests.Load())
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+oldSigned); err == nil {
+		t.Fatal("a token signed with the rotated-out algorithm family must be rejected")
+	}
+}
+
+func TestOIDCOnDemandRotationUsesCachedJWKSAlgorithmsWhenJWKSUnavailable(t *testing.T) {
+	t.Parallel()
+
+	oldKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotated atomic.Bool
+	var jwksDown atomic.Bool
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			if jwksDown.Load() {
+				http.Error(w, "JWKS unavailable", http.StatusServiceUnavailable)
+
+				return
+			}
+			keys := []jose.JSONWebKey{{
+				Key: &oldKey.PublicKey, KeyID: "old-rsa", Algorithm: string(jose.RS256), Use: "sig",
+			}}
+			if rotated.Load() {
+				keys = []jose.JSONWebKey{
+					{Key: &newKey.PublicKey, KeyID: "new-rsa", Algorithm: string(jose.RS256), Use: "sig"},
+					{Key: edPublicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig"},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: keys})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	oldToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	oldToken.Header["kid"] = "old-rsa"
+	oldSigned, err := oldToken.SignedString(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+oldSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	rotated.Store(true)
+	newRsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	newRsaToken.Header["kid"] = "new-rsa"
+	newRsaSigned, err := newRsaToken.SignedString(newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+newRsaSigned); err != nil {
+		t.Fatalf("a token signed by the rotated RSA key must authenticate: %v", err)
+	}
+
+	jwksDown.Store(true)
+	edToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	edToken.Header["kid"] = "ed-key"
+	edSigned, err := edToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+edSigned); err != nil {
+		t.Fatalf("a cached EdDSA key must authenticate while JWKS is unavailable: %v", err)
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and same-algorithm rotation JWKS requests, got %d", keyRequests.Load())
+	}
+}
+
+func TestOIDCRetriesAfterConcurrentVerifierRotation(t *testing.T) {
+	t.Parallel()
+
+	oldKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotated atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keys := []jose.JSONWebKey{{
+				Key: &oldKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}
+			if rotated.Load() {
+				keys = []jose.JSONWebKey{{
+					Key: edPublicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: keys})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	oldToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	oldToken.Header["kid"] = "rsa-key"
+	oldSigned, err := oldToken.SignedString(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+oldSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := authorizer.providers[0]
+	staleVerifier := provider.verifier
+
+	rotated.Store(true)
+	newToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	newToken.Header["kid"] = "ed-key"
+	newSigned, err := newToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+newSigned); err != nil {
+		t.Fatal(err)
+	}
+	if provider.verifier == staleVerifier {
+		t.Fatal("algorithm rotation must publish a new verifier")
+	}
+
+	if _, err := staleVerifier.Verify(context.Background(), newSigned); err == nil {
+		t.Fatal("stale verifier must fail the rotated token")
+	}
+	retry := provider.retryVerifierAfterFailure(context.Background(), staleVerifier, newSigned)
+	if retry == nil || retry == staleVerifier {
+		t.Fatal("expected retry with the current verifier")
+	}
+	if _, err := retry.Verify(context.Background(), newSigned); err != nil {
+		t.Fatalf("retry verifier must accept the rotated token: %v", err)
+	}
+}
+
+func TestOIDCTokenSigningAlgorithmInvalidHeaders(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]string{
+		"two segments":   "a.b",
+		"invalid base64": "%%.e30.sig",
+		"invalid json":   base64.RawURLEncoding.EncodeToString([]byte("not-json")) + ".e30.sig",
+	}
+	for name, token := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := oidcTokenSigningAlgorithm(token); got != "" {
+				t.Fatalf("expected no algorithm, got %q", got)
+			}
+		})
+	}
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA"}`))
+	if got := oidcTokenSigningAlgorithm(header + ".e30.sig"); got != oidc.EdDSA {
+		t.Fatalf("unexpected algorithm: %q", got)
+	}
+}
+
+func TestOIDCOnDemandAlgorithmRefreshFailureRejectsToken(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jwksDown atomic.Bool
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			if jwksDown.Load() {
+				http.Error(w, "JWKS unavailable", http.StatusServiceUnavailable)
+
+				return
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &rsaKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	rsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	rsaToken.Header["kid"] = "rsa-key"
+	rsaSigned, err := rsaToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+rsaSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	jwksDown.Store(true)
+	edToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	edToken.Header["kid"] = "ed-key"
+	edSigned, err := edToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+edSigned); err == nil {
+		t.Fatal("expected token to be rejected when algorithm refresh fails")
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and failed refresh JWKS requests, got %d", keyRequests.Load())
+	}
+}
+
+func TestOIDCOnDemandAlgorithmNotInRefreshedKeysRejectsToken(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keyRequests.Add(1)
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &rsaKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	rsaToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	rsaToken.Header["kid"] = "rsa-key"
+	rsaSigned, err := rsaToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+rsaSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	psToken := jwt.NewWithClaims(jwt.SigningMethodPS512, claims)
+	psToken.Header["kid"] = "rsa-key"
+	psSigned, err := psToken.SignedString(rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+psSigned); err == nil {
+		t.Fatal("expected token to be rejected when refreshed JWKS lacks its algorithm")
+	}
+	if keyRequests.Load() != 2 {
+		t.Fatalf("expected initial and refresh JWKS requests, got %d", keyRequests.Load())
 	}
 }
 
