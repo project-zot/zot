@@ -259,6 +259,36 @@ func TestOIDCProviderWithoutAdvertisedAlgorithmsRejectsUnsupportedJWKSAlgorithms
 	}
 }
 
+func TestOIDCVerifierSigningAlgorithmsUnannotatedKeyForms(t *testing.T) {
+	t.Parallel()
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		key  crypto.PublicKey
+		want []string
+	}{
+		{name: "ECDSA value", key: p256Key.PublicKey, want: []string{oidc.ES256}},
+		{name: "unsupported curve", key: &ecdsa.PublicKey{Curve: elliptic.P224()}, want: []string{}},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			keySet := &cachedOIDCKeySet{keys: []jose.JSONWebKey{{Key: testCase.key}}}
+			got := oidcVerifierSigningAlgorithms(nil, keySet)
+			if !slices.Equal(got, testCase.want) {
+				t.Fatalf("unexpected signing algorithms: got %v, want %v", got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestOIDCProviderWithoutAdvertisedAlgorithmsUsesUnannotatedKeyTypes(t *testing.T) {
 	t.Parallel()
 
