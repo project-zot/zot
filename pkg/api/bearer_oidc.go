@@ -111,6 +111,13 @@ func (keySet *cachedOIDCKeySet) VerifySignature(ctx context.Context, token strin
 	return (&oidc.StaticKeySet{PublicKeys: publicKeys}).VerifySignature(ctx, token)
 }
 
+func (keySet *refreshedOIDCKeySet) cached() *cachedOIDCKeySet {
+	keySet.mu.RLock()
+	defer keySet.mu.RUnlock()
+
+	return keySet.current
+}
+
 func (keySet *refreshedOIDCKeySet) VerifySignature(ctx context.Context, token string) ([]byte, error) {
 	keySet.mu.RLock()
 	current := keySet.current
@@ -388,14 +395,17 @@ func (o *oidcProvider) verifierForTokenAlgorithm(ctx context.Context, token stri
 		return nil
 	}
 
-	refreshedKeys, err := keySet.refresh(ctx)
-	if err != nil {
-		o.log.Debug().Err(err).Msg("failed to refresh OIDC signing keys for token algorithm")
+	refreshedAlgorithms := oidcVerifierSigningAlgorithms(nil, keySet.cached())
+	if !slices.Contains(refreshedAlgorithms, algorithm) {
+		refreshedKeys, err := keySet.refresh(ctx)
+		if err != nil {
+			o.log.Debug().Err(err).Msg("failed to refresh OIDC signing keys for token algorithm")
 
-		return nil
+			return nil
+		}
+
+		refreshedAlgorithms = oidcVerifierSigningAlgorithms(nil, refreshedKeys)
 	}
-
-	refreshedAlgorithms := oidcVerifierSigningAlgorithms(nil, refreshedKeys)
 	if !slices.Contains(refreshedAlgorithms, algorithm) {
 		return nil
 	}
