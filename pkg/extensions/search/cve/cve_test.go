@@ -1766,6 +1766,79 @@ func TestFixedTags(t *testing.T) {
 	})
 }
 
+func TestFixedTagsEarliestVulnerable(t *testing.T) {
+	day := func(month time.Month) time.Time {
+		return time.Date(2024, month, 1, 0, 0, 0, 0, time.UTC)
+	}
+
+	manifestTag := func(tag string, timestamp time.Time) cvemodel.TagInfo {
+		return cvemodel.TagInfo{
+			Tag:        tag,
+			Descriptor: cvemodel.Descriptor{MediaType: ispec.MediaTypeImageManifest},
+			Timestamp:  timestamp,
+		}
+	}
+
+	// like in GetImageListWithCVEFixed, the timestamp of an index is the one of its newest manifest
+	indexTag := func(tag string, newest time.Time, others ...time.Time) cvemodel.TagInfo {
+		manifests := []cvemodel.DescriptorInfo{}
+
+		for _, timestamp := range append([]time.Time{newest}, others...) {
+			manifests = append(manifests, cvemodel.DescriptorInfo{
+				Digest:    godigest.FromString(tag + timestamp.String()),
+				MediaType: ispec.MediaTypeImageManifest,
+				Timestamp: timestamp,
+			})
+		}
+
+		return cvemodel.TagInfo{
+			Tag:        tag,
+			Descriptor: cvemodel.Descriptor{MediaType: ispec.MediaTypeImageIndex},
+			Manifests:  manifests,
+			Timestamp:  newest,
+		}
+	}
+
+	clean := []cvemodel.TagInfo{
+		manifestTag("january", day(time.January)),
+		manifestTag("march", day(time.March)),
+		manifestTag("june", day(time.June)),
+	}
+
+	fixedTags := func(vulnerable ...cvemodel.TagInfo) []string {
+		names := []string{}
+
+		for _, tag := range cveinfo.GetFixedTags(slices.Concat(clean, vulnerable), vulnerable) {
+			names = append(names, tag.Tag)
+		}
+
+		return names
+	}
+
+	Convey("The oldest vulnerable manifest of an index counts, not the newest", t, func() {
+		index := indexTag("index", day(time.May), day(time.February))
+
+		So(fixedTags(index), ShouldResemble, []string{"march", "june"})
+	})
+
+	Convey("The order of the vulnerable tags does not matter", t, func() {
+		index := indexTag("index", day(time.May), day(time.February))
+		manifest := manifestTag("manifest", day(time.April))
+
+		So(fixedTags(index, manifest), ShouldResemble, []string{"march", "june"})
+		So(fixedTags(manifest, index), ShouldResemble, []string{"march", "june"})
+	})
+
+	Convey("Manifests without a timestamp, such as attestations, are ignored", t, func() {
+		index := indexTag("index", day(time.May), day(time.February), time.Time{})
+		attestationOnly := indexTag("attestation-only", time.Time{})
+
+		So(fixedTags(index), ShouldResemble, []string{"march", "june"})
+		So(fixedTags(index, attestationOnly), ShouldResemble, []string{"march", "june"})
+		So(fixedTags(attestationOnly, index), ShouldResemble, []string{"march", "june"})
+	})
+}
+
 func TestFixedTagsWithIndex(t *testing.T) {
 	Convey("Test fixed tags", t, func() {
 		tempDir := t.TempDir()
