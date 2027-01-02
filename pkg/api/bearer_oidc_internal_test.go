@@ -1038,6 +1038,89 @@ func TestOIDCOnDemandRotationUsesCachedJWKSAlgorithmsWhenJWKSUnavailable(t *test
 	}
 }
 
+func TestOIDCRetriesAfterConcurrentVerifierRotation(t *testing.T) {
+	t.Parallel()
+
+	oldKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edPublicKey, edPrivateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rotated atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/jwks" {
+			keys := []jose.JSONWebKey{{
+				Key: &oldKey.PublicKey, KeyID: "rsa-key", Algorithm: string(jose.RS256), Use: "sig",
+			}}
+			if rotated.Load() {
+				keys = []jose.JSONWebKey{{
+					Key: edPublicKey, KeyID: "ed-key", Algorithm: string(jose.EdDSA), Use: "sig",
+				}}
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: keys})
+
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claims := jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	oldToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	oldToken.Header["kid"] = "rsa-key"
+	oldSigned, err := oldToken.SignedString(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+oldSigned); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := authorizer.providers[0]
+	staleVerifier := provider.verifier
+
+	rotated.Store(true)
+	newToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+	newToken.Header["kid"] = "ed-key"
+	newSigned, err := newToken.SignedString(edPrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+newSigned); err != nil {
+		t.Fatal(err)
+	}
+	if provider.verifier == staleVerifier {
+		t.Fatal("algorithm rotation must publish a new verifier")
+	}
+
+	if _, err := staleVerifier.Verify(context.Background(), newSigned); err == nil {
+		t.Fatal("stale verifier must fail the rotated token")
+	}
+	retry := provider.retryVerifierAfterFailure(context.Background(), staleVerifier, newSigned)
+	if retry == nil || retry == staleVerifier {
+		t.Fatal("expected retry with the current verifier")
+	}
+	if _, err := retry.Verify(context.Background(), newSigned); err != nil {
+		t.Fatalf("retry verifier must accept the rotated token: %v", err)
+	}
+}
+
 func TestOIDCKeySetFetchFailures(t *testing.T) {
 	t.Parallel()
 

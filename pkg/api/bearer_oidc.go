@@ -328,7 +328,7 @@ func (a *oidcProvider) authenticate(ctx context.Context, header string) (*cel.Cl
 	// Verify the token
 	idToken, err := verifier.Verify(ctx, tokenString)
 	if err != nil {
-		if refreshedVerifier := a.verifierForTokenAlgorithm(ctx, tokenString); refreshedVerifier != nil {
+		if refreshedVerifier := a.retryVerifierAfterFailure(ctx, verifier, tokenString); refreshedVerifier != nil {
 			verifier = refreshedVerifier
 			idToken, err = verifier.Verify(ctx, tokenString)
 		}
@@ -428,6 +428,26 @@ func (o *oidcProvider) verifierForTokenAlgorithm(ctx context.Context, token stri
 	o.verifierMu.Unlock()
 
 	return current
+}
+
+func (o *oidcProvider) retryVerifierAfterFailure(
+	ctx context.Context,
+	failed *oidc.IDTokenVerifier,
+	token string,
+) *oidc.IDTokenVerifier {
+	if refreshed := o.verifierForTokenAlgorithm(ctx, token); refreshed != nil && refreshed != failed {
+		return refreshed
+	}
+
+	o.verifierMu.RLock()
+	current := o.verifier
+	o.verifierMu.RUnlock()
+
+	if current != nil && current != failed {
+		return current
+	}
+
+	return nil
 }
 
 // getVerifier retrieves or refreshes the oidc.IDTokenVerifier as needed.
