@@ -40,11 +40,13 @@ const (
 	CosignSignatureTagSuffix = "sig"
 )
 
-// Legacy cosign tags are exactly "sha256-<64 lowercase hex>.sig" / ".sbom". Matching the full shape here
+// Legacy cosign tags are exactly "sha256-<64 lowercase hex>.sig" / ".sbom" / ".att". Matching the full shape here
 // lets callers slice the subject digest out of the tag without re-validating it.
 var cosignSignatureTagRule = regexp.MustCompile(`^sha256-[a-f0-9]{64}\.sig$`)
 
 var cosignSBOMTagRule = regexp.MustCompile(`^sha256-[a-f0-9]{64}\.sbom$`)
+
+var cosignAttestationTagRule = regexp.MustCompile(`^sha256-[a-f0-9]{64}\.att$`)
 
 func IsCosignSignature(tag string) bool {
 	return cosignSignatureTagRule.MatchString(tag)
@@ -54,8 +56,12 @@ func IsCosignSBOM(tag string) bool {
 	return cosignSBOMTagRule.MatchString(tag)
 }
 
+func IsCosignAttestation(tag string) bool {
+	return cosignAttestationTagRule.MatchString(tag)
+}
+
 func IsCosignTag(tag string) bool {
-	return IsCosignSignature(tag) || IsCosignSBOM(tag)
+	return IsCosignSignature(tag) || IsCosignSBOM(tag) || IsCosignAttestation(tag)
 }
 
 // IsArtifactTypeCosign returns true if the given artifact type is one cosign writes signatures with, covering

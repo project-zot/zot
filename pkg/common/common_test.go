@@ -99,6 +99,7 @@ func TestCommon(t *testing.T) {
 		So(common.IsCosignSBOM("sha256-"+hex+".sbom"), ShouldBeTrue)
 		So(common.IsCosignTag("sha256-"+hex+".sig"), ShouldBeTrue)
 		So(common.IsCosignTag("sha256-"+hex+".sbom"), ShouldBeTrue)
+		So(common.IsCosignTag("sha256-"+hex+".att"), ShouldBeTrue)
 
 		for _, tag := range []string{
 			"sha256-abc.sig", // short digest

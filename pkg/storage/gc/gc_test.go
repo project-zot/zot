@@ -3858,6 +3858,52 @@ func TestGCRemoveRepoAfterAllBlobsGCed(t *testing.T) {
 	})
 }
 
+func TestRetentionKeepsCosignTags(t *testing.T) {
+	Convey("tag retention keeps the cosign tags of a retained image", t, func() {
+		log := zlog.NewTestLogger()
+		audit := zlog.NewAuditLogger("debug", "/dev/null")
+		metrics := monitoring.NewNopMetricServer()
+		rootDir := t.TempDir()
+		imgStore := local.NewImageStore(rootDir, false, false, log, metrics, nil, nil, nil, nil)
+		storeController := storage.StoreController{DefaultStore: imgStore}
+		repo := "gc-cosign-tags"
+
+		image := CreateRandomImage()
+		prefix := "sha256-" + image.Digest().Encoded()
+		tags := []string{"v1", prefix + ".sig", prefix + ".sbom", prefix + ".att"}
+
+		So(WriteImageToFileSystem(image, repo, tags[0], storeController), ShouldBeNil)
+
+		for _, tag := range tags[1:] {
+			So(WriteImageToFileSystem(CreateRandomImage(), repo, tag, storeController), ShouldBeNil)
+		}
+
+		boltDriver, err := boltdb.GetBoltDriver(boltdb.DBParameters{RootDir: rootDir})
+		So(err, ShouldBeNil)
+		metaDB, err := boltdb.New(boltDriver, log)
+		So(err, ShouldBeNil)
+		So(meta.ParseStorage(metaDB, storeController, log), ShouldBeNil)
+
+		cleanRepo := func(metaDB mTypes.MetaDB, keepTags config.KeepTagsPolicy) {
+			collector := gc.NewGarbageCollect(imgStore, metaDB, gc.Options{
+				ImageRetention: config.ImageRetention{
+					Policies: []config.RetentionPolicy{{
+						Repositories: []string{"**"}, KeepTags: []config.KeepTagsPolicy{keepTags},
+					}},
+				},
+			}, audit, log, metrics)
+			So(collector.CleanRepo(context.Background(), repo), ShouldBeNil)
+
+			remaining, err := imgStore.GetImageTags(repo)
+			So(err, ShouldBeNil)
+			So(remaining, ShouldHaveLength, len(tags))
+		}
+
+		cleanRepo(metaDB, config.KeepTagsPolicy{MostRecentlyPushedCount: 1})
+		cleanRepo(nil, config.KeepTagsPolicy{Patterns: []string{"v1"}})
+	})
+}
+
 // TestGCRemoveRepoDropsRepoMeta covers the repository-level metadata GC: when GC removes a repo's
 // layout, the repo's meta record goes with it, so storage and metadb keep the same lifetime and a
 // reaped repo stops counting towards storage.maxRepos.

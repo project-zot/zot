@@ -431,7 +431,7 @@ func getIndexTags(index ispec.Index) []string {
 
 	for _, desc := range index.Manifests {
 		tag, ok := desc.Annotations[ispec.AnnotationRefName]
-		if ok {
+		if ok && !zcommon.IsCosignTag(tag) {
 			tags = append(tags, tag)
 		}
 	}

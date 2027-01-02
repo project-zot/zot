@@ -5,6 +5,7 @@ import (
 
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 
+	zcommon "zotregistry.dev/zot/v2/pkg/common"
 	"zotregistry.dev/zot/v2/pkg/compat"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/retention/types"
@@ -15,6 +16,10 @@ func GetCandidates(repoMeta mTypes.RepoMeta) []*types.Candidate {
 
 	// collect all statistic of repo's manifests
 	for tag, desc := range repoMeta.Tags {
+		if zcommon.IsCosignTag(tag) {
+			continue
+		}
+
 		// Check if statistics exist for this digest to prevent using zero-value statistics.
 		// When statistics are missing for a tag's digest, we skip creating a candidate for it.
 		// This prevents incorrect retention decisions based on zero-value timestamps (epoch time).
@@ -104,7 +109,7 @@ func GetCandidatesFromIndex(index ispec.Index) []*types.Candidate {
 	// collect all manifests in the repo
 	for _, manifest := range index.Manifests {
 		tag, ok := manifest.Annotations[ispec.AnnotationRefName]
-		if !ok {
+		if !ok || zcommon.IsCosignTag(tag) {
 			continue
 		}
 
