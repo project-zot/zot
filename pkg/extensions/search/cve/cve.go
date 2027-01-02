@@ -601,26 +601,11 @@ func GetFixedTags(allTags, vulnerableTags []cvemodel.TagInfo) []cvemodel.TagInfo
 		return 1
 	})
 
-	earliestVulnerable := vulnerableTags[0]
+	earliestVulnerable := earliestVulnerableTimestamp(vulnerableTags)
 	vulnerableTagMap := make(map[string]cvemodel.TagInfo, len(vulnerableTags))
 
 	for _, tag := range vulnerableTags {
 		vulnerableTagMap[tag.Tag] = tag
-
-		//nolint:gocritic // cannot convert to switch-case
-		if compat.IsImageManifestMediaType(tag.Descriptor.MediaType) {
-			if tag.Timestamp.Before(earliestVulnerable.Timestamp) {
-				earliestVulnerable = tag
-			}
-		} else if compat.IsImageIndexMediaType(tag.Descriptor.MediaType) {
-			for _, manifestDesc := range tag.Manifests {
-				if manifestDesc.Timestamp.Before(earliestVulnerable.Timestamp) {
-					earliestVulnerable = tag
-				}
-			}
-		} else {
-			continue
-		}
 	}
 
 	var fixedTags []cvemodel.TagInfo
@@ -633,7 +618,7 @@ func GetFixedTags(allTags, vulnerableTags []cvemodel.TagInfo) []cvemodel.TagInfo
 	for _, tag := range allTags {
 		//nolint:gocritic // cannot convert to switch-case
 		if compat.IsImageManifestMediaType(tag.Descriptor.MediaType) {
-			if tag.Timestamp.Before(earliestVulnerable.Timestamp) {
+			if tag.Timestamp.Before(earliestVulnerable) {
 				// The vulnerability did not exist at the time this
 				// image was built
 				continue
@@ -649,14 +634,14 @@ func GetFixedTags(allTags, vulnerableTags []cvemodel.TagInfo) []cvemodel.TagInfo
 
 			// If the latest update inside the index is before the earliest vulnerability found then
 			// the index can't contain a fix
-			if tag.Timestamp.Before(earliestVulnerable.Timestamp) {
+			if tag.Timestamp.Before(earliestVulnerable) {
 				continue
 			}
 
 			vulnTagInfo, indexHasVulnerableManifest := vulnerableTagMap[tag.Tag]
 
 			for _, manifestDesc := range tag.Manifests {
-				if manifestDesc.Timestamp.Before(earliestVulnerable.Timestamp) {
+				if manifestDesc.Timestamp.Before(earliestVulnerable) {
 					// The vulnerability did not exist at the time this image was built
 					continue
 				}
@@ -682,6 +667,31 @@ func GetFixedTags(allTags, vulnerableTags []cvemodel.TagInfo) []cvemodel.TagInfo
 	}
 
 	return fixedTags
+}
+
+// earliestVulnerableTimestamp returns the timestamp of the oldest vulnerable manifest, including the
+// ones inside indexes. Manifests without a timestamp are ignored, they can't tell when the vulnerability
+// first appeared. For example attestations have none, and are listed as vulnerable as they can't be scanned.
+func earliestVulnerableTimestamp(vulnerableTags []cvemodel.TagInfo) time.Time {
+	earliest := time.Time{}
+
+	update := func(timestamp time.Time) {
+		if !timestamp.IsZero() && (earliest.IsZero() || timestamp.Before(earliest)) {
+			earliest = timestamp
+		}
+	}
+
+	for _, tag := range vulnerableTags {
+		if compat.IsImageManifestMediaType(tag.Descriptor.MediaType) {
+			update(tag.Timestamp)
+		} else if compat.IsImageIndexMediaType(tag.Descriptor.MediaType) {
+			for _, manifestDesc := range tag.Manifests {
+				update(manifestDesc.Timestamp)
+			}
+		}
+	}
+
+	return earliest
 }
 
 func initCVESummaryFromCVEMap(cveMap map[string]zcommon.CVE) cvemodel.ImageCVESummary {
