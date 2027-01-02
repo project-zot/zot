@@ -34,7 +34,10 @@ const (
 	// for hand-written queries while bounding the memory a single request can force the server to
 	// buffer before GraphQL parsing (which has its own, tighter token budget; see
 	// searchParserTokenLimit in pkg/extensions/extension_search.go) even gets a chance to run.
-	MaxSearchBodySize            = 1 * 1024 * 1024
+	MaxSearchBodySize = 1 * 1024 * 1024
+	// MaxMCPBodySize is the maximum number of bytes accepted for an MCP request body. Tool arguments
+	// are a few short strings, so 1 MiB bounds the memory one request can make the server buffer.
+	MaxMCPBodySize               = 1 * 1024 * 1024
 	BlobUploadUUID               = "Blob-Upload-UUID"
 	DefaultMediaType             = "application/json"
 	BinaryMediaType              = "application/octet-stream"
