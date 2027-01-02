@@ -454,10 +454,13 @@ func TestDedupeBlobRepairSnapshot(t *testing.T) {
 
 	Convey("A failed repair leaves no snapshot behind, and the retry succeeds", t, func() {
 		dir := t.TempDir()
-		// the first Move is the repair's: the remote lifecycle moves the snapshot onto the origin
-		storeDriver := &failingMoveDriver{Driver: &remoteNamedDriver{Driver: local.New(true)}, failures: 1}
+		// arm after InitRepo so the failing Move is the repair's move onto the origin
+		storeDriver := &failingMoveDriver{Driver: &remoteNamedDriver{Driver: local.New(true)}}
 		imgStore, _, emptyOrigin := newStore(dir, storeDriver, false)
 		ctx := context.Background()
+
+		So(imgStore.InitRepo(ctx, "repo-push"), ShouldBeNil)
+		storeDriver.failures = 1
 
 		_, _, err := imgStore.FullBlobUpload(ctx, "repo-push", bytes.NewReader(content), digest)
 		So(err, ShouldNotBeNil)

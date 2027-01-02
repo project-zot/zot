@@ -312,7 +312,7 @@ func TestDeleteDedupeOrigin(t *testing.T) {
 		}, log)
 		So(err, ShouldBeNil)
 
-		storeDriver := &failingMoveDriver{Driver: &remoteNamedDriver{Driver: local.New(true)}, failures: 1}
+		storeDriver := &failingMoveDriver{Driver: &remoteNamedDriver{Driver: local.New(true)}}
 		cacheDriver := &failingSetOriginCache{Cache: boltCache, failures: 1}
 
 		imgStore := imagestore.NewImageStore(dir, dir, true, true, log, monitoring.NewNopMetricServer(), nil,
@@ -335,6 +335,8 @@ func TestDeleteDedupeOrigin(t *testing.T) {
 
 		origin := plant("repo-origin", content)
 		placeholder := plant("repo-placeholder", []byte{})
+
+		storeDriver.failures = 1
 
 		// the hand-off fails before the cache is touched
 		So(errors.Is(imgStore.DeleteBlob("repo-origin", digest), errMoveFailed), ShouldBeTrue)
@@ -425,7 +427,7 @@ func TestDeleteDedupeOrigin(t *testing.T) {
 
 	Convey("A failed repair of the next copy keeps the deleted copy as the cache origin", t, func() {
 		dir := t.TempDir()
-		storeDriver := &failingMoveDriver{Driver: local.New(true), failures: 1}
+		storeDriver := &failingMoveDriver{Driver: local.New(true)}
 		imgStore, cacheDriver := newLocalDedupeStoreAt(dir, storeDriver)
 
 		ctx := context.Background()
@@ -445,6 +447,8 @@ func TestDeleteDedupeOrigin(t *testing.T) {
 
 		origin := plant("repo-origin", content)
 		corrupt := plant("repo-copy", []byte{})
+
+		storeDriver.failures = 1
 
 		So(errors.Is(imgStore.DeleteBlob("repo-origin", digest), errMoveFailed), ShouldBeTrue)
 
@@ -617,10 +621,11 @@ func TestDeleteDedupeOriginWhileNextCopyIsDeleted(t *testing.T) {
 		} {
 			Convey(testCase.name, func() {
 				fix := setup(testCase.driver, nil, testCase.relPaths)
-				testCase.driver.onMove = deleteNext(fix)
 
 				first := plant(fix, "repo-a", content)
 				second := plant(fix, "repo-b", []byte{})
+
+				testCase.driver.onMove = deleteNext(fix)
 
 				So(fix.imgStore.DeleteBlob("repo-a", digest), ShouldBeNil)
 

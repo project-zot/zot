@@ -305,7 +305,10 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 			return err
 		}
 
-		if _, err := is.storeDriver.WriteFile(ilPath, buf); err != nil {
+		// Stage before moving into place so a failed write (e.g. ENOSPC after
+		// O_CREATE) cannot leave a zero-byte or truncated oci-layout that later
+		// Stat checks treat as already initialized.
+		if err := is.writeFileViaStaging(name, ilPath, buf); err != nil {
 			is.log.Error().Err(err).Str("file", ilPath).Msg("failed to write file")
 
 			return err
@@ -332,8 +335,11 @@ func (is *ImageStore) initRepo(ctx context.Context, name string) error {
 			return err
 		}
 
-		if _, err := is.storeDriver.WriteFile(indexPath, buf); err != nil {
-			is.log.Error().Err(err).Str("file", ilPath).Msg("failed to write file")
+		// Stage before moving into place, matching PutIndexContent and
+		// deleteImageManifest, so a failed write (e.g. ENOSPC after O_CREATE)
+		// cannot leave a zero-byte or truncated index.json on disk.
+		if err := is.writeFileViaStaging(name, indexPath, buf); err != nil {
+			is.log.Error().Err(err).Str("file", indexPath).Msg("failed to write file")
 
 			return err
 		}

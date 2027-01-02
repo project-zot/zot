@@ -27,11 +27,17 @@ var errDirSyncFailed = errors.New("directory sync failed") //nolint: gochecknogl
 // the rename created was not fsynced.
 type notDurableMoveDriver struct {
 	storageTypes.Driver
+
+	armed bool
 }
 
 func (d *notDurableMoveDriver) Move(sourcePath, destPath string) error {
 	if err := d.Driver.Move(sourcePath, destPath); err != nil {
 		return err
+	}
+
+	if !d.armed {
+		return nil
 	}
 
 	return errclass.Wrap(zerr.ErrStorageNotDurable, errDirSyncFailed)
@@ -52,11 +58,12 @@ func TestPutIndexContentNotDurable(t *testing.T) {
 		}, log)
 		So(err, ShouldBeNil)
 
+		moveDriver := &notDurableMoveDriver{Driver: local.New(true)}
 		store := imagestore.NewImageStore(rootDir, rootDir, true, true, log,
-			monitoring.NewNopMetricServer(), nil,
-			&notDurableMoveDriver{Driver: local.New(true)}, cacheDriver, nil, nil)
+			monitoring.NewNopMetricServer(), nil, moveDriver, cacheDriver, nil, nil)
 
 		So(store.InitRepo(context.Background(), "repo"), ShouldBeNil)
+		moveDriver.armed = true
 
 		index := ispec.Index{
 			SchemaVersion: 2,
