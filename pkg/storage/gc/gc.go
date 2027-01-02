@@ -84,19 +84,30 @@ type GarbageCollect struct {
 }
 
 // gcMetaDBPlan delays metadata changes until the pruned index has been committed.
-// The plan is scoped to one cleanRepoLocked call and is intentionally not part of
-// the MetaDB interface: it protects the storage/index commit boundary without
-// changing MetaDB implementations.
+// When the MetaDB implements RepoMetaBatchRemover, the deferred removals are committed
+// atomically so a later failure cannot leave earlier removals applied after index rollback.
 type gcMetaDBPlan struct {
-	operations []func() error
+	repo     string
+	removals []mTypes.RepoMetaRemoval
 }
 
-func (gc GarbageCollect) runOrDeferMetaDBOperation(operation func() error) error {
+func (gc GarbageCollect) runOrDeferMetaDBRemoval(repo string, removal mTypes.RepoMetaRemoval) error {
 	if gc.metaPlan == nil {
-		return operation()
+		return gc.applyMetaDBRemoval(repo, removal)
 	}
 
-	gc.metaPlan.operations = append(gc.metaPlan.operations, operation)
+	gc.metaPlan.removals = append(gc.metaPlan.removals, removal)
+
+	return nil
+}
+
+func (gc GarbageCollect) applyMetaDBRemoval(repo string, removal mTypes.RepoMetaRemoval) error {
+	desc := ispec.Descriptor{Digest: removal.ManifestDigest}
+	if !removal.BestEffort {
+		return gc.removeManifestMeta(repo, desc, removal.Reference, removal.SignatureType, removal.SubjectDigest)
+	}
+
+	gc.syncManifestRemovalMeta(repo, removal.Reference, desc, removal.SignatureType != "", removal.SubjectDigest)
 
 	return nil
 }
@@ -106,15 +117,30 @@ func (gc GarbageCollect) commitMetaDBPlan() error {
 		return nil
 	}
 
-	for _, operation := range gc.metaPlan.operations {
-		if err := operation(); err != nil {
-			gc.metaPlan.operations = nil
+	repo := gc.metaPlan.repo
+	removals := gc.metaPlan.removals
+	gc.metaPlan.removals = nil
+
+	if len(removals) == 0 || gc.metaDB == nil {
+		return nil
+	}
+
+	if batcher, ok := gc.metaDB.(mTypes.RepoMetaBatchRemover); ok {
+		if err := batcher.RemoveRepoReferences(repo, removals); err != nil {
+			gc.log.Error().Err(err).Str("module", "gc").Str("component", "metadb").
+				Str("repository", repo).Msg("failed to apply repo removals in metaDB")
 
 			return err
 		}
+
+		return nil
 	}
 
-	gc.metaPlan.operations = nil
+	for _, removal := range removals {
+		if err := gc.applyMetaDBRemoval(repo, removal); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -258,7 +284,7 @@ func (gc GarbageCollect) cleanRepoLocked(ctx context.Context, repo string) error
 	}
 
 	if gc.metaDB != nil && !gc.opts.ImageRetention.DryRun {
-		gc.metaPlan = &gcMetaDBPlan{}
+		gc.metaPlan = &gcMetaDBPlan{repo: repo}
 	}
 
 	/* this index (which represents the index.json of this repo) is the root point from which we
@@ -578,15 +604,10 @@ func (gc GarbageCollect) clearStatisticsForPrunedDigests(repo string, original, 
 
 		seen[desc.Digest] = struct{}{}
 
-		digest := desc.Digest
-		_ = gc.runOrDeferMetaDBOperation(func() error {
-			if err := gc.metaDB.RemoveRepoReference(repo, digest.String(), digest); err != nil {
-				gc.log.Error().Err(err).Str("module", "gc").Str("component", "metadb").
-					Str("repository", repo).Str("digest", digest.String()).
-					Msg("failed to drop statistics for a pruned manifest, continuing")
-			}
-
-			return nil
+		_ = gc.runOrDeferMetaDBRemoval(repo, mTypes.RepoMetaRemoval{
+			Reference:      desc.Digest.String(),
+			ManifestDigest: desc.Digest,
+			BestEffort:     true,
 		})
 	}
 }
@@ -636,10 +657,17 @@ func (gc GarbageCollect) syncManifestRemoval(repo string, desc ispec.Descriptor,
 		}
 	}
 
-	_ = gc.runOrDeferMetaDBOperation(func() error {
-		gc.syncManifestRemovalMeta(repo, ref, desc, isCosignSig, subjectDigest)
+	var signatureType string
+	if isCosignSig {
+		signatureType = storage.CosignType
+	}
 
-		return nil
+	_ = gc.runOrDeferMetaDBRemoval(repo, mTypes.RepoMetaRemoval{
+		Reference:      ref,
+		ManifestDigest: desc.Digest,
+		SubjectDigest:  subjectDigest,
+		SignatureType:  signatureType,
+		BestEffort:     true,
 	})
 
 	logEvent := gc.log.Info().Str("module", "gc").
@@ -1140,8 +1168,11 @@ func (gc GarbageCollect) removeManifest(repo string, index *ispec.Index,
 		return true, nil
 	}
 
-	if err := gc.runOrDeferMetaDBOperation(func() error {
-		return gc.removeManifestMeta(repo, desc, reference, signatureType, subjectDigest)
+	if err := gc.runOrDeferMetaDBRemoval(repo, mTypes.RepoMetaRemoval{
+		Reference:      reference,
+		ManifestDigest: desc.Digest,
+		SubjectDigest:  subjectDigest,
+		SignatureType:  signatureType,
 	}); err != nil {
 		return false, err
 	}

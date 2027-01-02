@@ -1,6 +1,7 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -1089,4 +1090,165 @@ func deref[T any](pointer *T, defaultVal T) T {
 	}
 
 	return defaultVal
+}
+
+// ApplyRepoMetaRemovals applies removals to repoMeta and lazily loaded repoBlobs in order.
+// Errors from non-BestEffort removals abort without committing; BestEffort errors are passed to
+// onBestEffortErr (when non-nil) and skipped. Missing repo/image/signature metadata is treated as
+// already removed.
+func ApplyRepoMetaRemovals(
+	repoMeta *proto_go.RepoMeta,
+	removals []mTypes.RepoMetaRemoval,
+	getImageMeta func(digest godigest.Digest) (*proto_go.ImageMeta, error),
+	loadRepoBlobs func() (*proto_go.RepoBlobs, error),
+	onBestEffortErr func(removal mTypes.RepoMetaRemoval, err error),
+) (*proto_go.RepoMeta, *proto_go.RepoBlobs, bool, bool, error) {
+	var (
+		repoBlobs   *proto_go.RepoBlobs
+		blobsLoaded bool
+		metaDirty   bool
+		blobsDirty  bool
+	)
+
+	getBlobs := func() (*proto_go.RepoBlobs, error) {
+		if blobsLoaded {
+			return repoBlobs, nil
+		}
+
+		loaded, err := loadRepoBlobs()
+		if err != nil {
+			return nil, err
+		}
+
+		repoBlobs = loaded
+		blobsLoaded = true
+
+		return repoBlobs, nil
+	}
+
+	for _, removal := range removals {
+		if removal.SignatureType != "" {
+			changed, err := applyDeleteSignature(repoMeta, removal, getBlobs)
+			if err != nil {
+				if removal.BestEffort {
+					if onBestEffortErr != nil {
+						onBestEffortErr(removal, err)
+					}
+
+					continue
+				}
+
+				return nil, nil, false, false, err
+			}
+
+			if changed {
+				metaDirty = true
+			}
+
+			continue
+		}
+
+		imageMeta, err := getImageMeta(removal.ManifestDigest)
+		if err != nil {
+			if errors.Is(err, zerr.ErrImageMetaNotFound) {
+				continue
+			}
+
+			if removal.BestEffort {
+				if onBestEffortErr != nil {
+					onBestEffortErr(removal, err)
+				}
+
+				continue
+			}
+
+			return nil, nil, false, false, err
+		}
+
+		blobs, err := getBlobs()
+		if err != nil {
+			if removal.BestEffort {
+				if onBestEffortErr != nil {
+					onBestEffortErr(removal, err)
+				}
+
+				continue
+			}
+
+			return nil, nil, false, false, err
+		}
+
+		repoMeta, repoBlobs = applyRemoveRepoReference(repoMeta, blobs, imageMeta,
+			removal.Reference, removal.ManifestDigest)
+		metaDirty = true
+		blobsDirty = true
+	}
+
+	return repoMeta, repoBlobs, metaDirty, blobsDirty, nil
+}
+
+func applyDeleteSignature(
+	repoMeta *proto_go.RepoMeta,
+	removal mTypes.RepoMetaRemoval,
+	getBlobs func() (*proto_go.RepoBlobs, error),
+) (bool, error) {
+	manifestSignatures, found := repoMeta.Signatures[removal.SubjectDigest.String()]
+	if !found || manifestSignatures == nil {
+		return false, nil
+	}
+
+	signatureSlice, found := manifestSignatures.Map[removal.SignatureType]
+	if !found || signatureSlice == nil {
+		return false, nil
+	}
+
+	sigDigest := removal.ManifestDigest.String()
+	newSignatureSlice := make([]*proto_go.SignatureInfo, 0, len(signatureSlice.List))
+
+	for _, sigInfo := range signatureSlice.List {
+		if sigInfo != nil && sigInfo.SignatureManifestDigest != sigDigest {
+			newSignatureSlice = append(newSignatureSlice, sigInfo)
+		}
+	}
+
+	if len(newSignatureSlice) == len(signatureSlice.List) {
+		return false, nil
+	}
+
+	repoBlobs, err := getBlobs()
+	if err != nil {
+		return false, err
+	}
+
+	manifestSignatures.Map[removal.SignatureType] = &proto_go.SignaturesInfo{List: newSignatureSlice}
+	repoMeta.Signatures[removal.SubjectDigest.String()] = manifestSignatures
+	RecalculateRepoAggregates(repoMeta, repoBlobs)
+
+	return true, nil
+}
+
+func applyRemoveRepoReference(
+	repoMeta *proto_go.RepoMeta,
+	repoBlobs *proto_go.RepoBlobs,
+	imageMeta *proto_go.ImageMeta,
+	reference string,
+	manifestDigest godigest.Digest,
+) (*proto_go.RepoMeta, *proto_go.RepoBlobs) {
+	if subject := mConvert.GetImageSubject(imageMeta); subject != nil {
+		RemoveReferrerOfRemovedReference(repoMeta, subject.Digest.String(), reference, manifestDigest)
+	}
+
+	if !ReferenceIsDigest(reference) {
+		delete(repoMeta.Tags, reference)
+	} else {
+		for tag, desc := range repoMeta.Tags {
+			if desc != nil && desc.Digest == reference {
+				delete(repoMeta.Tags, tag)
+			}
+		}
+	}
+
+	RemoveAttachmentsOfRemovedReference(repoMeta, repoBlobs, reference, manifestDigest)
+
+	return RemoveImageFromRepoMeta(repoMeta, repoBlobs, reference)
 }

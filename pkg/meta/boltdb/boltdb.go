@@ -1500,6 +1500,68 @@ func (bdw *BoltDB) RemoveRepoReference(repo, reference string, manifestDigest go
 	return err
 }
 
+func (bdw *BoltDB) RemoveRepoReferences(repo string, removals []mTypes.RepoMetaRemoval) error {
+	if len(removals) == 0 {
+		return nil
+	}
+
+	return bdw.DB.Update(func(tx *bbolt.Tx) error {
+		repoMetaBuck := tx.Bucket([]byte(RepoMetaBuck))
+		imageMetaBuck := tx.Bucket([]byte(ImageMetaBuck))
+		repoBlobsBuck := tx.Bucket([]byte(RepoBlobsBuck))
+		repoLastUpdatedBuck := repoBlobsBuck.Bucket([]byte(RepoLastUpdatedBuck))
+
+		protoRepoMeta, err := getProtoRepoMeta(repo, repoMetaBuck)
+		if err != nil {
+			if errors.Is(err, zerr.ErrRepoMetaNotFound) {
+				return nil
+			}
+
+			return err
+		}
+
+		protoRepoMeta, repoBlobs, metaDirty, blobsDirty, err := common.ApplyRepoMetaRemovals(
+			protoRepoMeta,
+			removals,
+			func(digest godigest.Digest) (*proto_go.ImageMeta, error) {
+				return getProtoImageMeta(imageMetaBuck, digest.String())
+			},
+			func() (*proto_go.RepoBlobs, error) {
+				return unmarshalProtoRepoBlobs(repo, repoBlobsBuck.Get([]byte(repo)))
+			},
+			func(removal mTypes.RepoMetaRemoval, opErr error) {
+				bdw.Log.Error().Err(opErr).Str("repository", repo).
+					Str("reference", removal.Reference).Str("digest", removal.ManifestDigest.String()).
+					Msg("failed to apply best-effort repo removal in metaDB, continuing")
+			},
+		)
+		if err != nil {
+			return err
+		}
+
+		if !metaDirty && !blobsDirty {
+			return nil
+		}
+
+		if blobsDirty {
+			if err := setRepoLastUpdated(repo, time.Now(), repoLastUpdatedBuck); err != nil {
+				return err
+			}
+
+			repoBlobsBytes, err := proto.Marshal(repoBlobs)
+			if err != nil {
+				return err
+			}
+
+			if err := repoBlobsBuck.Put([]byte(repo), repoBlobsBytes); err != nil {
+				return err
+			}
+		}
+
+		return setProtoRepoMeta(protoRepoMeta, repoMetaBuck)
+	})
+}
+
 func (bdw *BoltDB) ImageTrustStore() mTypes.ImageTrustStore {
 	return bdw.imgTrustStore
 }

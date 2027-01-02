@@ -2024,6 +2024,99 @@ func (rc *RedisDB) RemoveRepoReference(repo, reference string, manifestDigest go
 	return err
 }
 
+func (rc *RedisDB) RemoveRepoReferences(repo string, removals []mTypes.RepoMetaRemoval) error {
+	if len(removals) == 0 {
+		return nil
+	}
+
+	ctx := context.Background()
+
+	return rc.withRSLocks(ctx, []string{rc.getRepoLockKey(repo)}, func() error {
+		protoRepoMeta, err := rc.getProtoRepoMeta(ctx, repo)
+		if err != nil {
+			if errors.Is(err, zerr.ErrRepoMetaNotFound) {
+				return nil
+			}
+
+			return err
+		}
+
+		protoRepoMeta, repoBlobs, metaDirty, blobsDirty, err := common.ApplyRepoMetaRemovals(
+			protoRepoMeta,
+			removals,
+			func(digest godigest.Digest) (*proto_go.ImageMeta, error) {
+				return rc.getProtoImageMeta(ctx, digest.String())
+			},
+			func() (*proto_go.RepoBlobs, error) {
+				return rc.getProtoRepoBlobs(ctx, repo)
+			},
+			func(removal mTypes.RepoMetaRemoval, opErr error) {
+				rc.Log.Error().Err(opErr).Str("repository", repo).
+					Str("reference", removal.Reference).Str("digest", removal.ManifestDigest.String()).
+					Msg("failed to apply best-effort repo removal in metaDB, continuing")
+			},
+		)
+		if err != nil {
+			return err
+		}
+
+		if !metaDirty && !blobsDirty {
+			return nil
+		}
+
+		repoMetaBlob, err := proto.Marshal(protoRepoMeta)
+		if err != nil {
+			return err
+		}
+
+		var (
+			protoTimeBlob  []byte
+			repoBlobsBytes []byte
+		)
+
+		if blobsDirty {
+			protoTimeBlob, err = proto.Marshal(timestamppb.New(time.Now()))
+			if err != nil {
+				return err
+			}
+
+			repoBlobsBytes, err = proto.Marshal(repoBlobs)
+			if err != nil {
+				return err
+			}
+		}
+
+		_, err = rc.Client.TxPipelined(ctx, func(txrp redis.Pipeliner) error {
+			if blobsDirty {
+				if err := txrp.HSet(ctx, rc.RepoLastUpdatedKey, repo, protoTimeBlob).Err(); err != nil {
+					rc.Log.Error().Err(err).Str("hset", rc.RepoLastUpdatedKey).Str("repo", repo).
+						Msg("failed to put repo last updated timestamp")
+
+					return fmt.Errorf("failed to put repo last updated record for repo %s: %w", repo, err)
+				}
+
+				if err := txrp.HSet(ctx, rc.RepoBlobsKey, repo, repoBlobsBytes).Err(); err != nil {
+					rc.Log.Error().Err(err).Str("hset", rc.RepoBlobsKey).Str("repo", repo).
+						Msg("failed to put repo blobs record")
+
+					return fmt.Errorf("failed to set repo blobs record for repo %s: %w", repo, err)
+				}
+			}
+
+			if err := txrp.HSet(ctx, rc.RepoMetaKey, repo, repoMetaBlob).Err(); err != nil {
+				rc.Log.Error().Err(err).Str("hset", rc.RepoMetaKey).Str("repo", repo).
+					Msg("failed to put repo meta record")
+
+				return fmt.Errorf("failed to put repometa record for repo %s: %w", repo, err)
+			}
+
+			return nil
+		})
+
+		return err
+	})
+}
+
 // ResetRepoReferences resets layout specific data (tags, signatures, referrers, etc.) but keep user and image
 // specific metadata such as star count, downloads other statistics.
 // tagsToKeep is a set of tag names that should be preserved (tags that exist in storage).
