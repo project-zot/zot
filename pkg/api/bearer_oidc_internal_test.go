@@ -405,6 +405,53 @@ func TestOIDCProviderWithoutAdvertisedAlgorithmsPreservesRS256ForUnannotatedRSAK
 	}
 }
 
+func TestOIDCProviderWithoutAdvertisedAlgorithmsRejectsEncryptionOnlyJWK(t *testing.T) {
+	t.Parallel()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.URL.Path == "/jwks" {
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+				Key: &key.PublicKey, KeyID: "enc-key", Use: "enc",
+			}}})
+
+			return
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"issuer": "http://" + r.Host, "jwks_uri": "http://" + r.Host + "/jwks",
+		})
+	}))
+	defer server.Close()
+
+	token := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+		"iss": server.URL, "aud": []string{"zot"}, "sub": "test-user",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	token.Header["kid"] = "enc-key"
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorizer, err := NewOIDCBearerAuthorizer([]config.BearerOIDCConfig{
+		{Issuer: server.URL, Audiences: []string{"zot"}},
+	}, log.NewTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := authorizer.Authenticate(context.Background(), "Bearer "+signed); err == nil {
+		t.Fatal("expected encryption-only JWK to be rejected")
+	}
+}
+
 func TestOIDCProviderWithUnsupportedAdvertisedAlgorithmDoesNotUseJWKS(t *testing.T) {
 	t.Parallel()
 

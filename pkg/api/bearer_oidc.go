@@ -626,7 +626,7 @@ func (o *oidcProvider) fetchKeySet(ctx context.Context, jwksURL string) (*cached
 			return nil, fmt.Errorf("failed to decode JWK: %w", err)
 		}
 
-		if key.IsPublic() {
+		if key.IsPublic() && (key.Use == "" || key.Use == "sig") {
 			keySet.keys = append(keySet.keys, key)
 		}
 	}
