@@ -1604,6 +1604,129 @@ func (dwr *DynamoDB) RemoveRepoReference(repo, reference string, manifestDigest 
 	return err
 }
 
+func (dwr *DynamoDB) RemoveRepoReferences(repo string, removals []mTypes.RepoMetaRemoval) error {
+	if len(removals) == 0 {
+		return nil
+	}
+
+	ctx := context.Background()
+
+	protoRepoMeta, err := dwr.getProtoRepoMetaWithConsistency(ctx, repo, true)
+	if err != nil {
+		if errors.Is(err, zerr.ErrRepoMetaNotFound) {
+			return nil
+		}
+
+		return err
+	}
+
+	protoRepoMeta, repoBlobs, metaDirty, blobsDirty, err := common.ApplyRepoMetaRemovals(
+		protoRepoMeta,
+		removals,
+		func(digest godigest.Digest) (*proto_go.ImageMeta, error) {
+			return dwr.GetProtoImageMeta(ctx, digest)
+		},
+		func() (*proto_go.RepoBlobs, error) {
+			return dwr.getProtoRepoBlobs(ctx, repo)
+		},
+		func(removal mTypes.RepoMetaRemoval, opErr error) {
+			dwr.Log.Error().Err(opErr).Str("repository", repo).
+				Str("reference", removal.Reference).Str("digest", removal.ManifestDigest.String()).
+				Msg("failed to apply best-effort repo removal in metaDB, continuing")
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	if !metaDirty && !blobsDirty {
+		return nil
+	}
+
+	if !blobsDirty {
+		return dwr.setProtoRepoMeta(repo, protoRepoMeta) //nolint: contextcheck
+	}
+
+	return dwr.setProtoRepoMetaAndBlobs(ctx, repo, protoRepoMeta, repoBlobs)
+}
+
+func (dwr *DynamoDB) setProtoRepoMetaAndBlobs(ctx context.Context, repo string,
+	repoMeta *proto_go.RepoMeta, repoBlobs *proto_go.RepoBlobs,
+) error {
+	repoMeta.Name = repo
+
+	repoMetaBlob, err := proto.Marshal(repoMeta)
+	if err != nil {
+		return err
+	}
+
+	repoMetaVal, err := attributevalue.Marshal(repoMetaBlob)
+	if err != nil {
+		return err
+	}
+
+	repoBlobs.Name = repo
+
+	repoBlobsBlob, err := proto.Marshal(repoBlobs)
+	if err != nil {
+		return err
+	}
+
+	repoBlobsVal, err := attributevalue.Marshal(repoBlobsBlob)
+	if err != nil {
+		return err
+	}
+
+	timeBlob, err := proto.Marshal(timestamppb.Now())
+	if err != nil {
+		return err
+	}
+
+	timeVal, err := attributevalue.Marshal(timeBlob)
+	if err != nil {
+		return err
+	}
+
+	_, err = dwr.Client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{
+				Update: &types.Update{
+					ExpressionAttributeNames: map[string]string{
+						"#RBI": "RepoBlobsInfo",
+						"#RLU": "RepoLastUpdated",
+					},
+					ExpressionAttributeValues: map[string]types.AttributeValue{
+						":RepoBlobsInfo":   repoBlobsVal,
+						":RepoLastUpdated": timeVal,
+					},
+					Key: map[string]types.AttributeValue{
+						"TableKey": &types.AttributeValueMemberS{Value: repo},
+					},
+					TableName:        aws.String(dwr.RepoBlobsTablename),
+					UpdateExpression: aws.String("SET #RBI = :RepoBlobsInfo, #RLU = :RepoLastUpdated"),
+				},
+			},
+			{
+				Update: &types.Update{
+					ExpressionAttributeNames: map[string]string{
+						"#RM": "RepoMeta",
+					},
+					ExpressionAttributeValues: map[string]types.AttributeValue{
+						":RepoMeta": repoMetaVal,
+					},
+					Key: map[string]types.AttributeValue{
+						"TableKey": &types.AttributeValueMemberS{Value: repo},
+					},
+					TableName:        aws.String(dwr.RepoMetaTablename),
+					UpdateExpression: aws.String("SET #RM = :RepoMeta"),
+				},
+			},
+		},
+	})
+
+	return err
+}
+
 func getUserStars(ctx context.Context, dwr *DynamoDB) []string {
 	starredRepos, err := dwr.GetStarredRepos(ctx)
 	if err != nil {

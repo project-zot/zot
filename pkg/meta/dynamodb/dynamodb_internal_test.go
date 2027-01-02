@@ -20,7 +20,10 @@ import (
 	godigest "github.com/opencontainers/go-digest"
 	. "github.com/smartystreets/goconvey/convey"
 
+	"google.golang.org/protobuf/proto"
+
 	"zotregistry.dev/zot/v2/pkg/log"
+	proto_go "zotregistry.dev/zot/v2/pkg/meta/proto/gen"
 	mTypes "zotregistry.dev/zot/v2/pkg/meta/types"
 	"zotregistry.dev/zot/v2/pkg/meta/version"
 	reqCtx "zotregistry.dev/zot/v2/pkg/requestcontext"
@@ -358,15 +361,15 @@ func TestIgnoreResourceInUseError(t *testing.T) {
 
 func TestCreateVersionTableCreateErrors(t *testing.T) {
 	const (
-		region            = "us-east-2"
-		versionTablename  = "VersionTest"
-		describeTableOp   = "DynamoDB_20120810.DescribeTable"
-		createTableOp     = "DynamoDB_20120810.CreateTable"
-		updateItemOp      = "DynamoDB_20120810.UpdateItem"
-		resourceNotFound  = `{"__type":"com.amazon.coral.service#ResourceNotFoundException","message":"not found"}`
-		resourceInUse     = `{"__type":"com.amazon.coral.service#ResourceInUseException","message":"already exists"}`
-		internalError     = `{"__type":"com.amazon.coral.service#InternalServerError","message":"boom"}`
-		activeTable       = `{"Table":{"TableName":"VersionTest","TableStatus":"ACTIVE"}}`
+		region           = "us-east-2"
+		versionTablename = "VersionTest"
+		describeTableOp  = "DynamoDB_20120810.DescribeTable"
+		createTableOp    = "DynamoDB_20120810.CreateTable"
+		updateItemOp     = "DynamoDB_20120810.UpdateItem"
+		resourceNotFound = `{"__type":"com.amazon.coral.service#ResourceNotFoundException","message":"not found"}`
+		resourceInUse    = `{"__type":"com.amazon.coral.service#ResourceInUseException","message":"already exists"}`
+		internalError    = `{"__type":"com.amazon.coral.service#InternalServerError","message":"boom"}`
+		activeTable      = `{"Table":{"TableName":"VersionTest","TableStatus":"ACTIVE"}}`
 	)
 
 	newTestClient := func(handler func(target string) (int, string)) *dynamodb.Client {
@@ -624,4 +627,179 @@ func TestRepoMetaWritersReadConsistently(t *testing.T) {
 			t.Fatalf("%s: expected one consistent RepoMeta read, got %v", name, repoMetaReads)
 		}
 	}
+}
+
+func TestRemoveRepoReferences(t *testing.T) {
+	const (
+		repoMetaTable  = "RepoMeta"
+		imageMetaTable = "ImageMeta"
+		repoBlobsTable = "RepoBlobs"
+	)
+
+	d1 := godigest.FromString("m1")
+	d2 := godigest.FromString("m2")
+	subject := godigest.FromString("subj")
+
+	marshalBytes := func(msg proto.Message) types.AttributeValue {
+		t.Helper()
+
+		raw, err := proto.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		val, err := attributevalue.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return val
+	}
+
+	newClient := func(imageItems map[string][]byte, transactCalls *int, updateCalls *int) *DynamoDB {
+		repoMetaVal := marshalBytes(&proto_go.RepoMeta{
+			Name: "repo",
+			Tags: map[string]*proto_go.TagDescriptor{
+				"v1": {Digest: d1.String()},
+				"v2": {Digest: d2.String()},
+			},
+			Signatures: map[string]*proto_go.ManifestSignatures{
+				subject.String(): {
+					Map: map[string]*proto_go.SignaturesInfo{
+						"cosign": {List: []*proto_go.SignatureInfo{{SignatureManifestDigest: d1.String()}}},
+					},
+				},
+			},
+		})
+		repoBlobsVal := marshalBytes(&proto_go.RepoBlobs{Name: "repo"})
+
+		intercept := func(stack *middleware.Stack) error {
+			return stack.Initialize.Add(middleware.InitializeMiddlewareFunc("fake-ddb",
+				func(ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler) (
+					middleware.InitializeOutput, middleware.Metadata, error,
+				) {
+					switch req := in.Parameters.(type) {
+					case *dynamodb.GetItemInput:
+						tbl := aws.ToString(req.TableName)
+						key := req.Key["TableKey"].(*types.AttributeValueMemberS).Value
+
+						switch tbl {
+						case repoMetaTable:
+							if key == "missing" {
+								return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{}}, middleware.Metadata{}, nil
+							}
+
+							return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{
+								Item: map[string]types.AttributeValue{"RepoMeta": repoMetaVal},
+							}}, middleware.Metadata{}, nil
+						case repoBlobsTable:
+							return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{
+								Item: map[string]types.AttributeValue{"RepoBlobsInfo": repoBlobsVal},
+							}}, middleware.Metadata{}, nil
+						case imageMetaTable:
+							raw, ok := imageItems[key]
+							if !ok {
+								return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{}}, middleware.Metadata{}, nil
+							}
+
+							val, err := attributevalue.Marshal(raw)
+							if err != nil {
+								return middleware.InitializeOutput{}, middleware.Metadata{}, err
+							}
+
+							return middleware.InitializeOutput{Result: &dynamodb.GetItemOutput{
+								Item: map[string]types.AttributeValue{"ImageMeta": val},
+							}}, middleware.Metadata{}, nil
+						}
+					case *dynamodb.TransactWriteItemsInput:
+						*transactCalls++
+						if len(req.TransactItems) != 2 {
+							t.Fatalf("expected 2 transact items, got %d", len(req.TransactItems))
+						}
+
+						return middleware.InitializeOutput{Result: &dynamodb.TransactWriteItemsOutput{}}, middleware.Metadata{}, nil
+					case *dynamodb.UpdateItemInput:
+						*updateCalls++
+
+						return middleware.InitializeOutput{Result: &dynamodb.UpdateItemOutput{}}, middleware.Metadata{}, nil
+					}
+
+					return middleware.InitializeOutput{}, middleware.Metadata{}, errors.New("unexpected request")
+				}), middleware.Before)
+		}
+
+		return &DynamoDB{
+			Client: dynamodb.New(dynamodb.Options{
+				Region:     "us-east-2",
+				APIOptions: []func(*middleware.Stack) error{intercept},
+			}),
+			RepoMetaTablename:  repoMetaTable,
+			ImageMetaTablename: imageMetaTable,
+			RepoBlobsTablename: repoBlobsTable,
+			Log:                log.NewTestLogger(),
+		}
+	}
+
+	validImg, err := proto.Marshal(&proto_go.ImageMeta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	Convey("DynamoDB RemoveRepoReferences skips all writes on strict second-op error", t, func() {
+		var transactCalls, updateCalls int
+
+		dwr := newClient(map[string][]byte{
+			d1.String(): validImg,
+			d2.String(): []byte("not-a-protobuf"),
+		}, &transactCalls, &updateCalls)
+
+		err := dwr.RemoveRepoReferences("repo", []mTypes.RepoMetaRemoval{
+			{Reference: "v1", ManifestDigest: d1},
+			{Reference: "v2", ManifestDigest: d2},
+		})
+		So(err, ShouldNotBeNil)
+		So(transactCalls, ShouldEqual, 0)
+		So(updateCalls, ShouldEqual, 0)
+	})
+
+	Convey("DynamoDB RemoveRepoReferences commits RepoMeta and RepoBlobs in one transaction", t, func() {
+		var transactCalls, updateCalls int
+
+		dwr := newClient(map[string][]byte{
+			d1.String(): validImg,
+			d2.String(): validImg,
+		}, &transactCalls, &updateCalls)
+
+		err := dwr.RemoveRepoReferences("repo", []mTypes.RepoMetaRemoval{
+			{Reference: "v1", ManifestDigest: d1},
+			{Reference: "v2", ManifestDigest: d2},
+		})
+		So(err, ShouldBeNil)
+		So(transactCalls, ShouldEqual, 1)
+		So(updateCalls, ShouldEqual, 0)
+	})
+
+	Convey("DynamoDB RemoveRepoReferences writes only RepoMeta for signature-only deletes", t, func() {
+		var transactCalls, updateCalls int
+
+		dwr := newClient(nil, &transactCalls, &updateCalls)
+		err := dwr.RemoveRepoReferences("repo", []mTypes.RepoMetaRemoval{
+			{SubjectDigest: subject, ManifestDigest: d1, SignatureType: "cosign"},
+		})
+		So(err, ShouldBeNil)
+		So(transactCalls, ShouldEqual, 0)
+		So(updateCalls, ShouldEqual, 1)
+	})
+
+	Convey("DynamoDB RemoveRepoReferences performs zero writes for empty or missing repo", t, func() {
+		var transactCalls, updateCalls int
+
+		dwr := newClient(nil, &transactCalls, &updateCalls)
+		So(dwr.RemoveRepoReferences("repo", nil), ShouldBeNil)
+		So(dwr.RemoveRepoReferences("missing", []mTypes.RepoMetaRemoval{
+			{Reference: "v1", ManifestDigest: d1},
+		}), ShouldBeNil)
+		So(transactCalls, ShouldEqual, 0)
+		So(updateCalls, ShouldEqual, 0)
+	})
 }

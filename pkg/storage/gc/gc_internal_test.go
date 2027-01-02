@@ -3321,22 +3321,31 @@ func TestCleanRepoDefersMetaDBPruningUntilIndexCommit(t *testing.T) {
 
 func TestCommitMetaDBPlanStopsAfterError(t *testing.T) {
 	Convey("commitMetaDBPlan stops after the first strict metadata error", t, func() {
+		firstDigest := godigest.FromString("first")
+		secondDigest := godigest.FromString("second")
 		firstCalled := false
 		secondCalled := false
 
 		gc := GarbageCollect{
-			metaPlan: &gcMetaDBPlan{
-				operations: []func() error{
-					func() error {
+			log: zlog.NewTestLogger(),
+			metaDB: mocks.MetaDBMock{
+				RemoveRepoReferenceFn: func(repo, reference string, manifestDigest godigest.Digest) error {
+					if manifestDigest == firstDigest {
 						firstCalled = true
 
 						return errGC
-					},
-					func() error {
-						secondCalled = true
+					}
 
-						return nil
-					},
+					secondCalled = true
+
+					return nil
+				},
+			},
+			metaPlan: &gcMetaDBPlan{
+				repo: repoName,
+				removals: []types.RepoMetaRemoval{
+					{Reference: "v1", ManifestDigest: firstDigest},
+					{Reference: "v2", ManifestDigest: secondDigest},
 				},
 			},
 		}

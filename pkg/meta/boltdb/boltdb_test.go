@@ -7,7 +7,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -1551,5 +1553,164 @@ func TestBoltDBFastRestartStamp(t *testing.T) {
 			So(err, ShouldBeNil)
 			So(v, ShouldEqual, "")
 		})
+	})
+}
+
+func TestRemoveRepoReferences(t *testing.T) {
+	ctx := context.Background()
+	newDB := func(t *testing.T) (*boltdb.BoltDB, string, godigest.Digest, godigest.Digest, godigest.Digest) {
+		t.Helper()
+
+		log := log.NewTestLogger()
+		driver, err := boltdb.GetBoltDriver(boltdb.DBParameters{RootDir: t.TempDir()})
+		So(err, ShouldBeNil)
+
+		boltDB, err := boltdb.New(driver, log)
+		So(err, ShouldBeNil)
+
+		repo := "batch-repo"
+		img1 := CreateRandomImage()
+		img2 := CreateRandomImage()
+		img3 := CreateRandomImage()
+
+		for tag, img := range map[string]Image{"v1": img1, "v2": img2, "v3": img3} {
+			err = boltDB.SetRepoReference(ctx, repo, tag, img.AsImageMeta())
+			So(err, ShouldBeNil)
+		}
+
+		err = boltDB.AddManifestSignature(repo, img3.Digest(), mTypes.SignatureMetadata{
+			SignatureType:   "cosign",
+			SignatureDigest: img1.Digest().String(),
+			LayersInfo:      []mTypes.LayerInfo{{LayerDigest: "sha256:sig", SignatureKey: "k"}},
+		})
+		So(err, ShouldBeNil)
+
+		return boltDB, repo, img1.Digest(), img2.Digest(), img3.Digest()
+	}
+
+	Convey("RemoveRepoReferences rolls back signature and tag removals on strict error", t, func() {
+		boltDB, repo, digest1, digest2, digest3 := newDB(t)
+		beforeMeta, err := boltDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		beforeUpdated := boltDB.GetRepoLastUpdated(repo)
+
+		var beforeBlobs []byte
+		err = boltDB.DB.Update(func(tx *bbolt.Tx) error {
+			beforeBlobs = slices.Clone(tx.Bucket([]byte(boltdb.RepoBlobsBuck)).Get([]byte(repo)))
+
+			return tx.Bucket([]byte(boltdb.ImageMetaBuck)).Put([]byte(digest2.String()), []byte("not-a-protobuf"))
+		})
+		So(err, ShouldBeNil)
+
+		err = boltDB.RemoveRepoReferences(repo, []mTypes.RepoMetaRemoval{
+			{SubjectDigest: digest3, ManifestDigest: digest1, SignatureType: "cosign"},
+			{Reference: "v1", ManifestDigest: digest1},
+			{Reference: "v2", ManifestDigest: digest2},
+		})
+		So(err, ShouldNotBeNil)
+
+		afterMeta, err := boltDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(slices.Sorted(maps.Keys(afterMeta.Tags)), ShouldResemble, slices.Sorted(maps.Keys(beforeMeta.Tags)))
+		So(afterMeta.Signatures, ShouldResemble, beforeMeta.Signatures)
+		So(boltDB.GetRepoLastUpdated(repo), ShouldEqual, beforeUpdated)
+
+		var afterBlobs []byte
+		err = boltDB.DB.View(func(tx *bbolt.Tx) error {
+			afterBlobs = slices.Clone(tx.Bucket([]byte(boltdb.RepoBlobsBuck)).Get([]byte(repo)))
+
+			return nil
+		})
+		So(err, ShouldBeNil)
+		So(afterBlobs, ShouldResemble, beforeBlobs)
+	})
+
+	Convey("RemoveRepoReferences skips best-effort failures and commits valid removals", t, func() {
+		boltDB, repo, digest1, digest2, _ := newDB(t)
+		err := boltDB.DB.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket([]byte(boltdb.ImageMetaBuck)).Put([]byte(digest2.String()), []byte("not-a-protobuf"))
+		})
+		So(err, ShouldBeNil)
+
+		err = boltDB.RemoveRepoReferences(repo, []mTypes.RepoMetaRemoval{
+			{Reference: "v2", ManifestDigest: digest2, BestEffort: true},
+			{Reference: "v1", ManifestDigest: digest1},
+		})
+		So(err, ShouldBeNil)
+
+		metaAfter, err := boltDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(slices.Sorted(maps.Keys(metaAfter.Tags)), ShouldResemble, []string{"v2", "v3"})
+	})
+
+	Convey("RemoveRepoReferences matches sequential DeleteSignature and RemoveRepoReference", t, func() {
+		batchDB, repo, digest1, digest2, digest3 := newDB(t)
+		seqDB, _, _, _, _ := newDB(t)
+
+		// Copy exact records from batchDB so both DBs start with identical digests.
+		So(seqDB.ResetDB(), ShouldBeNil)
+		So(batchDB.DB.View(func(tx *bbolt.Tx) error {
+			return seqDB.DB.Update(func(dst *bbolt.Tx) error {
+				for _, name := range []string{boltdb.RepoMetaBuck, boltdb.ImageMetaBuck, boltdb.RepoBlobsBuck} {
+					srcBuck := tx.Bucket([]byte(name))
+					dstBuck := dst.Bucket([]byte(name))
+					if err := srcBuck.ForEach(func(key, val []byte) error {
+						if val == nil {
+							return nil
+						}
+
+						return dstBuck.Put(slices.Clone(key), slices.Clone(val))
+					}); err != nil {
+						return err
+					}
+				}
+
+				return nil
+			})
+		}), ShouldBeNil)
+
+		So(seqDB.DeleteSignature(repo, digest3, mTypes.SignatureMetadata{
+			SignatureType:   "cosign",
+			SignatureDigest: digest1.String(),
+		}), ShouldBeNil)
+		So(seqDB.RemoveRepoReference(repo, "v1", digest1), ShouldBeNil)
+		So(seqDB.RemoveRepoReference(repo, digest1.String(), digest1), ShouldBeNil)
+		So(seqDB.RemoveRepoReference(repo, "v2", digest2), ShouldBeNil)
+
+		So(batchDB.RemoveRepoReferences(repo, []mTypes.RepoMetaRemoval{
+			{SubjectDigest: digest3, ManifestDigest: digest1, SignatureType: "cosign"},
+			{Reference: "v1", ManifestDigest: digest1},
+			{Reference: digest1.String(), ManifestDigest: digest1},
+			{Reference: "v2", ManifestDigest: digest2},
+		}), ShouldBeNil)
+
+		seqMeta, err := seqDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		batchMeta, err := batchDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(batchMeta.Tags, ShouldResemble, seqMeta.Tags)
+		So(batchMeta.Statistics, ShouldResemble, seqMeta.Statistics)
+		So(batchMeta.Signatures, ShouldResemble, seqMeta.Signatures)
+		So(batchMeta.Size, ShouldEqual, seqMeta.Size)
+	})
+
+	Convey("RemoveRepoReferences is a no-op for empty, missing repo, missing image, and missing sig", t, func() {
+		boltDB, repo, _, _, digest3 := newDB(t)
+		beforeUpdated := boltDB.GetRepoLastUpdated(repo)
+
+		So(boltDB.RemoveRepoReferences(repo, nil), ShouldBeNil)
+		So(boltDB.RemoveRepoReferences("missing-repo", []mTypes.RepoMetaRemoval{
+			{Reference: "v1", ManifestDigest: godigest.FromString("absent")},
+		}), ShouldBeNil)
+		So(boltDB.RemoveRepoReferences(repo, []mTypes.RepoMetaRemoval{
+			{Reference: "missing", ManifestDigest: godigest.FromString("absent")},
+			{SubjectDigest: digest3, ManifestDigest: godigest.FromString("absent-sig"), SignatureType: "cosign"},
+			{
+				SubjectDigest:  godigest.FromString("absent-subj"),
+				ManifestDigest: godigest.FromString("absent-sig"),
+				SignatureType:  "cosign",
+			},
+		}), ShouldBeNil)
+		So(boltDB.GetRepoLastUpdated(repo), ShouldEqual, beforeUpdated)
 	})
 }

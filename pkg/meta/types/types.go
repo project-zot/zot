@@ -497,3 +497,21 @@ type APIKeyDetails struct {
 	Scopes         []string  `json:"scopes"`
 	UUID           string    `json:"uuid"`
 }
+
+// RepoMetaRemoval describes one removal from a repository's metadata.
+// When SignatureType is non-empty, the removal deletes that signature entry on SubjectDigest;
+// otherwise it removes Reference/ManifestDigest like RemoveRepoReference.
+type RepoMetaRemoval struct {
+	Reference      string
+	ManifestDigest godigest.Digest
+	SubjectDigest  godigest.Digest
+	SignatureType  string
+	BestEffort     bool
+}
+
+// RepoMetaBatchRemover is optionally implemented by MetaDB backends that can apply
+// a repository's removals as a single atomic update. Non-BestEffort errors abort the
+// batch without committing earlier removals; BestEffort errors are skipped.
+type RepoMetaBatchRemover interface {
+	RemoveRepoReferences(repo string, removals []RepoMetaRemoval) error
+}

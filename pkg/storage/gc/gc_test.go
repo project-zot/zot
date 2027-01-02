@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	godigest "github.com/opencontainers/go-digest"
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	. "github.com/smartystreets/goconvey/convey"
+	"go.etcd.io/bbolt"
 	"gopkg.in/resty.v1"
 
 	"zotregistry.dev/zot/v2/pkg/api/config"
@@ -4126,5 +4129,94 @@ func TestGCUnknownMediaTypeManifestPrunedSharedBlobKept(t *testing.T) {
 		for _, layer := range healthy.Manifest.Layers {
 			So(blobExists(layer.Digest), ShouldBeTrue)
 		}
+	})
+}
+
+func TestCleanRepoRollsBackMetaDBOnPartialFailure(t *testing.T) {
+	Convey("CleanRepo keeps storage and MetaDB aligned when a later removal fails", t, func() {
+		log := zlog.NewLogger("error", "")
+		audit := zlog.NewAuditLogger("error", "/dev/null")
+		metrics := monitoring.NewNopMetricServer()
+		rootDir := t.TempDir()
+		imgStore := local.NewImageStore(rootDir, false, false, log, metrics, nil, nil, nil, nil)
+
+		boltDriver, err := boltdb.GetBoltDriver(boltdb.DBParameters{RootDir: rootDir})
+		So(err, ShouldBeNil)
+
+		metaDB, err := boltdb.New(boltDriver, log)
+		So(err, ShouldBeNil)
+
+		storeController := storage.StoreController{DefaultStore: imgStore}
+		ctx := context.Background()
+		repo := "gc-atomic-metadb"
+		digests := make(map[string]godigest.Digest, 3)
+
+		for _, tag := range []string{"v1", "v2", "v3"} {
+			img := CreateRandomImage()
+			digests[tag] = img.Digest()
+			err = WriteImageToFileSystem(img, repo, tag, storeController)
+			So(err, ShouldBeNil)
+		}
+
+		err = meta.ParseStorage(metaDB, storeController, log)
+		So(err, ShouldBeNil)
+
+		// Corrupt v2's ImageMeta row so removal of v1 runs before v2 fails.
+		var savedV2 []byte
+		err = metaDB.DB.Update(func(tx *bbolt.Tx) error {
+			buck := tx.Bucket([]byte(boltdb.ImageMetaBuck))
+			key := []byte(digests["v2"].String())
+			savedV2 = slices.Clone(buck.Get(key))
+
+			return buck.Put(key, []byte("not-a-protobuf"))
+		})
+		So(err, ShouldBeNil)
+
+		trueVal := true
+		options := gc.Options{
+			Delay: time.Millisecond,
+			ImageRetention: config.ImageRetention{
+				Delay: time.Millisecond,
+				Policies: []config.RetentionPolicy{{
+					Repositories:   []string{"**"},
+					DeleteUntagged: &trueVal,
+					KeepTags:       []config.KeepTagsPolicy{{Patterns: []string{"^v3$"}}},
+				}},
+			},
+		}
+
+		time.Sleep(10 * time.Millisecond)
+
+		garbageCollect := gc.NewGarbageCollect(imgStore, metaDB, options, audit, log, metrics)
+		err = garbageCollect.CleanRepo(ctx, repo)
+		So(err, ShouldNotBeNil)
+
+		storageTags, err := imgStore.GetImageTags(repo)
+		So(err, ShouldBeNil)
+		slices.Sort(storageTags)
+		So(storageTags, ShouldResemble, []string{"v1", "v2", "v3"})
+
+		repoMeta, err := metaDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(slices.Sorted(maps.Keys(repoMeta.Tags)), ShouldResemble, []string{"v1", "v2", "v3"})
+		So(repoMeta.Statistics, ShouldContainKey, digests["v1"].String())
+
+		// Restore v2's ImageMeta row; the next GC pass must prune both v1 and v2.
+		err = metaDB.DB.Update(func(tx *bbolt.Tx) error {
+			return tx.Bucket([]byte(boltdb.ImageMetaBuck)).Put([]byte(digests["v2"].String()), savedV2)
+		})
+		So(err, ShouldBeNil)
+
+		err = garbageCollect.CleanRepo(ctx, repo)
+		So(err, ShouldBeNil)
+
+		storageTags, err = imgStore.GetImageTags(repo)
+		So(err, ShouldBeNil)
+		slices.Sort(storageTags)
+		So(storageTags, ShouldResemble, []string{"v3"})
+
+		repoMeta, err = metaDB.GetRepoMeta(ctx, repo)
+		So(err, ShouldBeNil)
+		So(slices.Sorted(maps.Keys(repoMeta.Tags)), ShouldResemble, []string{"v3"})
 	})
 }
