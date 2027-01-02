@@ -491,7 +491,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err != nil {
 		o.log.Err(err).Str("issuer", o.issuer).Msg("failed to refresh OIDC provider")
 
-		o.finishVerifierRefresh(done, nil, nil, nil, nil)
+		o.finishVerifierRefresh(done, nil)
 
 		return
 	}
@@ -500,7 +500,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err := provider.Claims(&current); err != nil {
 		o.log.Err(err).Msg("failed to read OIDC provider metadata")
 
-		o.finishVerifierRefresh(done, nil, nil, nil, nil)
+		o.finishVerifierRefresh(done, nil)
 
 		return
 	}
@@ -509,7 +509,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 	if err != nil {
 		o.log.Err(err).Str("issuer", o.issuer).Msg("failed to refresh OIDC provider signing keys")
 
-		o.finishVerifierRefresh(done, nil, nil, nil, nil)
+		o.finishVerifierRefresh(done, nil)
 
 		return
 	}
@@ -529,7 +529,7 @@ func (o *oidcProvider) refreshVerifier(ctx context.Context, done chan struct{}) 
 		SupportedSigningAlgs: algorithms,
 	})
 
-	o.finishVerifierRefresh(done, verifier, keySet, current.Algorithms, algorithms)
+	o.finishVerifierRefreshWithState(done, verifier, keySet, current.Algorithms, algorithms)
 }
 
 func supportedOIDCSigningAlgorithms(advertised []string) []string {
@@ -664,7 +664,18 @@ func (o *oidcProvider) fetchKeySet(ctx context.Context, jwksURL string) (*cached
 	return keySet, nil
 }
 
-func (o *oidcProvider) finishVerifierRefresh(
+func (o *oidcProvider) finishVerifierRefresh(done chan struct{}, verifier *oidc.IDTokenVerifier) {
+	o.verifierMu.Lock()
+	if verifier != nil {
+		o.verifier = verifier
+	}
+	o.refreshDone = nil
+	o.verifierDeadline = time.Now().Add(oidcProviderRefreshInterval)
+	o.verifierMu.Unlock()
+	close(done)
+}
+
+func (o *oidcProvider) finishVerifierRefreshWithState(
 	done chan struct{},
 	verifier *oidc.IDTokenVerifier,
 	keySet *refreshedOIDCKeySet,
@@ -672,12 +683,10 @@ func (o *oidcProvider) finishVerifierRefresh(
 	algorithms []string,
 ) {
 	o.verifierMu.Lock()
-	if verifier != nil {
-		o.verifier = verifier
-		o.keySet = keySet
-		o.verifierAlgorithms = algorithms
-		o.discoveryAdvertisedAlgorithms = len(advertised) > 0
-	}
+	o.verifier = verifier
+	o.keySet = keySet
+	o.verifierAlgorithms = algorithms
+	o.discoveryAdvertisedAlgorithms = len(advertised) > 0
 	o.refreshDone = nil
 	o.verifierDeadline = time.Now().Add(oidcProviderRefreshInterval)
 	o.verifierMu.Unlock()
